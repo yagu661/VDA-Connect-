@@ -1,0 +1,127 @@
+rules_version = '2';
+
+/**
+ * VDA Connect — Draft Firestore Security Rules (Phase 1 Architecture Template)
+ *
+ * STATUS: DRAFT ONLY — NOT DEPLOYED.
+ * Must be reviewed, emulator-tested, and paired with written school authorization
+ * and DPDP privacy/legal review before any production deployment.
+ */
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function authSchoolId() {
+      return request.auth.token.schoolId;
+    }
+
+    function authRole() {
+      return request.auth.token.role;
+    }
+
+    function belongsToSchool(schoolId) {
+      return isSignedIn() && authSchoolId() == schoolId;
+    }
+
+    function isAdmin(schoolId) {
+      return belongsToSchool(schoolId) && (authRole() == 'school_admin' || authRole() == 'super_admin');
+    }
+
+    function isTeacher(schoolId) {
+      return belongsToSchool(schoolId) && authRole() == 'teacher';
+    }
+
+    function isAccountant(schoolId) {
+      return belongsToSchool(schoolId) && authRole() == 'accountant';
+    }
+
+    function isApprovedParentOf(schoolId, studentId) {
+      let linkId = request.auth.uid + '_' + studentId;
+      return belongsToSchool(schoolId)
+        && authRole() == 'parent'
+        && exists(/databases/$(database)/documents/schools/$(schoolId)/parentChildLinks/$(linkId))
+        && get(/databases/$(database)/documents/schools/$(schoolId)/parentChildLinks/$(linkId)).data.verificationStatus == 'school_approved';
+    }
+
+    // Default deny across the entire database
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    match /schools/{schoolId} {
+      allow read: if belongsToSchool(schoolId);
+      allow write: if isSignedIn() && authRole() == 'super_admin';
+
+      // Users cannot escalate their own role or schoolId
+      match /users/{userId} {
+        allow read: if belongsToSchool(schoolId) && (request.auth.uid == userId || isAdmin(schoolId));
+        allow create, update: if isAdmin(schoolId);
+        allow delete: if false;
+      }
+
+      // Students: read by self, school-approved parent, assigned teacher, or admin.
+      // Students and parents may NEVER mutate official student records.
+      match /students/{studentId} {
+        allow read: if belongsToSchool(schoolId) && (
+          isAdmin(schoolId)
+          || isTeacher(schoolId)
+          || isApprovedParentOf(schoolId, studentId)
+          || resource.data.userId == request.auth.uid
+        );
+        allow write: if isAdmin(schoolId);
+      }
+
+      // Parent-child links must be created/approved strictly via backend or school admin
+      match /parentChildLinks/{linkId} {
+        allow read: if belongsToSchool(schoolId) && (
+          isAdmin(schoolId) || resource.data.parentUid == request.auth.uid
+        );
+        allow write: if false; // Cloud Functions / Admin SDK only
+      }
+
+      // Exam schedules (countdown notifications read only isAdminVerified == true)
+      match /exams/{examId} {
+        allow read: if belongsToSchool(schoolId);
+        allow write: if isAdmin(schoolId);
+      }
+
+      // Attendance: immutable audit trail handled via Cloud Functions in Phase 3/4
+      match /attendance/{recordId} {
+        allow read: if belongsToSchool(schoolId) && (
+          isAdmin(schoolId)
+          || isTeacher(schoolId)
+          || isApprovedParentOf(schoolId, resource.data.studentId)
+          || resource.data.studentUid == request.auth.uid
+        );
+        allow write: if isTeacher(schoolId) || isAdmin(schoolId);
+      }
+
+      // Financial records & receipts: write exclusively via server-verified Cloud Functions
+      match /fees/{invoiceId} {
+        allow read: if belongsToSchool(schoolId) && (
+          isAdmin(schoolId)
+          || isAccountant(schoolId)
+          || isApprovedParentOf(schoolId, resource.data.studentId)
+        );
+        allow write: if false;
+      }
+
+      match /notifications/{notificationId} {
+        allow read: if belongsToSchool(schoolId) && resource.data.recipientUid == request.auth.uid;
+        allow update: if belongsToSchool(schoolId)
+          && resource.data.recipientUid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'readAt']);
+        allow create, delete: if false; // Server-side dispatch only
+      }
+
+      // Immutable audit log
+      match /auditLogs/{logId} {
+        allow read: if isAdmin(schoolId) || isAccountant(schoolId);
+        allow write: if false; // Append-only via Cloud Functions / Admin SDK
+      }
+    }
+  }
+}

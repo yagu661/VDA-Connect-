@@ -1,0 +1,75 @@
+import { z } from 'zod';
+
+/**
+ * VDA Connect — Shared Validation Schemas
+ * Used on both client forms and planned Firebase Cloud Functions.
+ */
+
+export const ALL_USER_ROLES = [
+  'super_admin',
+  'school_admin',
+  'teacher',
+  'student',
+  'parent',
+  'accountant',
+] as const;
+
+/** Roles that ordinary users are strictly forbidden from self-assigning. */
+export const PRIVILEGED_ROLES = ['super_admin', 'school_admin', 'teacher', 'accountant'] as const;
+
+export const indianMobileSchema = z
+  .string()
+  .trim()
+  .regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit Indian mobile number registered with the school.');
+
+export const parentMobileLookupSchema = z.object({
+  schoolId: z.string().min(3, 'School identifier is required.'),
+  mobileNumber: indianMobileSchema,
+});
+
+export const otpVerificationSchema = z.object({
+  otpCode: z
+    .string()
+    .trim()
+    .regex(/^\d{6}$/, 'Enter the 6-digit verification code.'),
+});
+
+export const passwordCreationSchema = z
+  .string()
+  .min(10, 'Password must be at least 10 characters long.')
+  .regex(/[A-Z]/, 'Include at least one uppercase letter.')
+  .regex(/[a-z]/, 'Include at least one lowercase letter.')
+  .regex(/\d/, 'Include at least one number.');
+
+export const notificationPreferencesSchema = z.object({
+  pushEnabledPlanned: z.boolean(),
+  greetingsEnabled: z.boolean(),
+  examCountdownsEnabled: z.boolean(),
+  homeworkRemindersEnabled: z.boolean(),
+  attendanceUpdatesEnabled: z.boolean(),
+  feeRemindersEnabled: z.boolean(),
+  quietHoursEnabled: z.boolean(),
+  quietHoursStart: z.string().regex(/^\d{2}:\d{2}$/),
+  quietHoursEnd: z.string().regex(/^\d{2}:\d{2}$/),
+  countdownIntervalsDays: z
+    .array(z.number().int().positive().max(90))
+    .max(6)
+    .default([30, 14, 7, 3, 1]),
+});
+
+export const schoolScopedQuerySchema = z.object({
+  schoolId: z.string().min(3, 'Every query must be scoped to a verified schoolId.'),
+  actorRole: z.enum(ALL_USER_ROLES),
+});
+
+export const examCountdownConfigSchema = z.object({
+  schoolId: z.string().min(3),
+  examTitle: z.string().min(3),
+  subjectName: z.string().min(2),
+  examDateIso: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD date format.'),
+  isAdminVerified: z.boolean(),
+  verifiedByRole: z.enum(['school_admin', 'super_admin']).optional(),
+});
+
+/** Prevents self-registration with privileged school roles. */
+export const selfRegistrationRoleSchema = z.enum(['parent']);

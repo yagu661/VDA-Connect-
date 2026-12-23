@@ -1,0 +1,36 @@
+rules_version = '2';
+
+/**
+ * VDA Connect — Draft Firebase Storage Security Rules (Phase 1 Template)
+ * STATUS: DRAFT ONLY — NOT DEPLOYED.
+ */
+service firebase.storage {
+  match /b/{bucket}/o {
+    function belongsToSchool(schoolId) {
+      return request.auth != null && request.auth.token.schoolId == schoolId;
+    }
+
+    function isStaff(schoolId) {
+      return belongsToSchool(schoolId)
+        && (request.auth.token.role == 'teacher'
+          || request.auth.token.role == 'school_admin'
+          || request.auth.token.role == 'super_admin');
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    match /schools/{schoolId}/study-materials/{fileName} {
+      allow read: if belongsToSchool(schoolId);
+      allow write: if isStaff(schoolId)
+        && request.resource.size < 20 * 1024 * 1024;
+    }
+
+    match /schools/{schoolId}/branding/{fileName} {
+      allow read: if true;
+      allow write: if belongsToSchool(schoolId)
+        && (request.auth.token.role == 'school_admin' || request.auth.token.role == 'super_admin');
+    }
+  }
+}

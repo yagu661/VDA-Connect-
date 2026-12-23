@@ -1,0 +1,6 @@
+{
+  "name": "VDA Connect",
+  "description": "Independent multi-school management platform foundation — Phase 1 branding, design system, motion graphics, opening-book loader, and role-based dashboard previews for Vaishno Devi Academy High School (unofficial demonstration).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
