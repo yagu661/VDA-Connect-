@@ -16,7 +16,7 @@
 - `packages/synthetic-data`: Clearly fictional demo records.
 - `src/`: Responsive Vite + React web application shell, splash screen, role previews, notification centre preview, motion lab, design system docs, and architecture overview.
 - `firebase/`: Draft Firestore/Storage rules, indexes, and client config template.
-- `capacitor.config.ts`: Capacitor 8-ready configuration foundation targeting `dist/`.
+- `capacitor.config.ts`: Capacitor 8 (`^8.7.2`) configuration foundation targeting `dist/` (compatible with Node.js `>= 22.0.0`; native Android/iOS projects not yet generated).
 
 ## Offline Access Foundation (Planned for Phase 6)
 - Previously viewed timetable, notices, and homework will be cached inside permission-scoped storage.

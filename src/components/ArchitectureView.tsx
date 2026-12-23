@@ -89,11 +89,11 @@ export function ArchitectureView() {
         <Card className="p-5 space-y-2">
           <div className="flex items-center gap-2 text-sm font-semibold text-ink">
             <Smartphone className="h-4 w-4 text-ink-muted" aria-hidden="true" />
-            Android & iOS (Capacitor)
+            Android & iOS (Capacitor 8)
           </div>
-          <p className="text-xs text-ink-muted font-medium">Configuration template only</p>
+          <p className="text-xs text-ink-muted font-medium">Configuration template only (^8.7.2)</p>
           <p className="text-xs text-ink-secondary">
-            <span className="font-mono">capacitor.config.ts</span> is prepared. Native Xcode/Gradle projects have not been built in this environment.
+            <span className="font-mono">capacitor.config.ts</span> is aligned with Capacitor 8 (<span className="font-mono">^8.7.2</span>). Native Xcode/Gradle projects have not been built in this environment.
           </p>
         </Card>
 

@@ -1,39 +1,15 @@
+import type { CapacitorConfig } from '@capacitor/cli';
+
 /**
  * VDA Connect — Capacitor 8 Mobile Configuration Foundation (Phase 1)
  *
+ * Compatible with Node.js >= 22.0.0 (@capacitor/core & @capacitor/cli ^8.7.2).
  * NOTE: Replace `appId` with an authorized reverse-domain identifier before
  * any official App Store or Google Play distribution. Current Phase 1 builds
  * target web only; native Android/iOS platforms have not been generated or
  * compiled in this environment.
  */
-interface VdaCapacitorConfig {
-  appId: string;
-  appName: string;
-  webDir: string;
-  server: {
-    androidScheme: 'https';
-    iosScheme: 'https';
-  };
-  plugins: {
-    SplashScreen: {
-      launchAutoHide: boolean;
-      backgroundColor: string;
-      showSpinner: boolean;
-    };
-    StatusBar: {
-      style: 'DARK' | 'LIGHT';
-      backgroundColor: string;
-    };
-  };
-  android: {
-    allowMixedContent: boolean;
-  };
-  ios: {
-    contentInset: 'automatic';
-  };
-}
-
-const config: VdaCapacitorConfig = {
+const config: CapacitorConfig = {
   appId: 'org.vdaconnect.demo',
   appName: 'VDA Connect',
   webDir: 'dist',
