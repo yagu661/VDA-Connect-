@@ -22,6 +22,23 @@ export const indianMobileSchema = z
   .trim()
   .regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit Indian mobile number registered with the school.');
 
+export const timeHHMMSchema = z
+  .string()
+  .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use valid 24-hour HH:MM time format (00:00–23:59).');
+
+export const isoCalendarDateSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD date format.')
+  .refine((val) => {
+    const [y, m, d] = val.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return (
+      dt.getUTCFullYear() === y &&
+      dt.getUTCMonth() === m - 1 &&
+      dt.getUTCDate() === d
+    );
+  }, 'Enter a valid calendar date.');
+
 export const parentMobileLookupSchema = z.object({
   schoolId: z.string().min(3, 'School identifier is required.'),
   mobileNumber: indianMobileSchema,
@@ -49,8 +66,8 @@ export const notificationPreferencesSchema = z.object({
   attendanceUpdatesEnabled: z.boolean(),
   feeRemindersEnabled: z.boolean(),
   quietHoursEnabled: z.boolean(),
-  quietHoursStart: z.string().regex(/^\d{2}:\d{2}$/),
-  quietHoursEnd: z.string().regex(/^\d{2}:\d{2}$/),
+  quietHoursStart: timeHHMMSchema,
+  quietHoursEnd: timeHHMMSchema,
   countdownIntervalsDays: z
     .array(z.number().int().positive().max(90))
     .max(6)
@@ -62,14 +79,40 @@ export const schoolScopedQuerySchema = z.object({
   actorRole: z.enum(ALL_USER_ROLES),
 });
 
-export const examCountdownConfigSchema = z.object({
-  schoolId: z.string().min(3),
-  examTitle: z.string().min(3),
-  subjectName: z.string().min(2),
-  examDateIso: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD date format.'),
-  isAdminVerified: z.boolean(),
-  verifiedByRole: z.enum(['school_admin', 'super_admin']).optional(),
-});
+export const examCountdownConfigSchema = z
+  .object({
+    schoolId: z.string().min(3),
+    examTitle: z.string().min(3),
+    subjectName: z.string().min(2),
+    examDateIso: isoCalendarDateSchema,
+    isAdminVerified: z.boolean(),
+    verifiedByRole: z.enum(['school_admin', 'super_admin']).optional(),
+  })
+  .refine(
+    (data) => !data.isAdminVerified || Boolean(data.verifiedByRole),
+    {
+      message: 'Verified exam schedules must record verifiedByRole (school_admin or super_admin).',
+      path: ['verifiedByRole'],
+    }
+  );
+
+export const attendanceEntrySchema = z
+  .object({
+    schoolId: z.string().min(3),
+    classId: z.string().min(2),
+    studentId: z.string().min(2),
+    dateIso: isoCalendarDateSchema,
+    status: z.enum(['present', 'absent', 'late', 'excused']),
+    isCorrection: z.boolean().default(false),
+    correctionReason: z.string().trim().max(300).optional(),
+  })
+  .refine(
+    (data) => !data.isCorrection || Boolean(data.correctionReason && data.correctionReason.length > 0),
+    {
+      message: 'Attendance corrections must include a non-empty correctionReason for audit history.',
+      path: ['correctionReason'],
+    }
+  );
 
 /** Prevents self-registration with privileged school roles. */
 export const selfRegistrationRoleSchema = z.enum(['parent']);

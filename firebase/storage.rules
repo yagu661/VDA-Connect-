@@ -10,11 +10,26 @@ service firebase.storage {
       return request.auth != null && request.auth.token.schoolId == schoolId;
     }
 
-    function isStaff(schoolId) {
+    function isAdmin(schoolId) {
       return belongsToSchool(schoolId)
-        && (request.auth.token.role == 'teacher'
-          || request.auth.token.role == 'school_admin'
+        && (request.auth.token.role == 'school_admin'
           || request.auth.token.role == 'super_admin');
+    }
+
+    function isStaff(schoolId) {
+      return isAdmin(schoolId)
+        || (belongsToSchool(schoolId) && request.auth.token.role == 'teacher');
+    }
+
+    function isAllowedStudyMaterialType() {
+      return request.resource.contentType.matches(
+        '(application/pdf|text/plain|image/(png|jpeg|webp)|application/msword|application/vnd\\.openxmlformats-officedocument\\.(wordprocessingml\\.document|presentationml\\.presentation))'
+      );
+    }
+
+    function isAllowedBrandingImageType() {
+      // SVG intentionally excluded to avoid active-content XSS risk
+      return request.resource.contentType.matches('image/(png|jpeg|webp)');
     }
 
     match /{allPaths=**} {
@@ -23,14 +38,25 @@ service firebase.storage {
 
     match /schools/{schoolId}/study-materials/{fileName} {
       allow read: if belongsToSchool(schoolId);
-      allow write: if isStaff(schoolId)
-        && request.resource.size < 20 * 1024 * 1024;
+      allow create: if isStaff(schoolId)
+        && request.resource.size < 20 * 1024 * 1024
+        && isAllowedStudyMaterialType()
+        && request.resource.metadata.uploadedByUid == request.auth.uid;
+      allow update: if (isAdmin(schoolId)
+          || (isStaff(schoolId) && resource.metadata.uploadedByUid == request.auth.uid))
+        && request.resource.size < 20 * 1024 * 1024
+        && isAllowedStudyMaterialType();
+      allow delete: if isAdmin(schoolId)
+        || (isStaff(schoolId) && resource.metadata.uploadedByUid == request.auth.uid);
     }
 
+    // Public school logo assets only (non-PII branding); writes restricted to admins
     match /schools/{schoolId}/branding/{fileName} {
       allow read: if true;
-      allow write: if belongsToSchool(schoolId)
-        && (request.auth.token.role == 'school_admin' || request.auth.token.role == 'super_admin');
+      allow create, update: if isAdmin(schoolId)
+        && request.resource.size < 5 * 1024 * 1024
+        && isAllowedBrandingImageType();
+      allow delete: if isAdmin(schoolId);
     }
   }
 }

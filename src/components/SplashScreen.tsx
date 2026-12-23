@@ -24,8 +24,17 @@ export function SplashScreen({
     const timer = window.setTimeout(() => {
       setIsLoading(false);
     }, 600);
-    return () => window.clearTimeout(timer);
-  }, [isVisible]);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onComplete();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isVisible, onComplete]);
 
   return (
     <AnimatePresence>

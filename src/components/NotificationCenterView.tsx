@@ -194,6 +194,7 @@ export function NotificationCenterView() {
                 Sample name
                 <input
                   type="text"
+                  maxLength={40}
                   value={sampleName}
                   onChange={(e) => setSampleName(e.target.value)}
                   className="h-9 rounded-[10px] border border-line bg-surface px-3 text-sm text-ink"

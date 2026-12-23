@@ -2,6 +2,8 @@ import type {
   ExamSchedule,
   NotificationPreferences,
   ParentChildLink,
+  StudentRecord,
+  TeacherRecord,
   UserRole,
 } from '../types';
 
@@ -65,6 +67,81 @@ export function isSameSchoolScope(actorSchoolId: string, recordSchoolId: string)
   return actorSchoolId === recordSchoolId;
 }
 
+/** Checks that a student can only read their own record within the same school. */
+export function canStudentAccessOwnRecord(params: {
+  actorRole: UserRole;
+  actorUserId: string;
+  actorSchoolId: string;
+  student: Pick<StudentRecord, 'userId' | 'schoolId'>;
+}): boolean {
+  return (
+    params.actorRole === 'student' &&
+    isSameSchoolScope(params.actorSchoolId, params.student.schoolId) &&
+    params.actorUserId === params.student.userId
+  );
+}
+
+/**
+ * Checks that a teacher can access ONLY classes/subjects explicitly assigned to them
+ * within the same school.
+ */
+export function canTeacherAccessClass(params: {
+  teacher: Pick<TeacherRecord, 'schoolId' | 'assignedClasses'>;
+  targetSchoolId: string;
+  targetClassId: string;
+  targetSubjectName?: string;
+}): boolean {
+  if (!isSameSchoolScope(params.teacher.schoolId, params.targetSchoolId)) {
+    return false;
+  }
+  return params.teacher.assignedClasses.some((cls) => {
+    if (cls.classId !== params.targetClassId) return false;
+    if (params.targetSubjectName && cls.subjectName !== params.targetSubjectName) {
+      return false;
+    }
+    return true;
+  });
+}
+
+/** Checks that a teacher can read/manage ONLY students enrolled in their assigned classes. */
+export function canTeacherAccessStudent(params: {
+  teacher: Pick<TeacherRecord, 'schoolId' | 'assignedClasses'>;
+  student: Pick<StudentRecord, 'schoolId' | 'classId'>;
+}): boolean {
+  return canTeacherAccessClass({
+    teacher: params.teacher,
+    targetSchoolId: params.student.schoolId,
+    targetClassId: params.student.classId,
+  });
+}
+
+/** Checks whether a teacher may record/correct attendance for a specific student's class. */
+export function canTeacherRecordAttendance(params: {
+  actorRole: UserRole;
+  teacher: Pick<TeacherRecord, 'schoolId' | 'assignedClasses'>;
+  targetSchoolId: string;
+  targetClassId: string;
+  isCorrection?: boolean;
+  correctionReason?: string;
+}): boolean {
+  if (params.actorRole !== 'teacher' || !hasRolePermission(params.actorRole, 'take_class_attendance')) {
+    return false;
+  }
+  if (
+    !canTeacherAccessClass({
+      teacher: params.teacher,
+      targetSchoolId: params.targetSchoolId,
+      targetClassId: params.targetClassId,
+    })
+  ) {
+    return false;
+  }
+  if (params.isCorrection && !params.correctionReason?.trim()) {
+    return false;
+  }
+  return true;
+}
+
 /** Checks that a parent can only open a student record with a school-approved link in the same school. */
 export function canParentAccessStudent(params: {
   parentId: string;
@@ -90,6 +167,23 @@ export function canInitiateStudentPasswordReset(actorRole: UserRole): boolean {
   return actorRole === 'parent';
 }
 
+function isValidIsoCalendarDate(dateIso: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return false;
+  const [y, m, d] = dateIso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+function parseStrictHHMM(value: string): number | null {
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) return null;
+  const [h, m] = value.split(':').map(Number);
+  return h * 60 + m;
+}
+
 /**
  * Generates friendly, natural personalized greetings using the user's registered first name.
  */
@@ -99,9 +193,13 @@ export function buildPersonalizedGreeting(params: {
   hourOfDay: number;
   pendingHomeworkCount?: number;
 }): { title: string; body: string } {
-  const safeName = params.firstName.trim() || 'there';
+  const cleanedName = params.firstName.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  const safeName = cleanedName || 'there';
+  const clampedHour = Number.isFinite(params.hourOfDay)
+    ? Math.max(0, Math.min(23, Math.floor(params.hourOfDay)))
+    : 9;
 
-  if (params.hourOfDay < 12) {
+  if (clampedHour < 12) {
     return {
       title: `Good morning, ${safeName}`,
       body:
@@ -110,7 +208,7 @@ export function buildPersonalizedGreeting(params: {
           : `Hope you have a wonderful and productive school day.`,
     };
   }
-  if (params.hourOfDay < 17) {
+  if (clampedHour < 17) {
     return {
       title: `Good afternoon, ${safeName}`,
       body:
@@ -138,7 +236,7 @@ export interface ExamCountdownEvaluation {
 
 /**
  * Calculates exam countdown reminders STRICTLY from administrator-verified dates.
- * Refuses to emit reminders for unverified or missing exam schedules.
+ * Refuses to emit reminders for unverified, missing, or invalid calendar dates.
  */
 export function evaluateExamCountdown(params: {
   firstName: string;
@@ -146,7 +244,11 @@ export function evaluateExamCountdown(params: {
   todayIso: string;
   intervalsDays: number[];
 }): ExamCountdownEvaluation {
-  if (!params.exam.isAdminVerified || !params.exam.verifiedByRole) {
+  const hasValidVerifier =
+    params.exam.verifiedByRole === 'school_admin' ||
+    params.exam.verifiedByRole === 'super_admin';
+
+  if (params.exam.isAdminVerified !== true || !hasValidVerifier) {
     return {
       shouldNotify: false,
       daysRemaining: null,
@@ -154,9 +256,7 @@ export function evaluateExamCountdown(params: {
     };
   }
 
-  const todayMs = Date.parse(`${params.todayIso}T00:00:00Z`);
-  const examMs = Date.parse(`${params.exam.examDateIso}T00:00:00Z`);
-  if (Number.isNaN(todayMs) || Number.isNaN(examMs)) {
+  if (!isValidIsoCalendarDate(params.todayIso) || !isValidIsoCalendarDate(params.exam.examDateIso)) {
     return {
       shouldNotify: false,
       daysRemaining: null,
@@ -164,17 +264,19 @@ export function evaluateExamCountdown(params: {
     };
   }
 
+  const todayMs = Date.parse(`${params.todayIso}T00:00:00Z`);
+  const examMs = Date.parse(`${params.exam.examDateIso}T00:00:00Z`);
   const daysRemaining = Math.round((examMs - todayMs) / (1000 * 60 * 60 * 24));
   if (daysRemaining < 0) {
     return { shouldNotify: false, daysRemaining, reason: 'Examination date has already passed.' };
   }
 
-  const matchesMilestone = params.intervalsDays.includes(daysRemaining);
-  if (!matchesMilestone) {
+  const validIntervals = params.intervalsDays.filter((d) => Number.isInteger(d) && d > 0);
+  if (!validIntervals.includes(daysRemaining)) {
     return { shouldNotify: false, daysRemaining, reason: 'Not a configured reminder interval.' };
   }
 
-  const safeName = params.firstName.trim() || 'Student';
+  const safeName = params.firstName.replace(/[\u0000-\u001F\u007F]/g, '').trim() || 'Student';
   if (daysRemaining === 1) {
     return {
       shouldNotify: true,
@@ -193,22 +295,19 @@ export function evaluateExamCountdown(params: {
 }
 
 /**
- * Checks whether a timestamp (HH:MM, 24-hour) falls inside the user's configured quiet hours.
- * Correctly handles overnight spans such as 21:30 → 06:30.
+ * Checks whether a timestamp (strict 24-hour HH:MM) falls inside the user's configured quiet hours.
+ * Correctly handles overnight spans such as 21:30 → 06:30 and fails open (returns false) on invalid strings.
  */
 export function isWithinQuietHours(
   currentTimeHHMM: string,
   preferences: Pick<NotificationPreferences, 'quietHoursEnabled' | 'quietHoursStart' | 'quietHoursEnd'>
 ): boolean {
   if (!preferences.quietHoursEnabled) return false;
-  const toMinutes = (hhmm: string): number => {
-    const [h, m] = hhmm.split(':').map(Number);
-    return (h || 0) * 60 + (m || 0);
-  };
-  const now = toMinutes(currentTimeHHMM);
-  const start = toMinutes(preferences.quietHoursStart);
-  const end = toMinutes(preferences.quietHoursEnd);
+  const now = parseStrictHHMM(currentTimeHHMM);
+  const start = parseStrictHHMM(preferences.quietHoursStart);
+  const end = parseStrictHHMM(preferences.quietHoursEnd);
 
+  if (now === null || start === null || end === null) return false;
   if (start === end) return false;
   if (start < end) {
     return now >= start && now < end;

@@ -45,7 +45,7 @@ describe('BookLoader signature lifecycle', () => {
     expect(screen.queryByText('Loaded results')).not.toBeInTheDocument();
   });
 
-  it('finishes the current cycle and closes smoothly BEFORE revealing results when loading completes mid-cycle', () => {
+  it('finishes only the remaining active cycle and closes smoothly BEFORE revealing results when loading completes mid-cycle', () => {
     const phases: BookLoaderPhase[] = [];
 
     const { rerender } = render(
@@ -66,6 +66,11 @@ describe('BookLoader signature lifecycle', () => {
     });
     expect(screen.getByRole('status')).toHaveAttribute('data-book-phase', 'looping');
 
+    // Advance 600ms into the 1000ms cycle (400ms remaining)
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+
     // Data arrives mid-cycle -> must enter finishing_cycle and STILL hide results
     rerender(
       <BookLoader
@@ -81,9 +86,15 @@ describe('BookLoader signature lifecycle', () => {
     expect(screen.getByRole('status')).toHaveAttribute('data-book-phase', 'finishing_cycle');
     expect(screen.queryByText('Loaded results')).not.toBeInTheDocument();
 
-    // Advance through finishing_cycle -> must enter closing (still NOT revealed)
+    // After 399ms it must still be finishing the active cycle
     act(() => {
-      vi.advanceTimersByTime(1000);
+      vi.advanceTimersByTime(399);
+    });
+    expect(screen.getByRole('status')).toHaveAttribute('data-book-phase', 'finishing_cycle');
+
+    // At 400ms remaining elapsed -> enters closing (still NOT revealed)
+    act(() => {
+      vi.advanceTimersByTime(1);
     });
     expect(screen.getByRole('status')).toHaveAttribute('data-book-phase', 'closing');
     expect(screen.queryByText('Loaded results')).not.toBeInTheDocument();
@@ -94,6 +105,46 @@ describe('BookLoader signature lifecycle', () => {
     });
     expect(screen.getByText('Loaded results')).toBeInTheDocument();
     expect(phases).toEqual(['looping', 'finishing_cycle', 'closing', 'done']);
+  });
+
+  it('closes cleanly without entering a page-turn loop when loading completes during opening', () => {
+    const phases: BookLoaderPhase[] = [];
+
+    const { rerender } = render(
+      <BookLoader
+        isLoading={true}
+        openDurationMs={200}
+        cycleDurationMs={1000}
+        closeDurationMs={250}
+        onPhaseChange={(p) => phases.push(p)}
+      >
+        <div>Quick result</div>
+      </BookLoader>
+    );
+
+    rerender(
+      <BookLoader
+        isLoading={false}
+        openDurationMs={200}
+        cycleDurationMs={1000}
+        closeDurationMs={250}
+        onPhaseChange={(p) => phases.push(p)}
+      >
+        <div>Quick result</div>
+      </BookLoader>
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(screen.getByRole('status')).toHaveAttribute('data-book-phase', 'closing');
+    expect(screen.queryByText('Quick result')).not.toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(screen.getByText('Quick result')).toBeInTheDocument();
+    expect(phases).toEqual(['closing', 'done']);
   });
 
   it('stops safely on failure, displays error message, and triggers retry callback', () => {

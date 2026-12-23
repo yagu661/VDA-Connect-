@@ -93,6 +93,7 @@ export function BookLoader({
   const mountedRef = useRef(true);
   const timerRef = useRef<number | null>(null);
   const phaseRef = useRef<BookLoaderPhase>(phase);
+  const cycleStartedAtRef = useRef<number | null>(null);
 
   isLoadingRef.current = isLoading;
 
@@ -147,10 +148,12 @@ export function BookLoader({
         setPhaseSafe('looping');
       }
     } else {
-      if (phaseRef.current === 'opening' || phaseRef.current === 'looping') {
-        // Do NOT cut the animation short; let the current cycle complete first
+      if (phaseRef.current === 'looping') {
+        // Do NOT cut the animation short; let the active cycle finish first
         setPhaseSafe('finishing_cycle');
       }
+      // If still in 'opening', the opening timer below checks isLoadingRef.current
+      // and transitions directly to 'closing' once opening finishes.
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isLoading, error]);
@@ -176,11 +179,13 @@ export function BookLoader({
     }
 
     if (phase === 'opening') {
+      cycleStartedAtRef.current = null;
       timerRef.current = window.setTimeout(() => {
         if (!mountedRef.current) return;
-        setPhaseSafe(isLoadingRef.current ? 'looping' : 'finishing_cycle');
+        setPhaseSafe(isLoadingRef.current ? 'looping' : 'closing');
       }, openDurationMs);
     } else if (phase === 'looping') {
+      cycleStartedAtRef.current = Date.now();
       timerRef.current = window.setTimeout(() => {
         if (!mountedRef.current) return;
         if (isLoadingRef.current) {
@@ -190,6 +195,9 @@ export function BookLoader({
         }
       }, cycleDurationMs);
     } else if (phase === 'finishing_cycle') {
+      const elapsed =
+        cycleStartedAtRef.current !== null ? Date.now() - cycleStartedAtRef.current : 0;
+      const remainingMs = Math.max(0, cycleDurationMs - elapsed);
       timerRef.current = window.setTimeout(() => {
         if (!mountedRef.current) return;
         if (isLoadingRef.current) {
@@ -198,8 +206,9 @@ export function BookLoader({
         } else {
           setPhaseSafe('closing');
         }
-      }, cycleDurationMs);
+      }, remainingMs);
     } else if (phase === 'closing') {
+      cycleStartedAtRef.current = null;
       timerRef.current = window.setTimeout(() => {
         if (!mountedRef.current) return;
         setPhaseSafe('done');
