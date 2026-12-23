@@ -6,14 +6,14 @@ const PHASE_ROADMAP = [
   {
     phase: 'Phase 1',
     title: 'Foundation, branding, design system, motion & architecture',
-    status: 'Current scope (implemented)',
+    status: 'Completed & verified',
     tone: 'text-success',
   },
   {
-    phase: 'Phase 2',
-    title: 'Authentication, OTP parent registration, student account generation & imports',
-    status: 'Planned — not started',
-    tone: 'text-ink-muted',
+    phase: 'Phase 2A',
+    title: 'Secure authentication architecture, OTP parent registration, student resets & CSV/XLSX imports',
+    status: 'Foundation implemented (awaiting live SMS & cloud credentials)',
+    tone: 'text-primary',
   },
   {
     phase: 'Phase 3',

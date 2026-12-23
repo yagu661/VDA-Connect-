@@ -340,3 +340,120 @@ export function formatInr(amount: number): string {
     maximumFractionDigits: 0,
   }).format(amount);
 }
+
+/**
+ * Phase 2A — Authentication, Provisioning & Import Pure Business Logic
+ */
+
+export function normalizeIndianMobile(raw: string): string | null {
+  const digits = raw.replace(/[\s\-()]/g, '');
+  const match = digits.match(/^(?:\+?91)?([6-9]\d{9})$/);
+  return match ? match[1] : null;
+}
+
+export function toIndianE164(mobile10: string): string {
+  const normalized = normalizeIndianMobile(mobile10);
+  if (!normalized) {
+    throw new Error('Invalid 10-digit Indian mobile number.');
+  }
+  return `+91${normalized}`;
+}
+
+export function maskIndianMobile(raw: string): string {
+  const normalized = normalizeIndianMobile(raw);
+  if (!normalized) return '+91 ••••• •••••';
+  return `+91 ••••• •${normalized.slice(-4)}`;
+}
+
+/**
+ * Derives a deterministic, URL-safe student username from official school identity.
+ * Collision resolution appends a short numeric suffix when needed.
+ */
+export function generateStudentUsername(params: {
+  fullName: string;
+  admissionId: string;
+  existingUsernames?: ReadonlySet<string>;
+}): string {
+  const nameTokens = params.fullName
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  const first = (nameTokens[0] || 'student').slice(0, 14);
+  const last = nameTokens.length > 1 ? nameTokens[nameTokens.length - 1].slice(0, 14) : '';
+  const admissionTail = params.admissionId
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+    .slice(-4) || '0000';
+
+  const base = last ? `${first}.${last}.${admissionTail}` : `${first}.${admissionTail}`;
+  if (!params.existingUsernames || !params.existingUsernames.has(base)) {
+    return base;
+  }
+
+  let counter = 2;
+  while (params.existingUsernames.has(`${base}.${counter}`)) {
+    counter += 1;
+  }
+  return `${base}.${counter}`;
+}
+
+/** Enforces who may assign a given target role within a school. */
+export function canAssignRole(params: {
+  actorRole: UserRole;
+  actorSchoolId: string;
+  targetSchoolId: string;
+  targetRole: UserRole;
+}): boolean {
+  if (params.actorRole === 'super_admin') {
+    return true;
+  }
+  if (params.actorRole !== 'school_admin') {
+    return false;
+  }
+  if (!isSameSchoolScope(params.actorSchoolId, params.targetSchoolId)) {
+    return false;
+  }
+  // School admins may manage school-level roles only — never super_admin
+  return params.targetRole !== 'super_admin';
+}
+
+/** Enforces who may edit/deactivate an existing account. */
+export function canManageAccount(params: {
+  actorUid: string;
+  actorRole: UserRole;
+  actorSchoolId: string;
+  targetUid: string;
+  targetRole: UserRole;
+  targetSchoolId: string;
+}): boolean {
+  if (params.actorRole === 'super_admin') {
+    return true;
+  }
+  if (params.actorRole !== 'school_admin') {
+    return false;
+  }
+  if (!isSameSchoolScope(params.actorSchoolId, params.targetSchoolId)) {
+    return false;
+  }
+  if (params.targetRole === 'super_admin') {
+    return false;
+  }
+  // Prevent accidental self-lockout / self-privilege changes by school_admin
+  if (params.actorUid === params.targetUid) {
+    return false;
+  }
+  return true;
+}
+
+/** Neutralizes leading spreadsheet formula characters for safe display/export. */
+export function neutralizeCsvCell(value: string): string {
+  const trimmed = value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+  if (/^[=+\-@\t\r]/.test(trimmed)) {
+    return `'${trimmed}`;
+  }
+  return trimmed;
+}
+

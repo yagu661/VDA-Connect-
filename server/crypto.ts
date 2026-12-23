@@ -1,0 +1,134 @@
+import crypto from 'crypto';
+
+/**
+ * VDA Connect — Phase 2A Cryptographic Primitives (Server Only)
+ * Uses Node.js built-in crypto: scrypt for password/OTP hashes,
+ * HMAC-SHA256 for blind mobile-number indexes, CSPRNG for tokens and passwords.
+ */
+
+const SCRYPT_KEY_LEN = 64;
+const SCRYPT_PARAMS = { N: 16384, r: 8, p: 1 } as const;
+
+export interface PasswordHashRecord {
+  algorithm: 'scrypt';
+  saltHex: string;
+  hashHex: string;
+}
+
+const EPHEMERAL_PHONE_SECRET = crypto.randomBytes(32);
+const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32);
+
+function getPhoneIndexSecret(): Buffer {
+  const fromEnv = process.env.AUTH_PHONE_INDEX_SECRET?.trim();
+  if (fromEnv && fromEnv.length >= 16) {
+    return Buffer.from(fromEnv, 'utf8');
+  }
+  return EPHEMERAL_PHONE_SECRET;
+}
+
+function getSessionSecret(): Buffer {
+  const fromEnv = process.env.AUTH_SESSION_SECRET?.trim();
+  if (fromEnv && fromEnv.length >= 16) {
+    return Buffer.from(fromEnv, 'utf8');
+  }
+  return EPHEMERAL_SESSION_SECRET;
+}
+
+/**
+ * Hashes a secret (password or OTP code) using salted scrypt.
+ * Never stores plaintext passwords or plaintext OTPs.
+ */
+export function hashSecret(secret: string): PasswordHashRecord {
+  const salt = crypto.randomBytes(16);
+  const derived = crypto.scryptSync(secret, salt, SCRYPT_KEY_LEN, SCRYPT_PARAMS);
+  return {
+    algorithm: 'scrypt',
+    saltHex: salt.toString('hex'),
+    hashHex: derived.toString('hex'),
+  };
+}
+
+/** Verifies a secret against a stored scrypt hash using constant-time comparison. */
+export function verifySecret(secret: string, stored: PasswordHashRecord): boolean {
+  if (!secret || !stored?.saltHex || !stored?.hashHex) return false;
+  try {
+    const salt = Buffer.from(stored.saltHex, 'hex');
+    const expected = Buffer.from(stored.hashHex, 'hex');
+    const derived = crypto.scryptSync(secret, salt, expected.length, SCRYPT_PARAMS);
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Computes a school-scoped keyed HMAC-SHA256 blind index for an Indian E.164 mobile number.
+ * Prevents raw phone-number enumeration indexes in the database.
+ */
+export function computeMobileBlindIndex(schoolId: string, mobileE164: string): string {
+  return crypto
+    .createHmac('sha256', getPhoneIndexSecret())
+    .update(`${schoolId}::${mobileE164}`)
+    .digest('hex');
+}
+
+/** Hashes an opaque bearer session or registration token before storing it server-side. */
+export function hashOpaqueToken(rawToken: string): string {
+  return crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(rawToken)
+    .digest('hex');
+}
+
+export function generateOpaqueToken(byteLength = 32): string {
+  return crypto.randomBytes(byteLength).toString('base64url');
+}
+
+export function generateRandomId(prefix: string): string {
+  return `${prefix}-${crypto.randomBytes(8).toString('hex')}`;
+}
+
+/** Generates a 6-digit numeric OTP using a cryptographically secure PRNG. */
+export function generateSixDigitOtp(): string {
+  return String(crypto.randomInt(100000, 1000000));
+}
+
+const UPPER_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // Excludes I, O
+const LOWER_CHARS = 'abcdefghijkmnopqrstuvwxyz'; // Excludes l
+const DIGIT_CHARS = '23456789'; // Excludes 0, 1
+const SYMBOL_CHARS = '@#$%&*';
+const ALL_SAFE_CHARS = UPPER_CHARS + LOWER_CHARS + DIGIT_CHARS + SYMBOL_CHARS;
+
+function pickChar(alphabet: string): string {
+  return alphabet[crypto.randomInt(0, alphabet.length)];
+}
+
+/**
+ * Generates a high-entropy random student password satisfying all policy checks
+ * and omitting visually ambiguous characters for easier one-time handoff to parents.
+ */
+export function generateSecureStudentPassword(length = 14): string {
+  const safeLength = Math.max(12, length);
+  const chars: string[] = [
+    pickChar(UPPER_CHARS),
+    pickChar(LOWER_CHARS),
+    pickChar(DIGIT_CHARS),
+    pickChar(SYMBOL_CHARS),
+  ];
+
+  while (chars.length < safeLength) {
+    chars.push(pickChar(ALL_SAFE_CHARS));
+  }
+
+  // Fisher-Yates shuffle with CSPRNG
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = crypto.randomInt(0, i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join('');
+}
+
+export function isUsingEphemeralAuthSecrets(): boolean {
+  return !process.env.AUTH_PHONE_INDEX_SECRET?.trim() || !process.env.AUTH_SESSION_SECRET?.trim();
+}

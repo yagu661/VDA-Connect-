@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { MotionConfig, motion } from 'framer-motion';
 import {
   LayoutDashboard,
+  ShieldCheck,
   Bell,
   BookOpen,
   Palette,
@@ -21,6 +22,7 @@ import { SCHOOL_IDENTITY } from '@packages/design-tokens';
 import type { AppSectionId, PreviewRole, ThemeMode } from '@packages/types';
 import { SplashScreen } from './components/SplashScreen';
 import { RoleDashboards } from './components/RoleDashboards';
+import { AuthPortalView } from './components/auth/AuthPortalView';
 import { NotificationCenterView } from './components/NotificationCenterView';
 import { MotionAndLoaderLab } from './components/MotionAndLoaderLab';
 import { DesignSystemView } from './components/DesignSystemView';
@@ -33,6 +35,7 @@ const NAV_ITEMS: Array<{
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: 'overview', label: 'Dashboard preview', shortLabel: 'Home', icon: LayoutDashboard },
+  { id: 'auth', label: 'Accounts & Auth', shortLabel: 'Auth', icon: ShieldCheck },
   { id: 'notifications', label: 'Notifications', shortLabel: 'Alerts', icon: Bell },
   { id: 'motion_lab', label: 'Book loader & motion', shortLabel: 'Motion', icon: BookOpen },
   { id: 'design_system', label: 'Design system', shortLabel: 'Design', icon: Palette },
@@ -185,7 +188,7 @@ export default function App() {
                 </span>
               </div>
               <div className="hidden lg:flex items-center gap-2 text-sm text-ink-secondary whitespace-nowrap">
-                <span>Phase 1</span>
+                <span>Phase 2A</span>
                 <span aria-hidden="true" className="text-ink-muted">/</span>
                 <span className="font-medium text-ink">{currentNav.label}</span>
               </div>
@@ -275,6 +278,7 @@ export default function App() {
                   onOpenNotifications={() => setActiveSection('notifications')}
                 />
               )}
+              {activeSection === 'auth' && <AuthPortalView />}
               {activeSection === 'notifications' && <NotificationCenterView />}
               {activeSection === 'motion_lab' && <MotionAndLoaderLab />}
               {activeSection === 'design_system' && (
@@ -287,18 +291,18 @@ export default function App() {
             <footer className="pt-6 border-t border-line text-xs text-ink-muted flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <p className="max-w-2xl leading-relaxed">{SCHOOL_IDENTITY.disclaimer}</p>
               <span className="whitespace-nowrap shrink-0">
-                VDA Connect · Phase 1 Foundation
+                VDA Connect · Phase 2A Auth Foundation
               </span>
             </footer>
           </main>
         </div>
 
-        {/* Mobile Fixed Bottom Navigation Bar (5 tabs, >=44px targets, animated active indicator) */}
+        {/* Mobile Fixed Bottom Navigation Bar (6 tabs, >=44px targets, animated active indicator) */}
         <nav
           aria-label="Mobile navigation"
           className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-surface/94 backdrop-blur-md border-t border-line pb-safe"
         >
-          <div className="grid grid-cols-5 h-15">
+          <div className="grid grid-cols-6 h-15">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = activeSection === item.id;

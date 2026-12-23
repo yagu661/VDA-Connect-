@@ -224,9 +224,182 @@ export interface AuditLogEntry {
   actorRole: UserRole;
   actorName: string;
   action: string;
-  entityType: 'attendance' | 'fees' | 'exam_schedule' | 'parent_link' | 'notice' | 'role';
+  entityType:
+    | 'attendance'
+    | 'fees'
+    | 'exam_schedule'
+    | 'parent_link'
+    | 'notice'
+    | 'role'
+    | 'auth'
+    | 'student_import'
+    | 'credential_reset'
+    | 'account_status';
   timestampLabel: string;
   summary: string;
+}
+
+/** Phase 2A — Authentication, Provisioning & Account Management Types */
+
+export type OtpDeliveryStatus =
+  | 'sent'
+  | 'provider_not_configured'
+  | 'rate_limited'
+  | 'error';
+
+export type OtpChallengePurpose = 'parent_registration' | 'password_reset';
+
+export interface AuthSessionUser {
+  uid: string;
+  schoolId: string;
+  role: UserRole;
+  displayName: string;
+  firstName: string;
+  email?: string;
+  username?: string;
+  mobileMasked?: string;
+  isActive: boolean;
+  isSyntheticDemo: boolean;
+  studentId?: string;
+  linkedStudentIds?: string[];
+}
+
+export interface ParentRegistrationInitResponse {
+  challengeId: string;
+  deliveryStatus: OtpDeliveryStatus;
+  expiresInSeconds: number;
+  resendCooldownSeconds: number;
+  maxAttempts: number;
+  message: string;
+  smsConfigured: boolean;
+}
+
+export interface OtpVerifyResponse {
+  verified: true;
+  registrationToken: string;
+  expiresInSeconds: number;
+  message: string;
+}
+
+export interface ParentRegistrationCompleteResponse {
+  user: AuthSessionUser;
+  accessToken: string;
+  linkedStudentCount: number;
+  linkedStudents: Array<{
+    studentId: string;
+    displayName: string;
+    className: string;
+    sectionName: string;
+    admissionCode: string;
+    username: string;
+  }>;
+  message: string;
+}
+
+export interface OneTimeStudentCredential {
+  studentId: string;
+  studentName: string;
+  admissionCode: string;
+  username: string;
+  /** Generated strictly with CSPRNG and returned once in memory; never persisted in plaintext. */
+  oneTimePassword: string;
+  generatedAtIso: string;
+  studentCanChangePassword: false;
+  notice: string;
+}
+
+export interface StudentCredentialMeta {
+  studentId: string;
+  schoolId: string;
+  username: string;
+  passwordHashAlgorithm: 'scrypt';
+  studentCanChangePassword: false;
+  parentManagedOnly: true;
+  resetCount: number;
+  lastResetAtIso?: string;
+  lastResetByUid?: string;
+  updatedAtIso: string;
+}
+
+export interface StaffAccountSummary {
+  uid: string;
+  schoolId: string;
+  role: UserRole;
+  displayName: string;
+  firstName: string;
+  email: string;
+  employeeCode?: string;
+  department?: string;
+  isActive: boolean;
+  createdAtIso: string;
+  isSyntheticDemo: boolean;
+}
+
+export interface StudentImportRow {
+  rowNumber: number;
+  admissionId: string;
+  fullName: string;
+  className: string;
+  sectionName: string;
+  rollNumber: number;
+  parentMobile: string;
+  academicYear: string;
+  schoolId?: string;
+  parentName?: string;
+  relationship?: 'mother' | 'father' | 'guardian';
+}
+
+export type ImportIssueSeverity = 'error' | 'warning';
+
+export interface StudentImportIssue {
+  rowNumber: number;
+  field: string;
+  severity: ImportIssueSeverity;
+  code:
+    | 'INVALID_FIELD'
+    | 'DUPLICATE_ADMISSION_IN_FILE'
+    | 'DUPLICATE_ADMISSION_EXISTING'
+    | 'CONFLICTING_PARENT_MOBILE'
+    | 'SCHOOL_MISMATCH'
+    | 'ACADEMIC_YEAR_MISMATCH';
+  message: string;
+}
+
+export interface StudentImportValidationReport {
+  schoolId: string;
+  academicYear: string;
+  fileName: string;
+  totalRows: number;
+  validRowsCount: number;
+  errorCount: number;
+  warningCount: number;
+  canCommit: boolean;
+  previewRows: Array<
+    StudentImportRow & {
+      generatedUsername: string;
+      status: 'valid' | 'warning' | 'error';
+      issues: StudentImportIssue[];
+    }
+  >;
+  issues: StudentImportIssue[];
+}
+
+export interface StudentImportCommitResult {
+  batchId: string;
+  schoolId: string;
+  academicYear: string;
+  importedCount: number;
+  linkedParentsCount: number;
+  committedAtIso: string;
+  auditLogId: string;
+  provisionedStudents: Array<{
+    studentId: string;
+    admissionId: string;
+    displayName: string;
+    username: string;
+    className: string;
+    sectionName: string;
+  }>;
 }
 
 /** Signature Opening-Book Loader lifecycle states */
@@ -243,6 +416,7 @@ export type BookLoaderSize = 'sm' | 'md' | 'fullscreen';
 
 export type AppSectionId =
   | 'overview'
+  | 'auth'
   | 'notifications'
   | 'motion_lab'
   | 'design_system'

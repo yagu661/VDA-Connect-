@@ -1,0 +1,289 @@
+import { DEMO_SCHOOL, DEMO_STUDENTS } from '../packages/synthetic-data';
+import {
+  maskIndianMobile,
+  normalizeIndianMobile,
+  toIndianE164,
+} from '../packages/business-logic';
+import type {
+  AuditLogEntry,
+  OtpChallengePurpose,
+  ParentChildLink,
+  StudentCredentialMeta,
+  UserRole,
+} from '../packages/types';
+import {
+  computeMobileBlindIndex,
+  generateRandomId,
+  hashSecret,
+  type PasswordHashRecord,
+} from './crypto';
+
+/**
+ * VDA Connect — Phase 2A Multi-School Authentication Store (Server Only)
+ *
+ * Strictly scoped by `schoolId`. Keeps zero plaintext passwords or OTPs.
+ * Pre-seeded ONLY with clearly marked synthetic demonstration school admission records
+ * (no hardcoded login passwords — admin access uses `VDA_ADMIN_BOOTSTRAP_PASSWORD`
+ * or the one-time first-run setup flow; parent accounts register via OTP + password).
+ */
+
+export interface StoredSchoolRecord {
+  id: string;
+  name: string;
+  shortName: string;
+  academicYear: string;
+  isDemoInstance: boolean;
+}
+
+export interface StoredUserAccount {
+  uid: string;
+  schoolId: string;
+  role: UserRole;
+  displayName: string;
+  firstName: string;
+  email?: string;
+  username?: string;
+  mobileBlindIndex?: string;
+  mobileMasked?: string;
+  passwordHash: PasswordHashRecord;
+  isActive: boolean;
+  tokenVersion: number;
+  isSyntheticDemo: boolean;
+  studentId?: string;
+  employeeCode?: string;
+  department?: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface StoredStudentAdmission {
+  studentId: string;
+  schoolId: string;
+  userId?: string;
+  admissionCode: string;
+  username: string;
+  displayName: string;
+  firstName: string;
+  classId: string;
+  className: string;
+  sectionName: string;
+  rollNumber: number;
+  academicYear: string;
+  parentMobileBlindIndex: string;
+  parentMobileMasked: string;
+  parentName?: string;
+  relationship: 'mother' | 'father' | 'guardian';
+  isSyntheticDemo: boolean;
+  createdAtIso: string;
+}
+
+export interface StoredOtpChallenge {
+  challengeId: string;
+  schoolId: string;
+  purpose: OtpChallengePurpose;
+  mobileBlindIndex: string;
+  /** True only if an eligible official admission record (or existing parent for reset) matched. */
+  isEligibleTarget: boolean;
+  /** Salted scrypt hash of the 6-digit OTP; null when target is ineligible (enumeration safety). */
+  otpHash: PasswordHashRecord | null;
+  expiresAtMs: number;
+  resendAvailableAtMs: number;
+  resendCount: number;
+  maxResends: number;
+  attempts: number;
+  maxAttempts: number;
+  consumed: boolean;
+  createdAtMs: number;
+}
+
+export interface StoredRegistrationToken {
+  tokenHash: string;
+  schoolId: string;
+  purpose: OtpChallengePurpose;
+  mobileBlindIndex: string;
+  expiresAtMs: number;
+  consumed: boolean;
+}
+
+export interface StoredSessionRecord {
+  tokenHash: string;
+  uid: string;
+  schoolId: string;
+  role: UserRole;
+  tokenVersion: number;
+  expiresAtMs: number;
+  createdAtMs: number;
+}
+
+export interface StoredImportBatch {
+  batchId: string;
+  schoolId: string;
+  academicYear: string;
+  fileName: string;
+  importedCount: number;
+  linkedParentsCount: number;
+  committedByUid: string;
+  committedByName: string;
+  committedAtIso: string;
+  auditLogId: string;
+}
+
+export interface RateLimitBucket {
+  count: number;
+  windowStartMs: number;
+}
+
+export interface AuthDataStore {
+  schools: Map<string, StoredSchoolRecord>;
+  users: Map<string, StoredUserAccount>;
+  students: Map<string, StoredStudentAdmission>;
+  parentChildLinks: Map<string, ParentChildLink & { parentUid: string }>;
+  studentCredentialMeta: Map<string, StudentCredentialMeta>;
+  challenges: Map<string, StoredOtpChallenge>;
+  registrationTokens: Map<string, StoredRegistrationToken>;
+  sessions: Map<string, StoredSessionRecord>;
+  importBatches: Map<string, StoredImportBatch>;
+  auditLogs: AuditLogEntry[];
+  rateLimits: Map<string, RateLimitBucket>;
+  failedLogins: Map<string, { count: number; lockedUntilMs: number }>;
+  claimedBootstrapSchools: Set<string>;
+}
+
+/**
+ * Fictional demo mobile number used strictly for automated eligibility demonstration.
+ * Shown clearly in docs/UI as synthetic demo data — never a real person's number.
+ */
+export const DEMO_SYNTHETIC_PARENT_MOBILE = '9000004321';
+export const DEMO_SECONDARY_SCHOOL_ID = 'northstar-academy-demo';
+
+function deriveFirstName(fullName: string): string {
+  const parts = fullName.trim().split(/\s+/);
+  return parts[0] || fullName.trim();
+}
+
+export function createSeededAuthStore(options?: { seedSyntheticDemo?: boolean }): AuthDataStore {
+  const seedDemo = options?.seedSyntheticDemo ?? true;
+  const nowIso = new Date().toISOString();
+
+  const store: AuthDataStore = {
+    schools: new Map(),
+    users: new Map(),
+    students: new Map(),
+    parentChildLinks: new Map(),
+    studentCredentialMeta: new Map(),
+    challenges: new Map(),
+    registrationTokens: new Map(),
+    sessions: new Map(),
+    importBatches: new Map(),
+    auditLogs: [],
+    rateLimits: new Map(),
+    failedLogins: new Map(),
+    claimedBootstrapSchools: new Set(),
+  };
+
+  if (seedDemo) {
+    store.schools.set(DEMO_SCHOOL.id, {
+      id: DEMO_SCHOOL.id,
+      name: DEMO_SCHOOL.name,
+      shortName: DEMO_SCHOOL.shortName,
+      academicYear: '2026-27',
+      isDemoInstance: true,
+    });
+
+    store.schools.set(DEMO_SECONDARY_SCHOOL_ID, {
+      id: DEMO_SECONDARY_SCHOOL_ID,
+      name: 'Northstar Academy (Second Tenant Demo)',
+      shortName: 'Northstar Academy',
+      academicYear: '2026-27',
+      isDemoInstance: true,
+    });
+
+    const demoMobile10 = normalizeIndianMobile(DEMO_SYNTHETIC_PARENT_MOBILE)!;
+    const demoMobileHash = computeMobileBlindIndex(DEMO_SCHOOL.id, toIndianE164(demoMobile10));
+    const demoMobileMasked = maskIndianMobile(demoMobile10);
+
+    // Seed official synthetic student admission records WITHOUT pre-set plaintext passwords
+    for (const stu of DEMO_STUDENTS) {
+      store.students.set(stu.id, {
+        studentId: stu.id,
+        schoolId: DEMO_SCHOOL.id,
+        userId: undefined, // Provisioned upon parent registration/admin activation
+        admissionCode: stu.admissionCode,
+        username: stu.username,
+        displayName: stu.displayName,
+        firstName: stu.firstName,
+        classId: stu.classId,
+        className: stu.className,
+        sectionName: stu.sectionName,
+        rollNumber: stu.rollNumber,
+        academicYear: '2026-27',
+        parentMobileBlindIndex: demoMobileHash,
+        parentMobileMasked: demoMobileMasked,
+        parentName: 'Debashish Sen (Synthetic Demo)',
+        relationship: 'father',
+        isSyntheticDemo: true,
+        createdAtIso: nowIso,
+      });
+    }
+
+    // Seed one synthetic student in the second school tenant to verify cross-school isolation
+    const otherMobileHash = computeMobileBlindIndex(
+      DEMO_SECONDARY_SCHOOL_ID,
+      toIndianE164('9000008877')
+    );
+    store.students.set('stu-northstar-01', {
+      studentId: 'stu-northstar-01',
+      schoolId: DEMO_SECONDARY_SCHOOL_ID,
+      admissionCode: 'NSA-2026-0011',
+      username: 'riya.das.0011',
+      displayName: 'Riya Das (Demo)',
+      firstName: 'Riya',
+      classId: 'cls-7a',
+      className: 'Class VII',
+      sectionName: 'Section A',
+      rollNumber: 3,
+      academicYear: '2026-27',
+      parentMobileBlindIndex: otherMobileHash,
+      parentMobileMasked: maskIndianMobile('9000008877'),
+      parentName: 'Suman Das (Synthetic Demo)',
+      relationship: 'mother',
+      isSyntheticDemo: true,
+      createdAtIso: nowIso,
+    });
+
+    store.auditLogs.push({
+      id: generateRandomId('aud'),
+      schoolId: DEMO_SCHOOL.id,
+      actorRole: 'super_admin',
+      actorName: 'System Seed (Synthetic Demo)',
+      action: 'Initialized synthetic admission roster',
+      entityType: 'auth',
+      timestampLabel: 'Demo seed',
+      summary:
+        'Loaded 2 fictional student admission records for Phase 2A parent OTP registration testing (no live credentials stored).',
+    });
+  }
+
+  // If server-side bootstrap password is configured via process.env, provision initial school_admin
+  const envAdminPass = process.env.VDA_ADMIN_BOOTSTRAP_PASSWORD?.trim();
+  if (envAdminPass && envAdminPass.length >= 10 && store.schools.has(DEMO_SCHOOL.id)) {
+    const adminUid = 'usr-env-admin-vda';
+    store.users.set(adminUid, {
+      uid: adminUid,
+      schoolId: DEMO_SCHOOL.id,
+      role: 'school_admin',
+      displayName: 'School Administrator',
+      firstName: deriveFirstName('School Administrator'),
+      email: 'admin@vda-demo.invalid',
+      passwordHash: hashSecret(envAdminPass),
+      isActive: true,
+      tokenVersion: 1,
+      isSyntheticDemo: true,
+      createdAtIso: nowIso,
+      updatedAtIso: nowIso,
+    });
+    store.claimedBootstrapSchools.add(DEMO_SCHOOL.id);
+  }
+
+  return store;
+}

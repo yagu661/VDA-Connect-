@@ -616,4 +616,41 @@ describe('VDA Connect — Live Firebase Emulator Security Rules Suite', () => {
       )
     );
   });
+
+  it('locks Phase 2A auth collections to server-only and blocks schoolId mutation on users', async () => {
+    const adminDb = ctxFor('admin-a', 'school_admin', SCHOOL_A).firestore();
+    const superDb = ctxFor('super-a', 'super_admin', SCHOOL_A).firestore();
+    const parentDb = ctxFor('parent-a', 'parent', SCHOOL_A).firestore();
+    const studentDb = ctxFor('stu-uid-1', 'student', SCHOOL_A).firestore();
+
+    const serverOnlyCollections = [
+      `schools/${SCHOOL_A}/admissionMobileIndex/hash-abc`,
+      `schools/${SCHOOL_A}/authChallenges/chl-1`,
+      `schools/${SCHOOL_A}/registrationTokens/tok-1`,
+      `schools/${SCHOOL_A}/studentCredentialMeta/stu-1`,
+    ];
+
+    for (const docPath of serverOnlyCollections) {
+      await assertFails(getDoc(doc(adminDb, docPath)));
+      await assertFails(setDoc(doc(adminDb, docPath), { schoolId: SCHOOL_A }));
+      await assertFails(getDoc(doc(superDb, docPath)));
+      await assertFails(setDoc(doc(superDb, docPath), { schoolId: SCHOOL_A }));
+      await assertFails(getDoc(doc(parentDb, docPath)));
+      await assertFails(getDoc(doc(studentDb, docPath)));
+    }
+
+    // importBatches: admins may read own school; nobody may write from client
+    await assertSucceeds(getDoc(doc(adminDb, `schools/${SCHOOL_A}/importBatches/imp-1`)));
+    await assertFails(setDoc(doc(adminDb, `schools/${SCHOOL_A}/importBatches/imp-1`), { schoolId: SCHOOL_A }));
+    await assertFails(getDoc(doc(parentDb, `schools/${SCHOOL_A}/importBatches/imp-1`)));
+
+    // school_admin cannot move a user across schoolId boundaries
+    await assertFails(
+      updateDoc(doc(adminDb, `schools/${SCHOOL_A}/users/stu-uid-1`), { schoolId: SCHOOL_B })
+    );
+    // school_admin cannot escalate their own role
+    await assertFails(
+      updateDoc(doc(adminDb, `schools/${SCHOOL_A}/users/admin-a`), { role: 'super_admin' })
+    );
+  });
 });

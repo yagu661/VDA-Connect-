@@ -86,9 +86,33 @@ service cloud.firestore {
           && (request.resource.data.role != 'super_admin' || isSuperAdmin());
         allow update: if isAdmin(schoolId)
           && hasMatchingSchoolId(schoolId)
+          && request.resource.data.schoolId == resource.data.schoolId
           && (resource.data.role != 'super_admin' || isSuperAdmin())
-          && (request.resource.data.role != 'super_admin' || isSuperAdmin());
+          && (request.resource.data.role != 'super_admin' || isSuperAdmin())
+          && (request.auth.uid != userId || isSuperAdmin() || request.resource.data.role == resource.data.role);
         allow delete: if false;
+      }
+
+      // Phase 2A server-only authentication, blind mobile index, OTP challenge & import collections
+      match /admissionMobileIndex/{mobileHash} {
+        allow read, write: if false;
+      }
+
+      match /authChallenges/{challengeId} {
+        allow read, write: if false;
+      }
+
+      match /registrationTokens/{tokenHash} {
+        allow read, write: if false;
+      }
+
+      match /studentCredentialMeta/{studentId} {
+        allow read, write: if false;
+      }
+
+      match /importBatches/{batchId} {
+        allow read: if isAdmin(schoolId);
+        allow write: if false;
       }
 
       // Teacher-to-class assignments managed exclusively by backend / Admin SDK
