@@ -38,12 +38,18 @@ service firebase.storage {
 
     match /schools/{schoolId}/study-materials/{fileName} {
       allow read: if belongsToSchool(schoolId);
-      allow create: if isStaff(schoolId)
+      // Firebase Storage evaluates `create` for uploads even when a path already exists;
+      // require `resource == null` so staff cannot overwrite another teacher's file via upload.
+      allow create: if resource == null
+        && isStaff(schoolId)
         && request.resource.size < 20 * 1024 * 1024
         && isAllowedStudyMaterialType()
         && request.resource.metadata.uploadedByUid == request.auth.uid;
-      allow update: if (isAdmin(schoolId)
-          || (isStaff(schoolId) && resource.metadata.uploadedByUid == request.auth.uid))
+      allow update: if resource != null
+        && (isAdmin(schoolId)
+            || (isStaff(schoolId)
+                && resource.metadata.uploadedByUid == request.auth.uid
+                && request.resource.metadata.uploadedByUid == resource.metadata.uploadedByUid))
         && request.resource.size < 20 * 1024 * 1024
         && isAllowedStudyMaterialType();
       allow delete: if isAdmin(schoolId)
