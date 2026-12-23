@@ -62,8 +62,10 @@ export interface StoredStudentAdmission {
   schoolId: string;
   userId?: string;
   admissionCode: string;
+  admissionCodeLower?: string;
   username: string;
   displayName: string;
+  displayNameLower?: string;
   firstName: string;
   classId: string;
   className: string;

@@ -1,25 +1,36 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type { AuthSessionUser } from '../packages/types';
-import { AuthService, AuthServiceError } from './authService';
+import { AuthService, AuthServiceError, SESSION_TTL_MS } from './authService';
 import { createEnvSmsProvider, type SmsOtpProvider } from './smsProvider';
 import type { AuthDataStore } from './authStore';
+import type { AuthRepository } from './authRepository';
+import type { AuthStorageBackend } from './firebaseAdmin';
 import { MAX_IMPORT_BYTES, parseStudentImportFile } from './importParser';
 
 /**
- * VDA Connect — Phase 2A Express API Factory
+ * VDA Connect — Phase 2B Express API Factory
  * Mounts /api/auth/*, /api/parent/*, /api/student/*, and /api/admin/*
- * with strict input validation, Bearer token auth, tenant isolation, and security headers.
+ * with async persistent repository backing, HttpOnly; Secure; SameSite=None; Partitioned
+ * session cookies + CSRF validation (Origin / X-Requested-With), Bearer token support,
+ * strict tenant isolation, and security headers.
  */
+
+export const SESSION_COOKIE_NAME = 'vda_session';
+const SESSION_MAX_AGE_SECONDS = Math.floor(SESSION_TTL_MS / 1000);
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 interface AuthedRequest extends Request {
   authUser?: AuthSessionUser;
   rawToken?: string;
+  authSource?: 'bearer' | 'cookie';
 }
 
 export interface CreateAppOptions {
+  repository?: AuthRepository;
   store?: AuthDataStore;
   smsProvider?: SmsOtpProvider;
   clock?: () => number;
+  storageBackend?: AuthStorageBackend;
 }
 
 function getBearerToken(req: Request): string | null {
@@ -29,15 +40,77 @@ function getBearerToken(req: Request): string | null {
   return match ? match[1].trim() : null;
 }
 
+function parseCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  const segments = cookieHeader.split(';');
+  for (const seg of segments) {
+    const idx = seg.indexOf('=');
+    if (idx === -1) continue;
+    const key = seg.slice(0, idx).trim();
+    if (key === name) {
+      const raw = seg.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveRequestToken(req: Request): { token: string | null; source: 'bearer' | 'cookie' | null } {
+  const bearer = getBearerToken(req);
+  if (bearer) return { token: bearer, source: 'bearer' };
+  const cookieToken = parseCookieValue(req.header('cookie'), SESSION_COOKIE_NAME);
+  if (cookieToken) return { token: cookieToken, source: 'cookie' };
+  return { token: null, source: null };
+}
+
+function isCsrfSafeForCookieMutation(req: Request): boolean {
+  if (req.header('x-requested-with') === 'VDA-Connect') {
+    return true;
+  }
+  const origin = req.header('origin');
+  if (!origin) return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const expectedHost = (
+      req.header('x-forwarded-host')?.split(',')[0].trim() ||
+      req.header('host') ||
+      ''
+    ).toLowerCase();
+    return Boolean(expectedHost && originHost === expectedHost);
+  } catch {
+    return false;
+  }
+}
+
+function setSessionCookie(res: Response, rawToken: string): void {
+  res.append(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=${SESSION_MAX_AGE_SECONDS}`
+  );
+}
+
+function clearSessionCookie(res: Response): void {
+  res.append(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=0`
+  );
+}
+
 function getClientKey(req: Request): string {
   return req.ip || req.socket?.remoteAddress || 'unknown';
 }
 
 export function createApiRouter(options?: CreateAppOptions) {
   const service = new AuthService({
+    repository: options?.repository,
     store: options?.store,
     smsProvider: options?.smsProvider ?? createEnvSmsProvider(),
     clock: options?.clock,
+    storageBackend: options?.storageBackend,
   });
 
   const router = express.Router();
@@ -50,12 +123,22 @@ export function createApiRouter(options?: CreateAppOptions) {
     next();
   });
 
-  const requireAuth = (req: AuthedRequest, _res: Response, next: NextFunction) => {
+  const requireAuth = async (req: AuthedRequest, _res: Response, next: NextFunction) => {
     try {
-      const token = getBearerToken(req);
-      const user = service.authenticateToken(token);
+      const { token, source } = resolveRequestToken(req);
+      if (source === 'cookie' && MUTATING_METHODS.has(req.method.toUpperCase())) {
+        if (!isCsrfSafeForCookieMutation(req)) {
+          throw new AuthServiceError(
+            403,
+            'CSRF_REJECTED',
+            'Cross-site state-changing request rejected.'
+          );
+        }
+      }
+      const user = await service.authenticateToken(token);
       req.authUser = user;
       req.rawToken = token || undefined;
+      req.authSource = source || undefined;
       next();
     } catch (err) {
       next(err);
@@ -63,15 +146,21 @@ export function createApiRouter(options?: CreateAppOptions) {
   };
 
   // Public auth status & integration readiness (no secrets returned)
-  router.get('/auth/status', (req, res) => {
-    const schoolId = typeof req.query.schoolId === 'string' ? req.query.schoolId : 'vda-krishnapur-demo';
-    res.json(service.getPublicStatus(schoolId));
+  router.get('/auth/status', async (req, res, next) => {
+    try {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : 'vda-krishnapur-demo';
+      res.json(await service.getPublicStatus(schoolId));
+    } catch (err) {
+      next(err);
+    }
   });
 
-  // One-time initial administrator setup (locks immediately once claimed or env-configured)
-  router.post('/auth/bootstrap-admin', (req, res, next) => {
+  // One-time initial administrator setup (locks atomically once claimed or env-configured)
+  router.post('/auth/bootstrap-admin', async (req, res, next) => {
     try {
-      const result = service.bootstrapInitialAdmin(req.body);
+      const result = await service.bootstrapInitialAdmin(req.body);
+      setSessionCookie(res, result.accessToken);
       res.status(201).json(result);
     } catch (err) {
       next(err);
@@ -102,18 +191,19 @@ export function createApiRouter(options?: CreateAppOptions) {
     }
   });
 
-  router.post('/auth/otp/verify', (req, res, next) => {
+  router.post('/auth/otp/verify', async (req, res, next) => {
     try {
-      const result = service.verifyOtpChallenge(req.body, getClientKey(req));
+      const result = await service.verifyOtpChallenge(req.body, getClientKey(req));
       res.status(200).json(result);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/auth/parent/register/complete', (req, res, next) => {
+  router.post('/auth/parent/register/complete', async (req, res, next) => {
     try {
-      const result = service.completeParentRegistration(req.body);
+      const result = await service.completeParentRegistration(req.body);
+      setSessionCookie(res, result.accessToken);
       res.status(201).json(result);
     } catch (err) {
       next(err);
@@ -134,9 +224,10 @@ export function createApiRouter(options?: CreateAppOptions) {
     }
   });
 
-  router.post('/auth/forgot-password/complete', (req, res, next) => {
+  router.post('/auth/forgot-password/complete', async (req, res, next) => {
     try {
-      const result = service.completeParentPasswordReset(req.body);
+      const result = await service.completeParentPasswordReset(req.body);
+      clearSessionCookie(res);
       res.status(200).json(result);
     } catch (err) {
       next(err);
@@ -144,180 +235,294 @@ export function createApiRouter(options?: CreateAppOptions) {
   });
 
   // Role-specific sign-in endpoints
-  router.post('/auth/login/parent', (req, res, next) => {
+  router.post('/auth/login/parent', async (req, res, next) => {
     try {
-      res.json(service.loginParent(req.body));
+      const result = await service.loginParent(req.body);
+      setSessionCookie(res, result.accessToken);
+      res.json(result);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/auth/login/student', (req, res, next) => {
+  router.post('/auth/login/student', async (req, res, next) => {
     try {
-      res.json(service.loginStudent(req.body));
+      const result = await service.loginStudent(req.body);
+      setSessionCookie(res, result.accessToken);
+      res.json(result);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/auth/login/staff', (req, res, next) => {
+  router.post('/auth/login/staff', async (req, res, next) => {
     try {
-      res.json(service.loginStaff(req.body));
+      const result = await service.loginStaff(req.body);
+      setSessionCookie(res, result.accessToken);
+      res.json(result);
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
-    res.json({ user: req.authUser });
+  router.get('/auth/me', (req: AuthedRequest, res, next) => {
+    void requireAuth(req, res, (err) => {
+      if (err) return next(err);
+      res.json({ user: req.authUser });
+    });
   });
 
-  router.post('/auth/logout', (req, res) => {
-    service.logout(getBearerToken(req));
-    res.json({ signedOut: true });
+  router.post('/auth/logout', async (req, res, next) => {
+    try {
+      const { token, source } = resolveRequestToken(req);
+      if (source === 'cookie' && !isCsrfSafeForCookieMutation(req)) {
+        throw new AuthServiceError(
+          403,
+          'CSRF_REJECTED',
+          'Cross-site state-changing request rejected.'
+        );
+      }
+      await service.logout(token);
+      clearSessionCookie(res);
+      res.json({ signedOut: true });
+    } catch (err) {
+      next(err);
+    }
   });
+
+  const withAuth =
+    (handler: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void> | void) =>
+    (req: AuthedRequest, res: Response, next: NextFunction) => {
+      void requireAuth(req, res, (err) => {
+        if (err) return next(err);
+        Promise.resolve(handler(req, res, next)).catch(next);
+      });
+    };
 
   // Student self-password-change is strictly blocked by policy
-  router.post('/student/password/change', requireAuth, (req: AuthedRequest, _res, next) => {
-    try {
+  router.post(
+    '/student/password/change',
+    withAuth((req) => {
       service.rejectStudentSelfPasswordChange(req.authUser!);
-    } catch (err) {
-      next(err);
-    }
-  });
+    })
+  );
 
   // Parent linked children & parent-only student password reset
-  router.get('/parent/children', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
-      res.json({ children: service.listLinkedChildrenForParent(req.authUser!) });
-    } catch (err) {
-      next(err);
-    }
-  });
+  router.get(
+    '/parent/children',
+    withAuth(async (req, res) => {
+      res.json({ children: await service.listLinkedChildrenForParent(req.authUser!) });
+    })
+  );
 
   router.post(
     '/parent/students/:studentId/reset-password',
-    requireAuth,
-    (req: AuthedRequest, res, next) => {
-      try {
-        const credential = service.resetStudentPasswordByParent(req.authUser!, req.params.studentId);
-        res.status(200).json(credential);
-      } catch (err) {
-        next(err);
-      }
-    }
+    withAuth(async (req, res) => {
+      const credential = await service.resetStudentPasswordByParent(
+        req.authUser!,
+        String(req.params.studentId)
+      );
+      res.status(200).json(credential);
+    })
   );
 
-  // Admin staff account management (strictly schoolId-scoped)
-  router.get('/admin/staff', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
+  // Admin staff account management (strictly schoolId-scoped, cursor-paginated)
+  router.get(
+    '/admin/staff',
+    withAuth(async (req, res) => {
       const schoolId =
         typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
-      res.json({ staff: service.listStaffAccounts(req.authUser!, schoolId) });
-    } catch (err) {
-      next(err);
-    }
-  });
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const cursor = typeof req.query.cursor === 'string' && req.query.cursor.trim() ? req.query.cursor.trim() : undefined;
+      const roleParam = typeof req.query.role === 'string' && req.query.role.trim() ? req.query.role.trim() : undefined;
+      const isActiveParam =
+        req.query.isActive === 'true' ? true : req.query.isActive === 'false' ? false : undefined;
 
-  router.post('/admin/staff', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
-      const created = service.createStaffAccount(req.authUser!, req.body);
-      res.status(201).json({ staff: created });
-    } catch (err) {
-      next(err);
-    }
-  });
+      const page = await service.listStaffAccountsPaginated(req.authUser!, {
+        schoolId,
+        role: roleParam as Parameters<typeof service.listStaffAccountsPaginated>[1]['role'],
+        isActive: isActiveParam,
+        limit: Number.isFinite(limitRaw) ? limitRaw : undefined,
+        cursor,
+      });
+      res.json({ staff: page.items, nextCursor: page.nextCursor, hasMore: page.hasMore });
+    })
+  );
 
-  router.patch('/admin/staff/:uid', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
-      const updated = service.updateStaffAccount(req.authUser!, req.params.uid, req.body);
-      res.json({ staff: updated });
-    } catch (err) {
-      next(err);
-    }
-  });
+  // Admin student directory (strictly schoolId-scoped, cursor-paginated for 5,000+ rosters)
+  router.get(
+    '/admin/students',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const cursor = typeof req.query.cursor === 'string' && req.query.cursor.trim() ? req.query.cursor.trim() : undefined;
+      const classId = typeof req.query.classId === 'string' && req.query.classId.trim() ? req.query.classId.trim() : undefined;
+      const sectionName = typeof req.query.sectionName === 'string' && req.query.sectionName.trim() ? req.query.sectionName.trim() : undefined;
+      const academicYear = typeof req.query.academicYear === 'string' && req.query.academicYear.trim() ? req.query.academicYear.trim() : undefined;
+      const search = typeof req.query.search === 'string' && req.query.search.trim() ? req.query.search.trim() : undefined;
+      const searchField = req.query.searchField === 'admissionCode' ? 'admissionCode' : 'name';
 
-  // Admin CSV/XLSX import dry-run validation & commit
-  const handleImport = async (req: AuthedRequest, res: Response, next: NextFunction, commit: boolean) => {
-    try {
-      const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : '';
-      const fileBase64 = typeof req.body?.fileBase64 === 'string' ? req.body.fileBase64 : '';
-      const academicYear = typeof req.body?.academicYear === 'string' ? req.body.academicYear : '';
+      const page = await service.listStudentsPaginated(req.authUser!, {
+        schoolId,
+        classId,
+        sectionName,
+        academicYear,
+        search,
+        searchField,
+        limit: Number.isFinite(limitRaw) ? limitRaw : undefined,
+        cursor,
+      });
+      res.json({ students: page.items, nextCursor: page.nextCursor, hasMore: page.hasMore });
+    })
+  );
+
+  // Admin multi-parent link management (supports multiple verified parents per student)
+  router.get(
+    '/admin/students/:studentId/parents',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const parents = await service.listApprovedParentsForStudent(
+        req.authUser!,
+        schoolId,
+        String(req.params.studentId)
+      );
+      res.json({ parents });
+    })
+  );
+
+  router.post(
+    '/admin/parent-links',
+    withAuth(async (req, res) => {
       const schoolId =
         typeof req.body?.schoolId === 'string' && req.body.schoolId.trim()
           ? req.body.schoolId.trim()
           : req.authUser!.schoolId;
+      const link = await service.linkApprovedParentToStudent(req.authUser!, {
+        schoolId,
+        parentUid: typeof req.body?.parentUid === 'string' ? req.body.parentUid : '',
+        studentId: typeof req.body?.studentId === 'string' ? req.body.studentId : '',
+        relationship: req.body?.relationship,
+      });
+      res.status(201).json({ link });
+    })
+  );
 
-      if (!fileName || !fileBase64) {
-        throw new AuthServiceError(400, 'MISSING_FILE', 'Upload a .csv or .xlsx student roster file.');
-      }
+  router.post(
+    '/admin/staff',
+    withAuth(async (req, res) => {
+      const created = await service.createStaffAccount(req.authUser!, req.body);
+      res.status(201).json({ staff: created });
+    })
+  );
 
-      const buffer = Buffer.from(fileBase64, 'base64');
-      if (buffer.length > MAX_IMPORT_BYTES) {
-        throw new AuthServiceError(413, 'FILE_TOO_LARGE', 'Import file exceeds the 5 MB safety limit.');
-      }
+  router.patch(
+    '/admin/staff/:uid',
+    withAuth(async (req, res) => {
+      const updated = await service.updateStaffAccount(
+        req.authUser!,
+        String(req.params.uid),
+        req.body
+      );
+      res.json({ staff: updated });
+    })
+  );
 
-      const parsed = await parseStudentImportFile({ fileName, buffer });
-      if (parsed.missingHeaders.length > 0) {
-        throw new AuthServiceError(
-          400,
-          'MISSING_HEADERS',
-          `Missing required column header(s): ${parsed.missingHeaders.join(', ')}.`
-        );
-      }
+  // Admin CSV/XLSX import dry-run validation & commit
+  const handleImport = async (req: AuthedRequest, res: Response, commit: boolean) => {
+    const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : '';
+    const fileBase64 = typeof req.body?.fileBase64 === 'string' ? req.body.fileBase64 : '';
+    const academicYear = typeof req.body?.academicYear === 'string' ? req.body.academicYear : '';
+    const schoolId =
+      typeof req.body?.schoolId === 'string' && req.body.schoolId.trim()
+        ? req.body.schoolId.trim()
+        : req.authUser!.schoolId;
 
-      if (commit) {
-        const result = service.commitStudentImport({
-          actor: req.authUser!,
-          schoolId,
-          academicYear,
-          fileName,
-          records: parsed.records,
-        });
-        res.status(201).json(result);
-        return;
-      }
+    if (!fileName || !fileBase64) {
+      throw new AuthServiceError(400, 'MISSING_FILE', 'Upload a .csv or .xlsx student roster file.');
+    }
 
-      const report = service.validateStudentImport({
+    const buffer = Buffer.from(fileBase64, 'base64');
+    if (buffer.length > MAX_IMPORT_BYTES) {
+      throw new AuthServiceError(413, 'FILE_TOO_LARGE', 'Import file exceeds the 5 MB safety limit.');
+    }
+
+    let parsed;
+    try {
+      parsed = await parseStudentImportFile({ fileName, buffer });
+    } catch (err) {
+      throw new AuthServiceError(
+        400,
+        'PARSE_ERROR',
+        err instanceof Error ? err.message : 'Unable to parse the uploaded roster file.'
+      );
+    }
+
+    if (parsed.missingHeaders.length > 0) {
+      throw new AuthServiceError(
+        400,
+        'MISSING_HEADERS',
+        `Missing required column header(s): ${parsed.missingHeaders.join(', ')}.`
+      );
+    }
+
+    if (commit) {
+      const result = await service.commitStudentImport({
         actor: req.authUser!,
         schoolId,
         academicYear,
         fileName,
         records: parsed.records,
       });
-      res.status(200).json(report);
-    } catch (err) {
-      if (err instanceof AuthServiceError) {
-        next(err);
-        return;
-      }
-      next(
-        new AuthServiceError(
-          400,
-          'PARSE_ERROR',
-          err instanceof Error ? err.message : 'Unable to parse the uploaded roster file.'
-        )
-      );
+      res.status(201).json(result);
+      return;
     }
+
+    const report = await service.validateStudentImport({
+      actor: req.authUser!,
+      schoolId,
+      academicYear,
+      fileName,
+      records: parsed.records,
+    });
+    res.status(200).json(report);
   };
 
-  router.post('/admin/students/import/validate', requireAuth, (req: AuthedRequest, res, next) => {
-    void handleImport(req, res, next, false);
-  });
+  router.post(
+    '/admin/students/import/validate',
+    withAuth(async (req, res) => {
+      await handleImport(req, res, false);
+    })
+  );
 
-  router.post('/admin/students/import/commit', requireAuth, (req: AuthedRequest, res, next) => {
-    void handleImport(req, res, next, true);
-  });
+  router.post(
+    '/admin/students/import/commit',
+    withAuth(async (req, res) => {
+      await handleImport(req, res, true);
+    })
+  );
 
-  router.get('/admin/audit-logs', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
+  router.get(
+    '/admin/audit-logs',
+    withAuth(async (req, res) => {
       const schoolId =
         typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
-      res.json({ logs: service.listAuditLogs(req.authUser!, schoolId) });
-    } catch (err) {
-      next(err);
-    }
-  });
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const cursor = typeof req.query.cursor === 'string' && req.query.cursor.trim() ? req.query.cursor.trim() : undefined;
+      const entityType =
+        typeof req.query.entityType === 'string' && req.query.entityType.trim()
+          ? (req.query.entityType.trim() as Parameters<typeof service.listAuditLogsPaginated>[1]['entityType'])
+          : undefined;
+      const page = await service.listAuditLogsPaginated(req.authUser!, {
+        schoolId,
+        entityType,
+        limit: Number.isFinite(limitRaw) ? limitRaw : undefined,
+        cursor,
+      });
+      res.json({ logs: page.items, nextCursor: page.nextCursor, hasMore: page.hasMore });
+    })
+  );
 
   // Centralized error responder (never leaks stack traces or secrets)
   router.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {

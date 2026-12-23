@@ -424,7 +424,7 @@ export function AuthPortalView() {
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-1">
           <p className="text-xs font-medium text-ink-muted">
-            Phase 2A · Secure authentication foundation & account management
+            Phase 2B · Persistent authentication storage & account management
           </p>
           <h1 className="font-display text-2xl sm:text-[28px] font-bold tracking-tight text-ink">
             Accounts & Access
@@ -459,7 +459,7 @@ export function AuthPortalView() {
         </div>
       </div>
 
-      {/* Honest external integration notice (SMS & Live Cloud Auth) */}
+      {/* Honest external integration notice (SMS & Auth Persistence Backend) */}
       <div
         role="note"
         className="rounded-2xl border border-line bg-warning-soft/80 px-4 py-3 text-xs text-warning flex items-start gap-2.5"
@@ -470,8 +470,11 @@ export function AuthPortalView() {
           {status?.smsProviderConfigured
             ? `SMS gateway (${status.smsProviderName}) is configured.`
             : 'Live SMS OTP delivery is not configured yet—OTP codes are never simulated as delivered in production. Connect a DLT-registered SMS provider (e.g., MSG91, Twilio, or AWS SNS) via server secrets before live parent verification.'}
-          {!status?.firebaseAdminConfigured &&
-            ' Live cloud identity sync is also pending project credentials; server APIs currently operate against the local Phase 2A reference store using salted scrypt hashes and synthetic demo records.'}
+          {status?.storageBackend === 'firestore'
+            ? ' Persistent Firestore storage is active via Firebase Admin SDK.'
+            : status?.storageBackend === 'firestore_emulator'
+            ? ' Connected to local Firebase Firestore Emulator for persistent development testing (not production).'
+            : ' Live Firebase Admin credentials are not configured in this preview; APIs currently run on the non-persistent in-memory preview store using salted scrypt hashes and synthetic demo records (blocked in production).'}
         </p>
       </div>
 
@@ -780,7 +783,7 @@ export function AuthPortalView() {
                 </li>
                 <li className="flex items-start gap-2.5">
                   <span className="h-1.5 w-1.5 rounded-full bg-[#76A9FF] mt-1.5 shrink-0" />
-                  <span><strong className="text-white">Session safety:</strong> Bearer tokens stay in memory only—never saved to browser storage—and revoke immediately on role change, reset, or deactivation.</span>
+                  <span><strong className="text-white">Session safety:</strong> Sessions persist server-side as hashed tokens via <span className="font-mono">HttpOnly; Secure; SameSite=None; Partitioned</span> cookies (with CSRF protection) and in-memory bearer headers—never <span className="font-mono">localStorage</span>—and revoke immediately on logout, role change, reset, or deactivation.</span>
                 </li>
               </ul>
             </Card>

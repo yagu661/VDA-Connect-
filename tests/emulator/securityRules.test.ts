@@ -653,4 +653,39 @@ describe('VDA Connect — Live Firebase Emulator Security Rules Suite', () => {
       updateDoc(doc(adminDb, `schools/${SCHOOL_A}/users/admin-a`), { role: 'super_admin' })
     );
   });
+
+  it('locks all Phase 2B top-level auth lookup collections and school-scoped lock collections to server-only', async () => {
+    const unauthDb = testEnv.unauthenticatedContext().firestore();
+    const adminDb = ctxFor('admin-a', 'school_admin', SCHOOL_A).firestore();
+    const superDb = ctxFor('super-a', 'super_admin', SCHOOL_A).firestore();
+    const parentDb = ctxFor('parent-a', 'parent', SCHOOL_A).firestore();
+    const studentDb = ctxFor('stu-uid-1', 'student', SCHOOL_A).firestore();
+
+    const phase2bServerOnlyPaths = [
+      'authSessions/hash-session-1',
+      'authRegistrationTokens/hash-reg-1',
+      'authChallenges/chl-top-1',
+      'authRateLimits/hash-bucket-1',
+      'authFailedLogins/hash-lock-1',
+      'authUserDirectory/usr-1',
+      `schools/${SCHOOL_A}/parentMobileLocks/hash-mob-1`,
+      `schools/${SCHOOL_A}/staffEmailLocks/hash-email-1`,
+      `schools/${SCHOOL_A}/admissionCodeLocks/hash-code-1`,
+      `schools/${SCHOOL_A}/studentUsernameLocks/hash-user-1`,
+      `schools/${SCHOOL_A}/bootstrapLock/initial`,
+    ];
+
+    for (const docPath of phase2bServerOnlyPaths) {
+      await assertFails(getDoc(doc(unauthDb, docPath)));
+      await assertFails(setDoc(doc(unauthDb, docPath), { schoolId: SCHOOL_A }));
+      await assertFails(getDoc(doc(adminDb, docPath)));
+      await assertFails(setDoc(doc(adminDb, docPath), { schoolId: SCHOOL_A }));
+      await assertFails(getDoc(doc(superDb, docPath)));
+      await assertFails(setDoc(doc(superDb, docPath), { schoolId: SCHOOL_A }));
+      await assertFails(getDoc(doc(parentDb, docPath)));
+      await assertFails(setDoc(doc(parentDb, docPath), { schoolId: SCHOOL_A }));
+      await assertFails(getDoc(doc(studentDb, docPath)));
+      await assertFails(setDoc(doc(studentDb, docPath), { schoolId: SCHOOL_A }));
+    }
+  });
 });

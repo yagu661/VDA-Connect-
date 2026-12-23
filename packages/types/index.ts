@@ -392,6 +392,7 @@ export interface StudentImportCommitResult {
   linkedParentsCount: number;
   committedAtIso: string;
   auditLogId: string;
+  chunksCommitted?: number;
   provisionedStudents: Array<{
     studentId: string;
     admissionId: string;

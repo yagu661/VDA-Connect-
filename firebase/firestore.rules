@@ -73,6 +73,31 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Phase 2B top-level server-only authentication lookup, session, challenge & throttling collections
+    match /authSessions/{tokenHash} {
+      allow read, write: if false;
+    }
+
+    match /authRegistrationTokens/{tokenHash} {
+      allow read, write: if false;
+    }
+
+    match /authChallenges/{challengeId} {
+      allow read, write: if false;
+    }
+
+    match /authRateLimits/{bucketHash} {
+      allow read, write: if false;
+    }
+
+    match /authFailedLogins/{keyHash} {
+      allow read, write: if false;
+    }
+
+    match /authUserDirectory/{uid} {
+      allow read, write: if false;
+    }
+
     match /schools/{schoolId} {
       allow read: if belongsToSchool(schoolId);
       // Only super_admin manages school tenant records
@@ -93,8 +118,28 @@ service cloud.firestore {
         allow delete: if false;
       }
 
-      // Phase 2A server-only authentication, blind mobile index, OTP challenge & import collections
+      // Phase 2A/2B server-only authentication, blind mobile index, uniqueness locks & bootstrap collections
       match /admissionMobileIndex/{mobileHash} {
+        allow read, write: if false;
+      }
+
+      match /parentMobileLocks/{mobileHash} {
+        allow read, write: if false;
+      }
+
+      match /staffEmailLocks/{emailHash} {
+        allow read, write: if false;
+      }
+
+      match /admissionCodeLocks/{codeHash} {
+        allow read, write: if false;
+      }
+
+      match /studentUsernameLocks/{usernameHash} {
+        allow read, write: if false;
+      }
+
+      match /bootstrapLock/{lockId} {
         allow read, write: if false;
       }
 

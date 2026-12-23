@@ -2,7 +2,6 @@ import {
   canAssignRole,
   canInitiateStudentPasswordReset,
   canManageAccount,
-  canParentAccessStudent,
   generateStudentUsername,
   isSameSchoolScope,
   maskIndianMobile,
@@ -35,9 +34,7 @@ import type {
   StaffAccountSummary,
   StudentImportCommitResult,
   StudentImportIssue,
-  StudentImportRow,
   StudentImportValidationReport,
-  UserRole,
 } from '../packages/types';
 import {
   computeMobileBlindIndex,
@@ -53,16 +50,33 @@ import {
   verifySecret,
 } from './crypto';
 import type { SmsOtpProvider } from './smsProvider';
-import {
-  createSeededAuthStore,
-  type AuthDataStore,
-  type StoredStudentAdmission,
-  type StoredUserAccount,
+import type {
+  AuthDataStore,
+  StoredOtpChallenge,
+  StoredStudentAdmission,
+  StoredUserAccount,
 } from './authStore';
+import {
+  DEFAULT_PAGE_SIZE,
+  MAX_PAGE_SIZE,
+  type AuditLogPageQuery,
+  type AuthRepository,
+  type ExistingAdmissionLockSummary,
+  type PageResult,
+  type ParentChildLinkRecord,
+  type StaffPageQuery,
+  type StudentPageQuery,
+} from './authRepository';
+import { InMemoryAuthRepository } from './inMemoryAuthRepository';
+import type { AuthStorageBackend } from './firebaseAdmin';
 import type { RawImportRecord } from './importParser';
 
 /**
- * VDA Connect — Phase 2A Secure Authentication & Account Service (Server Only)
+ * VDA Connect — Phase 2B Secure Authentication & Account Service (Server Only)
+ *
+ * All persistence operations go through the async atomic `AuthRepository` contract.
+ * Production uses `FirestoreAuthRepository` (Firebase Admin SDK); in-memory preview
+ * fallback is strictly forbidden when `NODE_ENV === 'production'`.
  */
 
 export const OTP_TTL_MS = 5 * 60 * 1000; // 5 minutes
@@ -92,9 +106,12 @@ export class AuthServiceError extends Error {
 }
 
 export interface AuthServiceOptions {
+  repository?: AuthRepository;
+  /** Legacy test convenience (non-production ONLY). */
   store?: AuthDataStore;
   smsProvider: SmsOtpProvider;
   clock?: () => number;
+  storageBackend?: AuthStorageBackend;
 }
 
 function deriveFirstName(fullName: string): string {
@@ -111,55 +128,67 @@ function formatShortTimestamp(ms: number): string {
   return new Date(ms).toISOString().replace('T', ' · ').slice(0, 19);
 }
 
+function hasEnvAdminOverride(): boolean {
+  const pass = process.env.VDA_ADMIN_BOOTSTRAP_PASSWORD?.trim();
+  return Boolean(pass && pass.length >= 10);
+}
+
 export class AuthService {
-  readonly store: AuthDataStore;
+  readonly repo: AuthRepository;
   readonly smsProvider: SmsOtpProvider;
+  readonly storageBackend: AuthStorageBackend;
   private readonly now: () => number;
 
   constructor(options: AuthServiceOptions) {
-    this.store = options.store ?? createSeededAuthStore();
+    if (options.repository) {
+      this.repo = options.repository;
+      this.storageBackend =
+        options.storageBackend ??
+        (options.repository instanceof InMemoryAuthRepository ? 'memory_preview' : 'firestore');
+    } else {
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error(
+          'AuthService requires an explicit persistent FirestoreAuthRepository in production.'
+        );
+      }
+      this.repo = new InMemoryAuthRepository({ store: options.store });
+      this.storageBackend = options.storageBackend ?? 'memory_preview';
+    }
+
     this.smsProvider = options.smsProvider;
     this.now = options.clock ?? (() => Date.now());
   }
 
-  private appendAuditLog(entry: Omit<AuditLogEntry, 'id' | 'timestampLabel'>): AuditLogEntry {
-    const log: AuditLogEntry = {
-      ...entry,
-      id: generateRandomId('aud'),
-      timestampLabel: formatShortTimestamp(this.now()),
-    };
-    this.store.auditLogs.unshift(log);
-    return log;
+  /** Exposed strictly for legacy non-production tests that inspect in-memory state. */
+  get store(): AuthDataStore {
+    if (this.repo instanceof InMemoryAuthRepository) {
+      return this.repo.store;
+    }
+    throw new Error('Direct in-memory store access is unavailable when using persistent Firestore.');
   }
 
-  private checkRateLimit(bucketKey: string, limit = RATE_LIMIT_MAX_PER_WINDOW): void {
-    const nowMs = this.now();
-    const existing = this.store.rateLimits.get(bucketKey);
-    if (!existing || nowMs - existing.windowStartMs > RATE_LIMIT_WINDOW_MS) {
-      this.store.rateLimits.set(bucketKey, { count: 1, windowStartMs: nowMs });
-      return;
-    }
-    if (existing.count >= limit) {
+  private async checkRateLimit(bucketKey: string, limit = RATE_LIMIT_MAX_PER_WINDOW): Promise<void> {
+    const result = await this.repo.checkAndIncrementRateLimitAtomic(
+      bucketKey,
+      limit,
+      RATE_LIMIT_WINDOW_MS,
+      this.now()
+    );
+    if (!result.allowed) {
       throw new AuthServiceError(
         429,
         'RATE_LIMITED',
         'Too many attempts. Please wait a few minutes before trying again.'
       );
     }
-    existing.count += 1;
   }
 
-  private toSessionUser(account: StoredUserAccount): AuthSessionUser {
+  private async toSessionUser(account: StoredUserAccount): Promise<AuthSessionUser> {
     const linkedStudentIds =
       account.role === 'parent'
-        ? Array.from(this.store.parentChildLinks.values())
-            .filter(
-              (l) =>
-                l.schoolId === account.schoolId &&
-                l.parentUid === account.uid &&
-                l.verificationStatus === 'school_approved'
-            )
-            .map((l) => l.studentId)
+        ? (await this.repo.listApprovedParentLinks(account.schoolId, account.uid)).map(
+            (l) => l.studentId
+          )
         : undefined;
 
     return {
@@ -178,25 +207,44 @@ export class AuthService {
     };
   }
 
-  private issueSession(account: StoredUserAccount): string {
+  private buildSessionRecord(account: StoredUserAccount): {
+    rawToken: string;
+    record: {
+      tokenHash: string;
+      uid: string;
+      schoolId: string;
+      role: StoredUserAccount['role'];
+      tokenVersion: number;
+      expiresAtMs: number;
+      createdAtMs: number;
+    };
+  } {
     const rawToken = generateOpaqueToken(32);
     const tokenHash = hashOpaqueToken(rawToken);
     const nowMs = this.now();
-    this.store.sessions.set(tokenHash, {
-      tokenHash,
-      uid: account.uid,
-      schoolId: account.schoolId,
-      role: account.role,
-      tokenVersion: account.tokenVersion,
-      expiresAtMs: nowMs + SESSION_TTL_MS,
-      createdAtMs: nowMs,
-    });
+    return {
+      rawToken,
+      record: {
+        tokenHash,
+        uid: account.uid,
+        schoolId: account.schoolId,
+        role: account.role,
+        tokenVersion: account.tokenVersion,
+        expiresAtMs: nowMs + SESSION_TTL_MS,
+        createdAtMs: nowMs,
+      },
+    };
+  }
+
+  private async issueSession(account: StoredUserAccount): Promise<string> {
+    const { rawToken, record } = this.buildSessionRecord(account);
+    await this.repo.createSession(record);
     return rawToken;
   }
 
   /** Returns public, non-PII configuration status for the UI (no secrets exposed). */
-  getPublicStatus(schoolId: string) {
-    const schools = Array.from(this.store.schools.values()).map((s) => ({
+  async getPublicStatus(schoolId: string) {
+    const schools = (await this.repo.listSchools()).map((s) => ({
       id: s.id,
       name: s.name,
       shortName: s.shortName,
@@ -204,66 +252,57 @@ export class AuthService {
       isDemoInstance: s.isDemoInstance,
     }));
 
-    const hasEnvAdmin = Boolean(
-      process.env.VDA_ADMIN_BOOTSTRAP_PASSWORD?.trim() &&
-        process.env.VDA_ADMIN_BOOTSTRAP_PASSWORD.trim().length >= 10
-    );
-    const hasAnyAdmin = Array.from(this.store.users.values()).some(
-      (u) =>
-        u.schoolId === schoolId &&
-        (u.role === 'school_admin' || u.role === 'super_admin')
-    );
+    const hasEnvAdmin = hasEnvAdminOverride();
+    const [hasAnyAdmin, isClaimed] = await Promise.all([
+      this.repo.hasAnyAdmin(schoolId),
+      this.repo.isBootstrapClaimed(schoolId),
+    ]);
+
+    const firebaseAdminConfigured =
+      this.storageBackend === 'firestore' || this.storageBackend === 'firestore_emulator';
+    const ephemeralPreviewSecrets = isUsingEphemeralAuthSecrets();
 
     return {
       schools,
       smsProviderConfigured: this.smsProvider.isConfigured,
       smsProviderName: this.smsProvider.providerName,
-      firebaseAdminConfigured: Boolean(
-        process.env.FIREBASE_PROJECT_ID?.trim() && process.env.FIREBASE_CLIENT_EMAIL?.trim()
-      ),
-      ephemeralPreviewSecrets: isUsingEphemeralAuthSecrets(),
-      adminBootstrapRequired: !hasEnvAdmin && !hasAnyAdmin && !this.store.claimedBootstrapSchools.has(schoolId),
+      firebaseAdminConfigured,
+      storageBackend: this.storageBackend,
+      ephemeralPreviewSecrets,
+      adminBootstrapRequired: !hasEnvAdmin && !hasAnyAdmin && !isClaimed,
       adminEnvOverrideActive: hasEnvAdmin,
+      productionReady:
+        this.storageBackend === 'firestore' &&
+        this.smsProvider.isConfigured &&
+        !ephemeralPreviewSecrets,
     };
   }
 
-  /** One-time first-run school_admin setup when no env passcode or admin account exists yet. */
-  bootstrapInitialAdmin(rawInput: unknown): { user: AuthSessionUser; accessToken: string } {
+  /** One-time first-run school_admin setup locked atomically via bootstrapLock/initial. */
+  async bootstrapInitialAdmin(
+    rawInput: unknown
+  ): Promise<{ user: AuthSessionUser; accessToken: string }> {
     const parsed = bootstrapAdminSchema.safeParse(rawInput);
     if (!parsed.success) {
-      throw new AuthServiceError(400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid input.');
-    }
-
-    const { schoolId, displayName, email, password } = parsed.data;
-    if (!this.store.schools.has(schoolId)) {
-      throw new AuthServiceError(404, 'SCHOOL_NOT_FOUND', 'School identifier was not found.');
-    }
-
-    const hasEnvOverride = Boolean(
-      process.env.VDA_ADMIN_BOOTSTRAP_PASSWORD?.trim() &&
-        process.env.VDA_ADMIN_BOOTSTRAP_PASSWORD.trim().length >= 10
-    );
-    const existingAdmin = Array.from(this.store.users.values()).some(
-      (u) => u.schoolId === schoolId && (u.role === 'school_admin' || u.role === 'super_admin')
-    );
-
-    if (hasEnvOverride || existingAdmin || this.store.claimedBootstrapSchools.has(schoolId)) {
       throw new AuthServiceError(
-        409,
-        'BOOTSTRAP_LOCKED',
-        'Initial administrator setup is already complete and locked for this school.'
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid input.'
       );
     }
 
-    const nowIso = new Date(this.now()).toISOString();
+    const { schoolId, displayName, email, password } = parsed.data;
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
     const uid = generateRandomId('usr-adm');
+
     const account: StoredUserAccount = {
       uid,
       schoolId,
       role: 'school_admin',
       displayName,
       firstName: deriveFirstName(displayName),
-      email,
+      email: email.toLowerCase(),
       passwordHash: hashSecret(password),
       isActive: true,
       tokenVersion: 1,
@@ -271,40 +310,56 @@ export class AuthService {
       createdAtIso: nowIso,
       updatedAtIso: nowIso,
     };
-    this.store.users.set(uid, account);
-    this.store.claimedBootstrapSchools.add(schoolId);
 
-    this.appendAuditLog({
+    const { rawToken, record: session } = this.buildSessionRecord(account);
+    const outcome = await this.repo.claimInitialAdminAtomic({
       schoolId,
-      actorRole: 'school_admin',
-      actorName: displayName,
-      action: 'Claimed initial school administrator account',
-      entityType: 'auth',
-      summary: 'Completed one-time initial administrator setup; bootstrap endpoint is now locked.',
+      account,
+      hasEnvOverride: hasEnvAdminOverride(),
+      session,
+      auditLog: {
+        id: generateRandomId('aud'),
+        schoolId,
+        actorRole: 'school_admin',
+        actorName: displayName,
+        action: 'Claimed initial school administrator account',
+        entityType: 'auth',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: 'Completed one-time initial administrator setup; bootstrap endpoint is now locked.',
+        createdAtMs: nowMs,
+      },
     });
 
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+
     return {
-      user: this.toSessionUser(account),
-      accessToken: this.issueSession(account),
+      user: await this.toSessionUser(outcome.value.account),
+      accessToken: rawToken,
     };
   }
 
-  /** Resolves and validates a Bearer session token against active user + tokenVersion. */
-  authenticateToken(rawToken: string | undefined | null): AuthSessionUser {
+  /** Resolves and validates a Bearer or HttpOnly cookie session token against active user + tokenVersion. */
+  async authenticateToken(rawToken: string | undefined | null): Promise<AuthSessionUser> {
     if (!rawToken || rawToken.length < 16) {
       throw new AuthServiceError(401, 'UNAUTHENTICATED', 'Sign in to continue.');
     }
 
     const tokenHash = hashOpaqueToken(rawToken);
-    const session = this.store.sessions.get(tokenHash);
+    const session = await this.repo.getSession(tokenHash);
     if (!session || this.now() > session.expiresAtMs) {
-      if (session) this.store.sessions.delete(tokenHash);
-      throw new AuthServiceError(401, 'SESSION_EXPIRED', 'Your session has expired. Please sign in again.');
+      if (session) await this.repo.deleteSession(tokenHash);
+      throw new AuthServiceError(
+        401,
+        'SESSION_EXPIRED',
+        'Your session has expired. Please sign in again.'
+      );
     }
 
-    const user = this.store.users.get(session.uid);
+    const user = await this.repo.getUserByUid(session.uid, session.schoolId);
     if (!user || !user.isActive || user.tokenVersion !== session.tokenVersion) {
-      this.store.sessions.delete(tokenHash);
+      await this.repo.deleteSession(tokenHash);
       throw new AuthServiceError(401, 'SESSION_REVOKED', 'Your session is no longer valid.');
     }
 
@@ -315,9 +370,9 @@ export class AuthService {
     return this.toSessionUser(user);
   }
 
-  logout(rawToken: string | undefined | null): void {
+  async logout(rawToken: string | undefined | null): Promise<void> {
     if (!rawToken) return;
-    this.store.sessions.delete(hashOpaqueToken(rawToken));
+    await this.repo.deleteSession(hashOpaqueToken(rawToken));
   }
 
   /**
@@ -330,39 +385,41 @@ export class AuthService {
     purpose: OtpChallengePurpose,
     clientKey: string
   ): Promise<ParentRegistrationInitResponse> {
-    const schema = purpose === 'parent_registration' ? parentMobileLookupSchema : forgotPasswordRequestSchema;
+    const schema =
+      purpose === 'parent_registration' ? parentMobileLookupSchema : forgotPasswordRequestSchema;
     const parsed = schema.safeParse(rawInput);
     if (!parsed.success) {
-      throw new AuthServiceError(400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Enter a valid mobile number.');
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Enter a valid mobile number.'
+      );
     }
 
     const { schoolId, mobileNumber } = parsed.data;
     const normalized = normalizeIndianMobile(mobileNumber);
     if (!normalized) {
-      throw new AuthServiceError(400, 'INVALID_MOBILE', 'Enter a valid 10-digit Indian mobile number.');
+      throw new AuthServiceError(
+        400,
+        'INVALID_MOBILE',
+        'Enter a valid 10-digit Indian mobile number.'
+      );
     }
     const mobileE164 = toIndianE164(normalized);
     const mobileBlindIndex = computeMobileBlindIndex(schoolId, mobileE164);
 
-    // Rate limit by both IP/client and school+mobileHash
-    this.checkRateLimit(`otp:ip:${clientKey}`, 12);
-    this.checkRateLimit(`otp:mob:${schoolId}:${mobileBlindIndex}`, 5);
+    // Rate limit atomically by both IP/client and school+mobileHash
+    await this.checkRateLimit(`otp:ip:${clientKey}`, 12);
+    await this.checkRateLimit(`otp:mob:${schoolId}:${mobileBlindIndex}`, 5);
 
-    const schoolExists = this.store.schools.has(schoolId);
-    const matchingAdmissions = schoolExists
-      ? Array.from(this.store.students.values()).filter(
-          (s) => s.schoolId === schoolId && s.parentMobileBlindIndex === mobileBlindIndex
-        )
-      : [];
+    const schoolExists = await this.repo.hasSchool(schoolId);
+    const [matchingAdmissions, existingParent] = schoolExists
+      ? await Promise.all([
+          this.repo.listStudentsByParentMobile(schoolId, mobileBlindIndex),
+          this.repo.findParentByMobileIndex(schoolId, mobileBlindIndex),
+        ])
+      : [[], null];
 
-    const existingParent = schoolExists
-      ? Array.from(this.store.users.values()).find(
-          (u) => u.schoolId === schoolId && u.role === 'parent' && u.mobileBlindIndex === mobileBlindIndex
-        )
-      : undefined;
-
-    // Registration requires eligible student admission records AND no duplicate active parent account.
-    // Password reset requires an existing active parent account.
     const isEligibleTarget =
       purpose === 'parent_registration'
         ? matchingAdmissions.length > 0 && !existingParent
@@ -372,7 +429,8 @@ export class AuthService {
     const challengeId = generateRandomId('chl');
     const otpCode = isEligibleTarget ? generateSixDigitOtp() : null;
 
-    let deliveryStatus: ParentRegistrationInitResponse['deliveryStatus'] = this.smsProvider.isConfigured
+    let deliveryStatus: ParentRegistrationInitResponse['deliveryStatus'] = this.smsProvider
+      .isConfigured
       ? 'sent'
       : 'provider_not_configured';
 
@@ -387,7 +445,7 @@ export class AuthService {
       deliveryStatus = dispatch.status;
     }
 
-    this.store.challenges.set(challengeId, {
+    const challenge: StoredOtpChallenge = {
       challengeId,
       schoolId,
       purpose,
@@ -406,7 +464,8 @@ export class AuthService {
       maxAttempts: OTP_MAX_ATTEMPTS,
       consumed: false,
       createdAtMs: nowMs,
-    });
+    };
+    await this.repo.createOtpChallenge(challenge);
 
     const responseMessage =
       deliveryStatus === 'provider_not_configured'
@@ -424,80 +483,157 @@ export class AuthService {
     };
   }
 
-  /** Enforces cooldown and maximum resend count before dispatching a fresh OTP hash. */
-  async resendParentOtpChallenge(challengeId: string, clientKey: string): Promise<ParentRegistrationInitResponse> {
-    this.checkRateLimit(`otp:resend:${clientKey}`, 10);
-    const challenge = this.store.challenges.get(challengeId);
-    if (!challenge || challenge.consumed) {
-      throw new AuthServiceError(400, 'INVALID_CHALLENGE', 'Verification session is invalid or expired.');
-    }
-
+  /** Atomically reserves a resend slot, decrypts destination with AAD, and dispatches a fresh OTP hash. */
+  async resendParentOtpChallenge(
+    challengeId: string,
+    clientKey: string
+  ): Promise<ParentRegistrationInitResponse> {
+    await this.checkRateLimit(`otp:resend:${clientKey}`, 10);
     const nowMs = this.now();
-    if (nowMs > challenge.expiresAtMs) {
-      challenge.consumed = true;
-      challenge.otpHash = null;
-      challenge.encryptedMobileDestination = null;
-      throw new AuthServiceError(400, 'OTP_EXPIRED', 'Verification session expired. Start again.');
-    }
-    if (challenge.resendCount >= challenge.maxResends) {
-      throw new AuthServiceError(429, 'RESEND_LIMIT', 'Maximum resend attempts reached. Please start again later.');
-    }
-    if (nowMs < challenge.resendAvailableAtMs) {
-      const waitSec = Math.ceil((challenge.resendAvailableAtMs - nowMs) / 1000);
-      throw new AuthServiceError(429, 'RESEND_COOLDOWN', `Please wait ${waitSec}s before requesting another code.`);
-    }
 
-    challenge.resendCount += 1;
-    challenge.resendAvailableAtMs = nowMs + OTP_RESEND_COOLDOWN_MS;
-    challenge.expiresAtMs = nowMs + OTP_TTL_MS;
-    challenge.attempts = 0;
+    // Transaction 1: validate cooldown/limits/expiry and atomically reserve the resend slot
+    const reserved = await this.repo.mutateOtpChallengeAtomic<
+      | { ok: true; challenge: StoredOtpChallenge; decryptedMobile: string | null }
+      | { ok: false; error: AuthServiceError }
+    >(challengeId, (challenge) => {
+      if (!challenge || challenge.consumed) {
+        return {
+          result: {
+            ok: false,
+            error: new AuthServiceError(
+              400,
+              'INVALID_CHALLENGE',
+              'Verification session is invalid or expired.'
+            ),
+          },
+        };
+      }
 
-    let deliveryStatus: ParentRegistrationInitResponse['deliveryStatus'] = this.smsProvider.isConfigured
-      ? 'sent'
-      : 'provider_not_configured';
+      if (nowMs > challenge.expiresAtMs) {
+        return {
+          next: {
+            ...challenge,
+            consumed: true,
+            otpHash: null,
+            encryptedMobileDestination: null,
+          },
+          result: {
+            ok: false,
+            error: new AuthServiceError(
+              400,
+              'OTP_EXPIRED',
+              'Verification session expired. Start again.'
+            ),
+          },
+        };
+      }
 
-    if (challenge.isEligibleTarget) {
-      if (!this.smsProvider.isConfigured) {
-        deliveryStatus = 'provider_not_configured';
-        challenge.otpHash = null;
-        challenge.encryptedMobileDestination = null;
-      } else {
-        const decryptedMobile = decryptOtpDestination({
+      if (challenge.resendCount >= challenge.maxResends) {
+        return {
+          result: {
+            ok: false,
+            error: new AuthServiceError(
+              429,
+              'RESEND_LIMIT',
+              'Maximum resend attempts reached. Please start again later.'
+            ),
+          },
+        };
+      }
+
+      if (nowMs < challenge.resendAvailableAtMs) {
+        const waitSec = Math.ceil((challenge.resendAvailableAtMs - nowMs) / 1000);
+        return {
+          result: {
+            ok: false,
+            error: new AuthServiceError(
+              429,
+              'RESEND_COOLDOWN',
+              `Please wait ${waitSec}s before requesting another code.`
+            ),
+          },
+        };
+      }
+
+      let decryptedMobile: string | null = null;
+      if (challenge.isEligibleTarget && this.smsProvider.isConfigured) {
+        decryptedMobile = decryptOtpDestination({
           payload: challenge.encryptedMobileDestination,
           schoolId: challenge.schoolId,
           challengeId: challenge.challengeId,
           purpose: challenge.purpose,
         });
         if (!decryptedMobile || !/^\+91[6-9]\d{9}$/.test(decryptedMobile)) {
-          challenge.consumed = true;
-          challenge.otpHash = null;
-          challenge.encryptedMobileDestination = null;
-          throw new AuthServiceError(
-            400,
-            'INVALID_CHALLENGE',
-            'Verification session is invalid or expired. Please start again.'
-          );
+          return {
+            next: {
+              ...challenge,
+              consumed: true,
+              otpHash: null,
+              encryptedMobileDestination: null,
+            },
+            result: {
+              ok: false,
+              error: new AuthServiceError(
+                400,
+                'INVALID_CHALLENGE',
+                'Verification session is invalid or expired. Please start again.'
+              ),
+            },
+          };
         }
-
-        const otpCode = generateSixDigitOtp();
-        const dispatch = await this.smsProvider.sendOtp({
-          schoolId: challenge.schoolId,
-          mobileE164: decryptedMobile,
-          otpCode,
-          purpose: challenge.purpose,
-          expiresInMinutes: OTP_TTL_MS / 60000,
-        });
-        deliveryStatus = dispatch.status;
-        challenge.otpHash = dispatch.status === 'sent' ? hashSecret(otpCode) : null;
       }
+
+      const next: StoredOtpChallenge = {
+        ...challenge,
+        resendCount: challenge.resendCount + 1,
+        resendAvailableAtMs: nowMs + OTP_RESEND_COOLDOWN_MS,
+        expiresAtMs: nowMs + OTP_TTL_MS,
+        attempts: 0,
+        otpHash: !this.smsProvider.isConfigured ? null : challenge.otpHash,
+        encryptedMobileDestination: !this.smsProvider.isConfigured
+          ? null
+          : challenge.encryptedMobileDestination,
+      };
+
+      return { next, result: { ok: true, challenge: next, decryptedMobile } };
+    });
+
+    if (!reserved.ok) {
+      throw reserved.error;
+    }
+
+    let deliveryStatus: ParentRegistrationInitResponse['deliveryStatus'] = this.smsProvider
+      .isConfigured
+      ? 'sent'
+      : 'provider_not_configured';
+
+    if (reserved.challenge.isEligibleTarget && this.smsProvider.isConfigured && reserved.decryptedMobile) {
+      const otpCode = generateSixDigitOtp();
+      const dispatch = await this.smsProvider.sendOtp({
+        schoolId: reserved.challenge.schoolId,
+        mobileE164: reserved.decryptedMobile,
+        otpCode,
+        purpose: reserved.challenge.purpose,
+        expiresInMinutes: OTP_TTL_MS / 60000,
+      });
+      deliveryStatus = dispatch.status;
+
+      const nextOtpHash = dispatch.status === 'sent' ? hashSecret(otpCode) : null;
+      await this.repo.mutateOtpChallengeAtomic(challengeId, (curr) => {
+        if (!curr || curr.consumed) return { result: null };
+        return {
+          next: { ...curr, otpHash: nextOtpHash },
+          result: null,
+        };
+      });
     }
 
     return {
-      challengeId: challenge.challengeId,
+      challengeId: reserved.challenge.challengeId,
       deliveryStatus,
       expiresInSeconds: OTP_TTL_MS / 1000,
       resendCooldownSeconds: OTP_RESEND_COOLDOWN_MS / 1000,
-      maxAttempts: challenge.maxAttempts,
+      maxAttempts: reserved.challenge.maxAttempts,
       message:
         deliveryStatus === 'provider_not_configured'
           ? 'Live SMS OTP delivery is not configured on this server yet.'
@@ -506,173 +642,197 @@ export class AuthService {
     };
   }
 
-  /** Step 2: Verifies 6-digit OTP against salted scrypt hash with expiry and attempt limits. */
-  verifyOtpChallenge(rawInput: unknown, clientKey: string): OtpVerifyResponse {
-    this.checkRateLimit(`otp:verify:${clientKey}`, 20);
+  /** Step 2: Atomically verifies 6-digit OTP, enforces attempt/expiry limits, and issues single-use token. */
+  async verifyOtpChallenge(rawInput: unknown, clientKey: string): Promise<OtpVerifyResponse> {
+    await this.checkRateLimit(`otp:verify:${clientKey}`, 20);
     const parsed = otpVerifyRequestSchema.safeParse(rawInput);
     if (!parsed.success) {
-      throw new AuthServiceError(400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Enter the 6-digit code.');
-    }
-
-    const challenge = this.store.challenges.get(parsed.data.challengeId);
-    if (!challenge || challenge.consumed) {
-      throw new AuthServiceError(400, 'INVALID_OTP', 'Invalid or expired verification code.');
-    }
-
-    const nowMs = this.now();
-    if (nowMs > challenge.expiresAtMs) {
-      challenge.consumed = true;
-      challenge.otpHash = null;
-      challenge.encryptedMobileDestination = null;
-      throw new AuthServiceError(400, 'OTP_EXPIRED', 'Verification code has expired. Request a new code.');
-    }
-
-    if (challenge.attempts >= challenge.maxAttempts) {
-      challenge.consumed = true;
-      challenge.otpHash = null;
-      challenge.encryptedMobileDestination = null;
-      throw new AuthServiceError(429, 'OTP_ATTEMPTS_EXCEEDED', 'Too many incorrect attempts. Start a new verification.');
-    }
-
-    challenge.attempts += 1;
-
-    if (!challenge.isEligibleTarget || !challenge.otpHash) {
-      throw new AuthServiceError(400, 'INVALID_OTP', 'Invalid or expired verification code.');
-    }
-
-    const matched = verifySecret(parsed.data.otpCode, challenge.otpHash);
-    if (!matched) {
-      if (challenge.attempts >= challenge.maxAttempts) {
-        challenge.consumed = true;
-        challenge.otpHash = null;
-        challenge.encryptedMobileDestination = null;
-        throw new AuthServiceError(429, 'OTP_ATTEMPTS_EXCEEDED', 'Too many incorrect attempts. Start a new verification.');
-      }
-      throw new AuthServiceError(400, 'INVALID_OTP', 'Invalid verification code. Please try again.');
-    }
-
-    challenge.consumed = true;
-    challenge.otpHash = null;
-    challenge.encryptedMobileDestination = null;
-    const rawRegToken = generateOpaqueToken(32);
-    const regTokenHash = hashOpaqueToken(rawRegToken);
-    this.store.registrationTokens.set(regTokenHash, {
-      tokenHash: regTokenHash,
-      schoolId: challenge.schoolId,
-      purpose: challenge.purpose,
-      mobileBlindIndex: challenge.mobileBlindIndex,
-      expiresAtMs: nowMs + REGISTRATION_TOKEN_TTL_MS,
-      consumed: false,
-    });
-
-    return {
-      verified: true,
-      registrationToken: rawRegToken,
-      expiresInSeconds: REGISTRATION_TOKEN_TTL_MS / 1000,
-      message: 'Mobile number verified. Create a secure password to finish.',
-    };
-  }
-
-  /**
-   * Step 3: Completes parent registration from a single-use verified token,
-   * prevents duplicate parent accounts, links all eligible children in the same school,
-   * and provisions student accounts (random hashed passwords, zero plaintext stored).
-   */
-  completeParentRegistration(rawInput: unknown): ParentRegistrationCompleteResponse {
-    const parsed = parentRegistrationCompleteSchema.safeParse(rawInput);
-    if (!parsed.success) {
-      throw new AuthServiceError(400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid registration data.');
-    }
-
-    const tokenHash = hashOpaqueToken(parsed.data.registrationToken);
-    const regToken = this.store.registrationTokens.get(tokenHash);
-    if (
-      !regToken ||
-      regToken.consumed ||
-      regToken.purpose !== 'parent_registration' ||
-      this.now() > regToken.expiresAtMs
-    ) {
-      throw new AuthServiceError(401, 'INVALID_TOKEN', 'Verification session expired. Please verify your mobile again.');
-    }
-
-    const { schoolId, mobileBlindIndex } = regToken;
-
-    // Duplicate registration protection
-    const duplicateParent = Array.from(this.store.users.values()).find(
-      (u) => u.schoolId === schoolId && u.role === 'parent' && u.mobileBlindIndex === mobileBlindIndex
-    );
-    if (duplicateParent) {
-      regToken.consumed = true;
       throw new AuthServiceError(
-        409,
-        'DUPLICATE_PARENT',
-        'An account is already registered for this mobile number. Please sign in or use Forgot Password.'
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Enter the 6-digit code.'
       );
     }
 
-    const eligibleStudents = Array.from(this.store.students.values()).filter(
-      (s) => s.schoolId === schoolId && s.parentMobileBlindIndex === mobileBlindIndex
-    );
-    if (eligibleStudents.length === 0) {
-      regToken.consumed = true;
-      throw new AuthServiceError(403, 'NOT_ELIGIBLE', 'No eligible student admission records found for registration.');
-    }
+    const nowMs = this.now();
+    const rawRegToken = generateOpaqueToken(32);
+    const regTokenHash = hashOpaqueToken(rawRegToken);
 
-    // Consume token immediately before mutating accounts
-    regToken.consumed = true;
+    const outcome = await this.repo.mutateOtpChallengeAtomic<
+      | { ok: true; response: OtpVerifyResponse }
+      | { ok: false; error: AuthServiceError }
+    >(parsed.data.challengeId, (challenge) => {
+      if (!challenge || challenge.consumed) {
+        return {
+          result: {
+            ok: false,
+            error: new AuthServiceError(400, 'INVALID_OTP', 'Invalid or expired verification code.'),
+          },
+        };
+      }
 
-    const nowIso = new Date(this.now()).toISOString();
-    const displayName =
-      parsed.data.displayName || eligibleStudents[0].parentName || 'Parent Account';
-    const parentUid = generateRandomId('usr-par');
+      if (nowMs > challenge.expiresAtMs) {
+        return {
+          next: {
+            ...challenge,
+            consumed: true,
+            otpHash: null,
+            encryptedMobileDestination: null,
+          },
+          result: {
+            ok: false,
+            error: new AuthServiceError(
+              400,
+              'OTP_EXPIRED',
+              'Verification code has expired. Request a new code.'
+            ),
+          },
+        };
+      }
 
-    const parentAccount: StoredUserAccount = {
-      uid: parentUid,
-      schoolId,
-      role: 'parent',
-      displayName,
-      firstName: deriveFirstName(displayName),
-      mobileBlindIndex,
-      mobileMasked: eligibleStudents[0].parentMobileMasked,
-      passwordHash: hashSecret(parsed.data.password),
-      isActive: true,
-      tokenVersion: 1,
-      isSyntheticDemo: eligibleStudents.some((s) => s.isSyntheticDemo),
-      createdAtIso: nowIso,
-      updatedAtIso: nowIso,
-    };
-    this.store.users.set(parentUid, parentAccount);
+      if (challenge.attempts >= challenge.maxAttempts) {
+        return {
+          next: {
+            ...challenge,
+            consumed: true,
+            otpHash: null,
+            encryptedMobileDestination: null,
+          },
+          result: {
+            ok: false,
+            error: new AuthServiceError(
+              429,
+              'OTP_ATTEMPTS_EXCEEDED',
+              'Too many incorrect attempts. Start a new verification.'
+            ),
+          },
+        };
+      }
 
-    for (const student of eligibleStudents) {
-      this.ensureStudentAccountProvisioned(student, nowIso);
-      const linkId = `${parentUid}_${student.studentId}`;
-      this.store.parentChildLinks.set(linkId, {
-        id: linkId,
-        schoolId,
-        parentId: parentUid,
-        parentUid,
-        studentId: student.studentId,
-        relationship: student.relationship,
-        verificationStatus: 'school_approved',
-        approvedAt: nowIso.slice(0, 10),
-      });
-    }
+      const nextAttempts = challenge.attempts + 1;
+      if (!challenge.isEligibleTarget || !challenge.otpHash) {
+        return {
+          next: { ...challenge, attempts: nextAttempts },
+          result: {
+            ok: false,
+            error: new AuthServiceError(400, 'INVALID_OTP', 'Invalid or expired verification code.'),
+          },
+        };
+      }
 
-    this.appendAuditLog({
-      schoolId,
-      actorRole: 'parent',
-      actorName: parentAccount.displayName,
-      action: 'Completed verified parent registration',
-      entityType: 'parent_link',
-      summary: `Linked parent account to ${eligibleStudents.length} eligible student record(s) after OTP verification.`,
+      const matched = verifySecret(parsed.data.otpCode, challenge.otpHash);
+      if (!matched) {
+        if (nextAttempts >= challenge.maxAttempts) {
+          return {
+            next: {
+              ...challenge,
+              attempts: nextAttempts,
+              consumed: true,
+              otpHash: null,
+              encryptedMobileDestination: null,
+            },
+            result: {
+              ok: false,
+              error: new AuthServiceError(
+                429,
+                'OTP_ATTEMPTS_EXCEEDED',
+                'Too many incorrect attempts. Start a new verification.'
+              ),
+            },
+          };
+        }
+        return {
+          next: { ...challenge, attempts: nextAttempts },
+          result: {
+            ok: false,
+            error: new AuthServiceError(400, 'INVALID_OTP', 'Invalid verification code. Please try again.'),
+          },
+        };
+      }
+
+      return {
+        next: {
+          ...challenge,
+          attempts: nextAttempts,
+          consumed: true,
+          otpHash: null,
+          encryptedMobileDestination: null,
+        },
+        registrationToken: {
+          tokenHash: regTokenHash,
+          schoolId: challenge.schoolId,
+          purpose: challenge.purpose,
+          mobileBlindIndex: challenge.mobileBlindIndex,
+          expiresAtMs: nowMs + REGISTRATION_TOKEN_TTL_MS,
+          consumed: false,
+        },
+        result: {
+          ok: true,
+          response: {
+            verified: true,
+            registrationToken: rawRegToken,
+            expiresInSeconds: REGISTRATION_TOKEN_TTL_MS / 1000,
+            message: 'Mobile number verified. Create a secure password to finish.',
+          },
+        },
+      };
     });
 
-    const accessToken = this.issueSession(parentAccount);
+    if (!outcome.ok) {
+      throw outcome.error;
+    }
+    return outcome.response;
+  }
+
+  /**
+   * Step 3: Atomically completes parent registration from a single-use verified token,
+   * prevents duplicate parent accounts via `parentMobileLocks`, links all eligible children
+   * in the same school, and provisions student accounts (CSPRNG scrypt-hashed passwords).
+   */
+  async completeParentRegistration(
+    rawInput: unknown
+  ): Promise<ParentRegistrationCompleteResponse> {
+    const parsed = parentRegistrationCompleteSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid registration data.'
+      );
+    }
+
+    const tokenHash = hashOpaqueToken(parsed.data.registrationToken);
+    const rawSessionToken = generateOpaqueToken(32);
+    const sessionTokenHash = hashOpaqueToken(rawSessionToken);
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const outcome = await this.repo.consumeRegistrationTokenForParentRegistrationAtomic({
+      tokenHash,
+      nowMs,
+      nowIso,
+      parentUid: generateRandomId('usr-par'),
+      displayNameOverride: parsed.data.displayName || undefined,
+      parentPasswordHash: hashSecret(parsed.data.password),
+      sessionTokenHash,
+      sessionExpiresAtMs: nowMs + SESSION_TTL_MS,
+      auditLogId: generateRandomId('aud'),
+      auditTimestampLabel: formatShortTimestamp(nowMs),
+      buildStudentProvision: () => ({
+        uid: generateRandomId('usr-stu'),
+        passwordHash: hashSecret(generateSecureStudentPassword(14)),
+      }),
+    });
+
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+
     return {
-      user: this.toSessionUser(parentAccount),
-      accessToken,
-      linkedStudentCount: eligibleStudents.length,
-      linkedStudents: eligibleStudents.map((s) => ({
+      user: await this.toSessionUser(outcome.value.parentAccount),
+      accessToken: rawSessionToken,
+      linkedStudentCount: outcome.value.linkedStudents.length,
+      linkedStudents: outcome.value.linkedStudents.map((s) => ({
         studentId: s.studentId,
         displayName: s.displayName,
         className: s.className,
@@ -685,89 +845,32 @@ export class AuthService {
     };
   }
 
-  /** Ensures a student account exists with a CSPRNG scrypt-hashed password (never stored in plaintext). */
-  private ensureStudentAccountProvisioned(student: StoredStudentAdmission, nowIso: string): StoredUserAccount {
-    if (student.userId) {
-      const existing = this.store.users.get(student.userId);
-      if (existing) return existing;
-    }
-
-    const uid = generateRandomId('usr-stu');
-    const generatedPassword = generateSecureStudentPassword(14);
-    const account: StoredUserAccount = {
-      uid,
-      schoolId: student.schoolId,
-      role: 'student',
-      displayName: student.displayName,
-      firstName: student.firstName,
-      username: student.username,
-      passwordHash: hashSecret(generatedPassword),
-      isActive: true,
-      tokenVersion: 1,
-      isSyntheticDemo: student.isSyntheticDemo,
-      studentId: student.studentId,
-      createdAtIso: nowIso,
-      updatedAtIso: nowIso,
-    };
-    this.store.users.set(uid, account);
-    student.userId = uid;
-
-    this.store.studentCredentialMeta.set(student.studentId, {
-      studentId: student.studentId,
-      schoolId: student.schoolId,
-      username: student.username,
-      passwordHashAlgorithm: 'scrypt',
-      studentCanChangePassword: false,
-      parentManagedOnly: true,
-      resetCount: 0,
-      updatedAtIso: nowIso,
-    });
-
-    return account;
-  }
-
-  /** Completes parent password reset using a verified single-use token and revokes prior sessions. */
-  completeParentPasswordReset(rawInput: unknown): { reset: true; message: string } {
+  /** Completes parent password reset atomically and revokes all prior sessions. */
+  async completeParentPasswordReset(
+    rawInput: unknown
+  ): Promise<{ reset: true; message: string }> {
     const parsed = forgotPasswordResetSchema.safeParse(rawInput);
     if (!parsed.success) {
-      throw new AuthServiceError(400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid reset input.');
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid reset input.'
+      );
     }
 
-    const tokenHash = hashOpaqueToken(parsed.data.registrationToken);
-    const regToken = this.store.registrationTokens.get(tokenHash);
-    if (
-      !regToken ||
-      regToken.consumed ||
-      regToken.purpose !== 'password_reset' ||
-      this.now() > regToken.expiresAtMs
-    ) {
-      throw new AuthServiceError(401, 'INVALID_TOKEN', 'Verification session expired. Request a new code.');
-    }
-
-    const parent = Array.from(this.store.users.values()).find(
-      (u) =>
-        u.schoolId === regToken.schoolId &&
-        u.role === 'parent' &&
-        u.mobileBlindIndex === regToken.mobileBlindIndex &&
-        u.isActive
-    );
-    regToken.consumed = true;
-    if (!parent) {
-      throw new AuthServiceError(400, 'RESET_FAILED', 'Unable to reset password for this account.');
-    }
-
-    parent.passwordHash = hashSecret(parsed.data.newPassword);
-    parent.tokenVersion += 1;
-    parent.updatedAtIso = new Date(this.now()).toISOString();
-
-    this.appendAuditLog({
-      schoolId: parent.schoolId,
-      actorRole: 'parent',
-      actorName: parent.displayName,
-      action: 'Reset parent password',
-      entityType: 'credential_reset',
-      summary: 'Parent password updated after OTP verification; prior sessions revoked.',
+    const nowMs = this.now();
+    const outcome = await this.repo.consumeRegistrationTokenForPasswordResetAtomic({
+      tokenHash: hashOpaqueToken(parsed.data.registrationToken),
+      nowMs,
+      nowIso: new Date(nowMs).toISOString(),
+      newPasswordHash: hashSecret(parsed.data.newPassword),
+      auditLogId: generateRandomId('aud'),
+      auditTimestampLabel: formatShortTimestamp(nowMs),
     });
+
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
 
     return {
       reset: true,
@@ -775,9 +878,13 @@ export class AuthService {
     };
   }
 
-  private verifyPasswordWithLockout(lockKey: string, user: StoredUserAccount | undefined, password: string): StoredUserAccount {
+  private async verifyPasswordWithLockout(
+    lockKey: string,
+    user: StoredUserAccount | null,
+    password: string
+  ): Promise<StoredUserAccount> {
     const nowMs = this.now();
-    const lock = this.store.failedLogins.get(lockKey);
+    const lock = await this.repo.getFailedLogin(lockKey);
     if (lock && lock.lockedUntilMs > nowMs) {
       throw new AuthServiceError(
         429,
@@ -788,81 +895,73 @@ export class AuthService {
 
     const ok = Boolean(user && user.isActive && verifySecret(password, user.passwordHash));
     if (!ok || !user) {
-      const nextCount = (lock && lock.lockedUntilMs <= nowMs ? 0 : lock?.count ?? 0) + 1;
-      this.store.failedLogins.set(lockKey, {
-        count: nextCount,
-        lockedUntilMs: nextCount >= LOGIN_MAX_FAILED ? nowMs + LOGIN_LOCKOUT_MS : 0,
-      });
+      await this.repo.recordFailedLoginAtomic(lockKey, LOGIN_MAX_FAILED, LOGIN_LOCKOUT_MS, nowMs);
       throw new AuthServiceError(401, 'INVALID_CREDENTIALS', GENERIC_LOGIN_ERROR);
     }
 
-    this.store.failedLogins.delete(lockKey);
+    await this.repo.clearFailedLogin(lockKey);
     return user;
   }
 
-  loginParent(rawInput: unknown): { user: AuthSessionUser; accessToken: string } {
+  async loginParent(rawInput: unknown): Promise<{ user: AuthSessionUser; accessToken: string }> {
     const parsed = parentLoginSchema.safeParse(rawInput);
     if (!parsed.success) {
-      throw new AuthServiceError(400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid login details.');
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid login details.'
+      );
     }
 
     const mobile10 = normalizeIndianMobile(parsed.data.mobileNumber)!;
     const mobileBlindIndex = computeMobileBlindIndex(parsed.data.schoolId, toIndianE164(mobile10));
-    const user = Array.from(this.store.users.values()).find(
-      (u) =>
-        u.schoolId === parsed.data.schoolId &&
-        u.role === 'parent' &&
-        u.mobileBlindIndex === mobileBlindIndex
-    );
-    const verified = this.verifyPasswordWithLockout(
+    const user = await this.repo.findParentByMobileIndex(parsed.data.schoolId, mobileBlindIndex);
+    const verified = await this.verifyPasswordWithLockout(
       `par:${parsed.data.schoolId}:${mobileBlindIndex}`,
       user,
       parsed.data.password
     );
-    return { user: this.toSessionUser(verified), accessToken: this.issueSession(verified) };
+    return { user: await this.toSessionUser(verified), accessToken: await this.issueSession(verified) };
   }
 
-  loginStudent(rawInput: unknown): { user: AuthSessionUser; accessToken: string } {
+  async loginStudent(rawInput: unknown): Promise<{ user: AuthSessionUser; accessToken: string }> {
     const parsed = studentLoginSchema.safeParse(rawInput);
     if (!parsed.success) {
-      throw new AuthServiceError(400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid login details.');
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid login details.'
+      );
     }
 
     const username = parsed.data.username.toLowerCase();
-    const user = Array.from(this.store.users.values()).find(
-      (u) =>
-        u.schoolId === parsed.data.schoolId &&
-        u.role === 'student' &&
-        u.username?.toLowerCase() === username
-    );
-    const verified = this.verifyPasswordWithLockout(
+    const user = await this.repo.findStudentByUsername(parsed.data.schoolId, username);
+    const verified = await this.verifyPasswordWithLockout(
       `stu:${parsed.data.schoolId}:${username}`,
       user,
       parsed.data.password
     );
-    return { user: this.toSessionUser(verified), accessToken: this.issueSession(verified) };
+    return { user: await this.toSessionUser(verified), accessToken: await this.issueSession(verified) };
   }
 
-  loginStaff(rawInput: unknown): { user: AuthSessionUser; accessToken: string } {
+  async loginStaff(rawInput: unknown): Promise<{ user: AuthSessionUser; accessToken: string }> {
     const parsed = staffLoginSchema.safeParse(rawInput);
     if (!parsed.success) {
-      throw new AuthServiceError(400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid login details.');
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid login details.'
+      );
     }
 
     const email = parsed.data.email.toLowerCase();
-    const user = Array.from(this.store.users.values()).find(
-      (u) =>
-        u.schoolId === parsed.data.schoolId &&
-        u.role !== 'parent' &&
-        u.role !== 'student' &&
-        u.email?.toLowerCase() === email
-    );
-    const verified = this.verifyPasswordWithLockout(
+    const user = await this.repo.findStaffByEmail(parsed.data.schoolId, email);
+    const verified = await this.verifyPasswordWithLockout(
       `stf:${parsed.data.schoolId}:${email}`,
       user,
       parsed.data.password
     );
-    return { user: this.toSessionUser(verified), accessToken: this.issueSession(verified) };
+    return { user: await this.toSessionUser(verified), accessToken: await this.issueSession(verified) };
   }
 
   /** Students are strictly forbidden from changing or resetting their own passwords. */
@@ -882,23 +981,21 @@ export class AuthService {
   }
 
   /** Returns ONLY children linked via a school-approved parentChildLink in the same school. */
-  listLinkedChildrenForParent(actor: AuthSessionUser) {
+  async listLinkedChildrenForParent(actor: AuthSessionUser) {
     if (actor.role !== 'parent') {
-      throw new AuthServiceError(403, 'FORBIDDEN', 'Only parent accounts may view linked children credentials.');
+      throw new AuthServiceError(
+        403,
+        'FORBIDDEN',
+        'Only parent accounts may view linked children credentials.'
+      );
     }
 
-    const links = Array.from(this.store.parentChildLinks.values()).filter(
-      (l) =>
-        l.schoolId === actor.schoolId &&
-        l.parentUid === actor.uid &&
-        l.verificationStatus === 'school_approved'
-    );
-
-    return links
-      .map((link) => {
-        const student = this.store.students.get(link.studentId);
+    const links = await this.repo.listApprovedParentLinks(actor.schoolId, actor.uid);
+    const items = await Promise.all(
+      links.map(async (link) => {
+        const student = await this.repo.getStudent(link.studentId, actor.schoolId);
         if (!student || student.schoolId !== actor.schoolId) return null;
-        const meta = this.store.studentCredentialMeta.get(student.studentId);
+        const meta = await this.repo.getStudentCredentialMeta(student.studentId, actor.schoolId);
         return {
           studentId: student.studentId,
           admissionCode: student.admissionCode,
@@ -912,16 +1009,16 @@ export class AuthService {
           studentCanChangePassword: false as const,
         };
       })
-      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+    );
+
+    return items.filter((x): x is NonNullable<typeof x> => Boolean(x));
   }
 
-  /**
-   * Parent-only student password reset.
-   * Verifies `school_approved` parent-child link within matching `schoolId`,
-   * generates a new CSPRNG password, stores ONLY its scrypt hash, revokes existing student sessions,
-   * logs the reset event, and returns the plaintext password strictly ONCE in the HTTP response.
-   */
-  resetStudentPasswordByParent(actor: AuthSessionUser, studentId: string): OneTimeStudentCredential {
+  /** Parent-only atomic student password reset revoking prior student sessions. */
+  async resetStudentPasswordByParent(
+    actor: AuthSessionUser,
+    studentId: string
+  ): Promise<OneTimeStudentCredential> {
     if (!canInitiateStudentPasswordReset(actor.role)) {
       throw new AuthServiceError(
         403,
@@ -930,61 +1027,33 @@ export class AuthService {
       );
     }
 
-    const student = this.store.students.get(studentId);
-    if (!student) {
-      throw new AuthServiceError(404, 'STUDENT_NOT_FOUND', 'Student record was not found.');
-    }
-
-    const allowed = canParentAccessStudent({
-      parentId: actor.uid,
-      parentSchoolId: actor.schoolId,
-      studentId: student.studentId,
-      studentSchoolId: student.schoolId,
-      links: Array.from(this.store.parentChildLinks.values()),
-    });
-    if (!allowed) {
-      throw new AuthServiceError(
-        403,
-        'UNAUTHORIZED_LINK',
-        'You are not authorized to reset credentials for this student.'
-      );
-    }
-
-    const nowIso = new Date(this.now()).toISOString();
-    const studentAccount = this.ensureStudentAccountProvisioned(student, nowIso);
     const newPassword = generateSecureStudentPassword(14);
-    studentAccount.passwordHash = hashSecret(newPassword);
-    studentAccount.tokenVersion += 1; // Revoke active student sessions immediately
-    studentAccount.updatedAtIso = nowIso;
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
 
-    const prevMeta = this.store.studentCredentialMeta.get(student.studentId);
-    this.store.studentCredentialMeta.set(student.studentId, {
-      studentId: student.studentId,
-      schoolId: student.schoolId,
-      username: student.username,
-      passwordHashAlgorithm: 'scrypt',
-      studentCanChangePassword: false,
-      parentManagedOnly: true,
-      resetCount: (prevMeta?.resetCount ?? 0) + 1,
-      lastResetAtIso: nowIso,
-      lastResetByUid: actor.uid,
-      updatedAtIso: nowIso,
-    });
-
-    this.appendAuditLog({
-      schoolId: actor.schoolId,
-      actorRole: actor.role,
+    const outcome = await this.repo.resetStudentPasswordAtomic({
+      actorUid: actor.uid,
       actorName: actor.displayName,
-      action: 'Reset linked student password',
-      entityType: 'credential_reset',
-      summary: `Generated a new one-time password for student ${student.admissionCode} (${student.username}); prior sessions revoked.`,
+      actorRole: actor.role,
+      actorSchoolId: actor.schoolId,
+      studentId,
+      nowIso,
+      nowMs,
+      newStudentUidIfMissing: generateRandomId('usr-stu'),
+      newPasswordHash: hashSecret(newPassword),
+      auditLogId: generateRandomId('aud'),
+      auditTimestampLabel: formatShortTimestamp(nowMs),
     });
+
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
 
     return {
-      studentId: student.studentId,
-      studentName: student.displayName,
-      admissionCode: student.admissionCode,
-      username: student.username,
+      studentId: outcome.value.student.studentId,
+      studentName: outcome.value.student.displayName,
+      admissionCode: outcome.value.student.admissionCode,
+      username: outcome.value.student.username,
       oneTimePassword: newPassword,
       generatedAtIso: nowIso,
       studentCanChangePassword: false,
@@ -1003,41 +1072,183 @@ export class AuthService {
       actor.role !== 'super_admin' &&
       !isSameSchoolScope(actor.schoolId, targetSchoolId)
     ) {
-      throw new AuthServiceError(403, 'CROSS_SCHOOL_DENIED', 'You cannot access another school’s records.');
+      throw new AuthServiceError(
+        403,
+        'CROSS_SCHOOL_DENIED',
+        'You cannot access another school’s records.'
+      );
     }
   }
 
-  listStaffAccounts(actor: AuthSessionUser, schoolId: string): StaffAccountSummary[] {
-    this.assertAdmin(actor, schoolId);
-    return Array.from(this.store.users.values())
-      .filter(
-        (u) =>
-          u.schoolId === schoolId &&
-          u.role !== 'parent' &&
-          u.role !== 'student'
-      )
-      .map((u) => ({
-        uid: u.uid,
-        schoolId: u.schoolId,
-        role: u.role,
-        displayName: u.displayName,
-        firstName: u.firstName,
-        email: u.email || '',
-        employeeCode: u.employeeCode,
-        department: u.department,
-        isActive: u.isActive,
-        createdAtIso: u.createdAtIso,
-        isSyntheticDemo: u.isSyntheticDemo,
-      }));
+  private toStaffSummary(u: StoredUserAccount): StaffAccountSummary {
+    return {
+      uid: u.uid,
+      schoolId: u.schoolId,
+      role: u.role,
+      displayName: u.displayName,
+      firstName: u.firstName,
+      email: u.email || '',
+      employeeCode: u.employeeCode,
+      department: u.department,
+      isActive: u.isActive,
+      createdAtIso: u.createdAtIso,
+      isSyntheticDemo: u.isSyntheticDemo,
+    };
   }
 
-  createStaffAccount(actor: AuthSessionUser, rawInput: unknown): StaffAccountSummary {
+  private clampPageLimit(limit: number | undefined): number {
+    if (!Number.isFinite(limit)) return DEFAULT_PAGE_SIZE;
+    return Math.min(Math.max(1, Math.floor(limit!)), MAX_PAGE_SIZE);
+  }
+
+  async listStaffAccounts(
+    actor: AuthSessionUser,
+    schoolId: string
+  ): Promise<StaffAccountSummary[]> {
+    this.assertAdmin(actor, schoolId);
+    const staff = await this.repo.listStaffAccounts(schoolId);
+    return staff.map((u) => this.toStaffSummary(u));
+  }
+
+  async listStaffAccountsPaginated(
+    actor: AuthSessionUser,
+    query: StaffPageQuery
+  ): Promise<PageResult<StaffAccountSummary>> {
+    this.assertAdmin(actor, query.schoolId);
+    const page = await this.repo.listStaffAccountsPaginated({
+      ...query,
+      limit: this.clampPageLimit(query.limit),
+    });
+    return {
+      items: page.items.map((u) => this.toStaffSummary(u)),
+      nextCursor: page.nextCursor,
+      hasMore: page.hasMore,
+    };
+  }
+
+  async listStudentsPaginated(
+    actor: AuthSessionUser,
+    query: StudentPageQuery
+  ): Promise<PageResult<{
+    studentId: string;
+    schoolId: string;
+    admissionCode: string;
+    username: string;
+    displayName: string;
+    firstName: string;
+    classId: string;
+    className: string;
+    sectionName: string;
+    rollNumber: number;
+    academicYear: string;
+    parentMobileMasked: string;
+    relationship: 'mother' | 'father' | 'guardian';
+    isSyntheticDemo: boolean;
+    createdAtIso: string;
+  }>> {
+    this.assertAdmin(actor, query.schoolId);
+    const searchField = query.searchField === 'admissionCode' ? 'admissionCode' : 'name';
+    const page = await this.repo.listStudentsPaginated({
+      ...query,
+      searchField,
+      limit: this.clampPageLimit(query.limit),
+    });
+    // Strip internal blind-index hashes before returning to admin UI/API clients
+    return {
+      items: page.items.map((s) => ({
+        studentId: s.studentId,
+        schoolId: s.schoolId,
+        admissionCode: s.admissionCode,
+        username: s.username,
+        displayName: s.displayName,
+        firstName: s.firstName,
+        classId: s.classId,
+        className: s.className,
+        sectionName: s.sectionName,
+        rollNumber: s.rollNumber,
+        academicYear: s.academicYear,
+        parentMobileMasked: s.parentMobileMasked,
+        relationship: s.relationship,
+        isSyntheticDemo: s.isSyntheticDemo,
+        createdAtIso: s.createdAtIso,
+      })),
+      nextCursor: page.nextCursor,
+      hasMore: page.hasMore,
+    };
+  }
+
+  async listApprovedParentsForStudent(
+    actor: AuthSessionUser,
+    schoolId: string,
+    studentId: string
+  ): Promise<ParentChildLinkRecord[]> {
+    this.assertAdmin(actor, schoolId);
+    return this.repo.listApprovedParentsForStudent(schoolId, studentId);
+  }
+
+  /**
+   * Links an additional verified parent account (e.g., mother + father with distinct mobiles)
+   * to an existing student in the same school.
+   */
+  async linkApprovedParentToStudent(
+    actor: AuthSessionUser,
+    rawInput: {
+      schoolId: string;
+      parentUid: string;
+      studentId: string;
+      relationship?: 'mother' | 'father' | 'guardian';
+    }
+  ): Promise<ParentChildLinkRecord> {
+    this.assertAdmin(actor, rawInput.schoolId);
+    const relationship =
+      rawInput.relationship === 'mother' ||
+      rawInput.relationship === 'father' ||
+      rawInput.relationship === 'guardian'
+        ? rawInput.relationship
+        : 'guardian';
+    const parentUid = String(rawInput.parentUid || '').trim();
+    const studentId = String(rawInput.studentId || '').trim();
+    if (!parentUid || !studentId) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        'Both parentUid and studentId are required.'
+      );
+    }
+    const nowMs = this.now();
+    const outcome = await this.repo.linkApprovedParentToStudentAtomic({
+      schoolId: rawInput.schoolId,
+      parentUid,
+      studentId,
+      relationship,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      auditLogId: generateRandomId('aud'),
+      auditTimestampLabel: formatShortTimestamp(nowMs),
+      nowIso: new Date(nowMs).toISOString(),
+      nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return outcome.value;
+  }
+
+  async createStaffAccount(
+    actor: AuthSessionUser,
+    rawInput: unknown
+  ): Promise<StaffAccountSummary> {
     const parsed = staffAccountCreateSchema.safeParse(rawInput);
     if (!parsed.success) {
-      throw new AuthServiceError(400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid staff details.');
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid staff details.'
+      );
     }
 
-    const { schoolId, displayName, email, role, employeeCode, department, initialPassword } = parsed.data;
+    const { schoolId, displayName, email, role, employeeCode, department, initialPassword } =
+      parsed.data;
     this.assertAdmin(actor, schoolId);
 
     if (
@@ -1055,174 +1266,183 @@ export class AuthService {
       );
     }
 
-    const duplicate = Array.from(this.store.users.values()).find(
-      (u) => u.schoolId === schoolId && u.email?.toLowerCase() === email.toLowerCase()
-    );
-    if (duplicate) {
-      throw new AuthServiceError(409, 'DUPLICATE_EMAIL', 'A staff account with this email already exists in this school.');
-    }
-
-    const nowIso = new Date(this.now()).toISOString();
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
     const uid = generateRandomId('usr-stf');
+    const school = await this.repo.getSchool(schoolId);
     const account: StoredUserAccount = {
       uid,
       schoolId,
       role,
       displayName,
       firstName: deriveFirstName(displayName),
-      email,
+      email: email.toLowerCase(),
       employeeCode: employeeCode || undefined,
       department: department || undefined,
       passwordHash: hashSecret(initialPassword),
       isActive: true,
       tokenVersion: 1,
-      isSyntheticDemo: true,
+      isSyntheticDemo: Boolean(school?.isDemoInstance),
       createdAtIso: nowIso,
       updatedAtIso: nowIso,
     };
-    this.store.users.set(uid, account);
 
-    this.appendAuditLog({
-      schoolId,
-      actorRole: actor.role,
-      actorName: actor.displayName,
-      action: `Created ${role} staff account`,
-      entityType: 'role',
-      summary: `Provisioned ${displayName} (${email}) with role ${role}.`,
+    const outcome = await this.repo.createStaffAccountAtomic({
+      account,
+      auditLog: {
+        id: generateRandomId('aud'),
+        schoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: `Created ${role} staff account`,
+        entityType: 'role',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: `Provisioned ${displayName} (${account.email}) with role ${role}.`,
+        createdAtMs: nowMs,
+      },
     });
 
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+
+    const saved = outcome.value;
     return {
-      uid: account.uid,
-      schoolId: account.schoolId,
-      role: account.role,
-      displayName: account.displayName,
-      firstName: account.firstName,
-      email: account.email || '',
-      employeeCode: account.employeeCode,
-      department: account.department,
-      isActive: account.isActive,
-      createdAtIso: account.createdAtIso,
-      isSyntheticDemo: account.isSyntheticDemo,
+      uid: saved.uid,
+      schoolId: saved.schoolId,
+      role: saved.role,
+      displayName: saved.displayName,
+      firstName: saved.firstName,
+      email: saved.email || '',
+      employeeCode: saved.employeeCode,
+      department: saved.department,
+      isActive: saved.isActive,
+      createdAtIso: saved.createdAtIso,
+      isSyntheticDemo: saved.isSyntheticDemo,
     };
   }
 
-  updateStaffAccount(
+  async updateStaffAccount(
     actor: AuthSessionUser,
     targetUid: string,
     rawInput: unknown
-  ): StaffAccountSummary {
+  ): Promise<StaffAccountSummary> {
     this.assertAdmin(actor);
     const parsed = staffAccountUpdateSchema.safeParse(rawInput);
     if (!parsed.success) {
-      throw new AuthServiceError(400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid account update.');
-    }
-
-    const target = this.store.users.get(targetUid);
-    if (!target || target.role === 'parent' || target.role === 'student') {
-      throw new AuthServiceError(404, 'STAFF_NOT_FOUND', 'Staff account was not found.');
-    }
-
-    if (
-      !canManageAccount({
-        actorUid: actor.uid,
-        actorRole: actor.role,
-        actorSchoolId: actor.schoolId,
-        targetUid: target.uid,
-        targetRole: target.role,
-        targetSchoolId: target.schoolId,
-      })
-    ) {
       throw new AuthServiceError(
-        403,
-        'ACCOUNT_MANAGEMENT_DENIED',
-        'You are not authorized to modify this account.'
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid account update.'
       );
     }
 
-    if (
-      parsed.data.role &&
-      !canAssignRole({
-        actorRole: actor.role,
-        actorSchoolId: actor.schoolId,
-        targetSchoolId: target.schoolId,
-        targetRole: parsed.data.role,
-      })
-    ) {
-      throw new AuthServiceError(
-        403,
-        'ROLE_ESCALATION_DENIED',
-        'You do not have permission to assign this role.'
-      );
-    }
-
-    const prevRole = target.role;
-    const prevActive = target.isActive;
-
-    if (parsed.data.role !== undefined) target.role = parsed.data.role;
-    if (parsed.data.isActive !== undefined) target.isActive = parsed.data.isActive;
-    if (parsed.data.displayName !== undefined) {
-      target.displayName = parsed.data.displayName;
-      target.firstName = deriveFirstName(parsed.data.displayName);
-    }
-    if (parsed.data.department !== undefined) target.department = parsed.data.department;
-
-    // Immediately revoke existing sessions on role change or deactivation
-    if (prevRole !== target.role || prevActive !== target.isActive) {
-      target.tokenVersion += 1;
-    }
-    target.updatedAtIso = new Date(this.now()).toISOString();
-
-    this.appendAuditLog({
-      schoolId: target.schoolId,
-      actorRole: actor.role,
+    const nowMs = this.now();
+    const outcome = await this.repo.updateStaffAccountAtomic({
+      actorUid: actor.uid,
       actorName: actor.displayName,
-      action:
-        prevActive && !target.isActive
-          ? 'Deactivated staff account'
-          : prevRole !== target.role
-          ? 'Updated staff role'
-          : 'Updated staff account',
-      entityType: prevActive !== target.isActive ? 'account_status' : 'role',
-      summary: `${target.displayName} (${target.email || target.uid}): role ${prevRole} → ${target.role}, active ${prevActive} → ${target.isActive}.`,
+      actorRole: actor.role,
+      actorSchoolId: actor.schoolId,
+      targetUid,
+      patch: {
+        role: parsed.data.role,
+        isActive: parsed.data.isActive,
+        displayName: parsed.data.displayName,
+        firstName: parsed.data.displayName ? deriveFirstName(parsed.data.displayName) : undefined,
+        department: parsed.data.department,
+      },
+      nowIso: new Date(nowMs).toISOString(),
+      nowMs,
+      auditLogId: generateRandomId('aud'),
+      auditTimestampLabel: formatShortTimestamp(nowMs),
+      canManage: (target) =>
+        canManageAccount({
+          actorUid: actor.uid,
+          actorRole: actor.role,
+          actorSchoolId: actor.schoolId,
+          targetUid: target.uid,
+          targetRole: target.role,
+          targetSchoolId: target.schoolId,
+        }),
+      canAssign: (target, nextRole) =>
+        canAssignRole({
+          actorRole: actor.role,
+          actorSchoolId: actor.schoolId,
+          targetSchoolId: target.schoolId,
+          targetRole: nextRole,
+        }),
     });
 
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+
+    const updated = outcome.value;
     return {
-      uid: target.uid,
-      schoolId: target.schoolId,
-      role: target.role,
-      displayName: target.displayName,
-      firstName: target.firstName,
-      email: target.email || '',
-      employeeCode: target.employeeCode,
-      department: target.department,
-      isActive: target.isActive,
-      createdAtIso: target.createdAtIso,
-      isSyntheticDemo: target.isSyntheticDemo,
+      uid: updated.uid,
+      schoolId: updated.schoolId,
+      role: updated.role,
+      displayName: updated.displayName,
+      firstName: updated.firstName,
+      email: updated.email || '',
+      employeeCode: updated.employeeCode,
+      department: updated.department,
+      isActive: updated.isActive,
+      createdAtIso: updated.createdAtIso,
+      isSyntheticDemo: updated.isSyntheticDemo,
     };
   }
 
   /** Dry-run validator for CSV/XLSX official student records (zero DB writes). */
-  validateStudentImport(params: {
+  async validateStudentImport(params: {
     actor: AuthSessionUser;
     schoolId: string;
     academicYear: string;
     fileName: string;
     records: Array<{ rowNumber: number; data: RawImportRecord }>;
-  }): StudentImportValidationReport {
+  }): Promise<StudentImportValidationReport> {
     this.assertAdmin(params.actor, params.schoolId);
 
     const parsedYear = academicYearSchema.safeParse(params.academicYear);
     if (!parsedYear.success) {
-      throw new AuthServiceError(400, 'INVALID_YEAR', parsedYear.error.issues[0]?.message || 'Invalid academic year.');
+      throw new AuthServiceError(
+        400,
+        'INVALID_YEAR',
+        parsedYear.error.issues[0]?.message || 'Invalid academic year.'
+      );
     }
 
-    const existingAdmissions = new Map<string, StoredStudentAdmission>();
-    const usedUsernames = new Set<string>();
-    for (const s of this.store.students.values()) {
-      if (s.schoolId === params.schoolId) {
-        existingAdmissions.set(s.admissionCode.toLowerCase(), s);
-        usedUsernames.add(s.username.toLowerCase());
+    // O(batch) deterministic lock lookup — avoids scanning 5,000+ student documents
+    const candidateAdmissionCodes: string[] = [];
+    const baseUsernames: string[] = [];
+    for (const rec of params.records) {
+      const admId = (rec.data.admissionId || '').trim();
+      const fullName = (rec.data.fullName || '').trim();
+      if (admId) candidateAdmissionCodes.push(admId.toLowerCase());
+      if (admId && fullName) {
+        baseUsernames.push(
+          generateStudentUsername({ fullName, admissionId: admId }).toLowerCase()
+        );
       }
+    }
+
+    const [existingAdmissions, initialTakenUsernames] = await Promise.all([
+      this.repo.lookupExistingAdmissionsByCodes(params.schoolId, candidateAdmissionCodes),
+      this.repo.lookupExistingStudentUsernames(params.schoolId, baseUsernames),
+    ]);
+    const usedUsernames = new Set<string>(initialTakenUsernames);
+    if (initialTakenUsernames.size > 0) {
+      const fallbackCandidates: string[] = [];
+      for (const base of initialTakenUsernames) {
+        for (let suffix = 2; suffix <= 5; suffix += 1) {
+          fallbackCandidates.push(`${base}.${suffix}`);
+        }
+      }
+      const extraTaken = await this.repo.lookupExistingStudentUsernames(
+        params.schoolId,
+        fallbackCandidates
+      );
+      for (const u of extraTaken) usedUsernames.add(u);
     }
 
     const seenAdmissionMobile = new Map<string, { rowNumber: number; mobileHash: string }>();
@@ -1237,7 +1457,8 @@ export class AuthService {
         className: rec.data.className || '',
         sectionName: rec.data.sectionName || '',
         rollNumber: rec.data.rollNumber || '',
-        parentMobile: normalizeIndianMobile(rec.data.parentMobile || '') || rec.data.parentMobile || '',
+        parentMobile:
+          normalizeIndianMobile(rec.data.parentMobile || '') || rec.data.parentMobile || '',
         academicYear: rec.data.academicYear || params.academicYear,
         schoolId: rec.data.schoolId || undefined,
         parentName: rec.data.parentName || undefined,
@@ -1349,7 +1570,9 @@ export class AuthService {
         className: parsed.success ? parsed.data.className : candidate.className,
         sectionName: parsed.success ? parsed.data.sectionName : candidate.sectionName,
         rollNumber: parsed.success ? parsed.data.rollNumber : Number(candidate.rollNumber) || 0,
-        parentMobile: parsed.success ? maskIndianMobile(parsed.data.parentMobile) : candidate.parentMobile,
+        parentMobile: parsed.success
+          ? maskIndianMobile(parsed.data.parentMobile)
+          : candidate.parentMobile,
         academicYear: rowYear,
         schoolId: params.schoolId,
         parentName: parsed.success ? parsed.data.parentName : candidate.parentName,
@@ -1378,20 +1601,15 @@ export class AuthService {
     };
   }
 
-  /**
-   * Commits a previously validated import batch atomically.
-   * Re-validates every row server-side before creating any student record,
-   * auto-provisions hashed student accounts, links existing verified parents,
-   * and writes an immutable audit log entry.
-   */
-  commitStudentImport(params: {
+  /** Commits a validated student roster import atomically with admission-ID locks. */
+  async commitStudentImport(params: {
     actor: AuthSessionUser;
     schoolId: string;
     academicYear: string;
     fileName: string;
     records: Array<{ rowNumber: number; data: RawImportRecord }>;
-  }): StudentImportCommitResult {
-    const report = this.validateStudentImport(params);
+  }): Promise<StudentImportCommitResult> {
+    const report = await this.validateStudentImport(params);
     if (!report.canCommit) {
       throw new AuthServiceError(
         422,
@@ -1400,17 +1618,36 @@ export class AuthService {
       );
     }
 
-    const nowIso = new Date(this.now()).toISOString();
-    const usedUsernames = new Set<string>(
-      Array.from(this.store.students.values())
-        .filter((s) => s.schoolId === params.schoolId)
-        .map((s) => s.username.toLowerCase())
-    );
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const candidateBaseUsernames = params.records
+      .map((rec) =>
+        generateStudentUsername({
+          fullName: rec.data.fullName || '',
+          admissionId: rec.data.admissionId || '',
+        }).toLowerCase()
+      )
+      .filter(Boolean);
+    const [initialTakenUsernames, school] = await Promise.all([
+      this.repo.lookupExistingStudentUsernames(params.schoolId, candidateBaseUsernames),
+      this.repo.getSchool(params.schoolId),
+    ]);
+    const usedUsernames = new Set<string>(initialTakenUsernames);
+    if (initialTakenUsernames.size > 0) {
+      const fallbackCandidates: string[] = [];
+      for (const base of initialTakenUsernames) {
+        for (let suffix = 2; suffix <= 5; suffix += 1) {
+          fallbackCandidates.push(`${base}.${suffix}`);
+        }
+      }
+      const extraTaken = await this.repo.lookupExistingStudentUsernames(
+        params.schoolId,
+        fallbackCandidates
+      );
+      for (const u of extraTaken) usedUsernames.add(u);
+    }
 
-    const provisionedStudents: StudentImportCommitResult['provisionedStudents'] = [];
-    let linkedParentsCount = 0;
-
-    for (const rec of params.records) {
+    const rows = params.records.map((rec) => {
       const parsed = studentImportRowSchema.parse({
         admissionId: rec.data.admissionId,
         fullName: rec.data.fullName,
@@ -1434,16 +1671,18 @@ export class AuthService {
         fullName: parsed.fullName,
         admissionId: parsed.admissionId,
         existingUsernames: usedUsernames,
-      });
-      usedUsernames.add(username.toLowerCase());
+      }).toLowerCase();
+      usedUsernames.add(username);
 
       const studentId = generateRandomId('stu');
       const admission: StoredStudentAdmission = {
         studentId,
         schoolId: params.schoolId,
         admissionCode: parsed.admissionId,
+        admissionCodeLower: parsed.admissionId.toLowerCase(),
         username,
         displayName: parsed.fullName,
+        displayNameLower: parsed.fullName.toLowerCase(),
         firstName: deriveFirstName(parsed.fullName),
         classId: deriveClassId(parsed.className, parsed.sectionName),
         className: parsed.className,
@@ -1454,82 +1693,63 @@ export class AuthService {
         parentMobileMasked: maskIndianMobile(parsed.parentMobile),
         parentName: parsed.parentName,
         relationship: parsed.relationship || 'guardian',
-        isSyntheticDemo: Boolean(this.store.schools.get(params.schoolId)?.isDemoInstance),
+        isSyntheticDemo: Boolean(school?.isDemoInstance),
         createdAtIso: nowIso,
       };
 
-      this.store.students.set(studentId, admission);
-      this.ensureStudentAccountProvisioned(admission, nowIso);
-
-      // Auto-link if a verified parent account already exists for this school + mobileBlindIndex
-      const existingParent = Array.from(this.store.users.values()).find(
-        (u) =>
-          u.schoolId === params.schoolId &&
-          u.role === 'parent' &&
-          u.mobileBlindIndex === mobileBlindIndex
-      );
-      if (existingParent) {
-        const linkId = `${existingParent.uid}_${studentId}`;
-        this.store.parentChildLinks.set(linkId, {
-          id: linkId,
-          schoolId: params.schoolId,
-          parentId: existingParent.uid,
-          parentUid: existingParent.uid,
-          studentId,
-          relationship: admission.relationship,
-          verificationStatus: 'school_approved',
-          approvedAt: nowIso.slice(0, 10),
-        });
-        linkedParentsCount += 1;
-      }
-
-      provisionedStudents.push({
-        studentId,
-        admissionId: admission.admissionCode,
-        displayName: admission.displayName,
-        username: admission.username,
-        className: admission.className,
-        sectionName: admission.sectionName,
-      });
-    }
-
-    const batchId = generateRandomId('imp');
-    const log = this.appendAuditLog({
-      schoolId: params.schoolId,
-      actorRole: params.actor.role,
-      actorName: params.actor.displayName,
-      action: 'Imported official student roster',
-      entityType: 'student_import',
-      summary: `Batch ${batchId} (${params.fileName}): imported ${provisionedStudents.length} student(s) for ${params.academicYear}; auto-linked ${linkedParentsCount} to existing parent accounts.`,
+      return {
+        admission,
+        provisionUserUid: generateRandomId('usr-stu'),
+        provisionPasswordHash: hashSecret(generateSecureStudentPassword(14)),
+      };
     });
 
-    this.store.importBatches.set(batchId, {
-      batchId,
+    const batchId = generateRandomId('imp');
+    const auditLogId = generateRandomId('aud');
+    const outcome = await this.repo.commitStudentImportAtomic({
       schoolId: params.schoolId,
       academicYear: params.academicYear,
       fileName: params.fileName,
-      importedCount: provisionedStudents.length,
-      linkedParentsCount,
+      batchId,
       committedByUid: params.actor.uid,
       committedByName: params.actor.displayName,
-      committedAtIso: nowIso,
-      auditLogId: log.id,
+      nowIso,
+      nowMs,
+      auditLogId,
+      auditTimestampLabel: formatShortTimestamp(nowMs),
+      rows,
     });
 
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+
     return {
-      batchId,
-      schoolId: params.schoolId,
-      academicYear: params.academicYear,
-      importedCount: provisionedStudents.length,
-      linkedParentsCount,
-      committedAtIso: nowIso,
-      auditLogId: log.id,
-      provisionedStudents,
+      batchId: outcome.value.batch.batchId,
+      schoolId: outcome.value.batch.schoolId,
+      academicYear: outcome.value.batch.academicYear,
+      importedCount: outcome.value.batch.importedCount,
+      linkedParentsCount: outcome.value.linkedParentsCount,
+      committedAtIso: outcome.value.batch.committedAtIso,
+      auditLogId: outcome.value.batch.auditLogId,
+      chunksCommitted: outcome.value.chunksCommitted,
+      provisionedStudents: outcome.value.provisionedStudents,
     };
   }
 
-  listAuditLogs(actor: AuthSessionUser, schoolId: string): AuditLogEntry[] {
+  async listAuditLogs(actor: AuthSessionUser, schoolId: string): Promise<AuditLogEntry[]> {
     this.assertAdmin(actor, schoolId);
-    return this.store.auditLogs.filter((l) => l.schoolId === schoolId).slice(0, 100);
+    return this.repo.listAuditLogs(schoolId, 100);
+  }
+
+  async listAuditLogsPaginated(
+    actor: AuthSessionUser,
+    query: AuditLogPageQuery
+  ): Promise<PageResult<AuditLogEntry>> {
+    this.assertAdmin(actor, query.schoolId);
+    return this.repo.listAuditLogsPaginated({
+      ...query,
+      limit: this.clampPageLimit(query.limit),
+    });
   }
 }

@@ -27,9 +27,11 @@ export interface AuthPublicStatus {
   smsProviderConfigured: boolean;
   smsProviderName: string;
   firebaseAdminConfigured: boolean;
+  storageBackend?: 'firestore' | 'firestore_emulator' | 'memory_preview';
   ephemeralPreviewSecrets: boolean;
   adminBootstrapRequired: boolean;
   adminEnvOverrideActive: boolean;
+  productionReady?: boolean;
 }
 
 export interface LinkedChildSummary {
@@ -66,6 +68,7 @@ async function apiRequest<T>(
 ): Promise<T> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    'X-Requested-With': 'VDA-Connect',
   };
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -77,6 +80,7 @@ async function apiRequest<T>(
   const res = await fetch(path, {
     method: options.method || (options.body !== undefined ? 'POST' : 'GET'),
     headers,
+    credentials: 'same-origin',
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 

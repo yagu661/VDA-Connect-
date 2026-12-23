@@ -5,6 +5,9 @@ import { createSeededAuthStore, DEMO_SECONDARY_SCHOOL_ID, DEMO_SYNTHETIC_PARENT_
 import { createEnvSmsProvider, type SmsOtpDispatchRequest, type SmsOtpProvider } from '../../server/smsProvider';
 import { parseStudentImportFile } from '../../server/importParser';
 import { createExpressApp } from '../../server/createApp';
+import { FirebaseConfigError, validateRuntimeAuthConfig } from '../../server/firebaseAdmin';
+import { assertProductionCryptoSecrets, computeMobileBlindIndex } from '../../server/crypto';
+import { InMemoryAuthRepository } from '../../server/inMemoryAuthRepository';
 import { DEMO_SCHOOL } from '@packages/synthetic-data';
 import { canAssignRole, canManageAccount, generateStudentUsername, neutralizeCsvCell } from '@packages/business-logic';
 
@@ -38,7 +41,7 @@ function createTestSmsSpy(): {
   };
 }
 
-describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import Suite', () => {
+describe('Phase 2A/2B — Secure Auth, OTP Lifecycle, Student Provisioning, Import & Fail-Closed Config', () => {
   it('never fakes SMS OTP delivery when no live SMS provider is configured', async () => {
     const prevProvider = process.env.SMS_PROVIDER;
     const prevKey = process.env.SMS_API_KEY;
@@ -95,9 +98,9 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
     expect(spy.lastOtpFor(`+91${DEMO_SYNTHETIC_PARENT_MOBILE}`)).toMatch(/^\d{6}$/);
 
     // Cannot verify unregistered challenge even with guessed codes
-    expect(() =>
+    await expect(
       service.verifyOtpChallenge({ challengeId: unregistered.challengeId, otpCode: '123456' }, 'client-1')
-    ).toThrow(/Invalid or expired/i);
+    ).rejects.toThrow(/Invalid or expired/i);
   });
 
   it('enforces OTP expiry, attempt limits, resend cooldown, salted scrypt hashing, and encrypted resend lookup', async () => {
@@ -131,20 +134,21 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
     // Exhaust attempt limit with wrong OTPs -> wipes otpHash and encrypted destination
     const wrongOtp = realOtp === '000000' ? '999999' : '000000';
     for (let i = 0; i < OTP_MAX_ATTEMPTS - 1; i += 1) {
-      expect(() =>
+      await expect(
         service.verifyOtpChallenge({ challengeId: init.challengeId, otpCode: wrongOtp }, 'ip-1')
-      ).toThrow(/Invalid verification code/i);
+      ).rejects.toThrow(/Invalid verification code/i);
     }
-    expect(() =>
+    await expect(
       service.verifyOtpChallenge({ challengeId: init.challengeId, otpCode: wrongOtp }, 'ip-1')
-    ).toThrow(/Too many incorrect attempts/i);
-    expect(stored.otpHash).toBeNull();
-    expect(stored.encryptedMobileDestination).toBeNull();
+    ).rejects.toThrow(/Too many incorrect attempts/i);
+    const storedAfterMax = service.store.challenges.get(init.challengeId)!;
+    expect(storedAfterMax.otpHash).toBeNull();
+    expect(storedAfterMax.encryptedMobileDestination).toBeNull();
 
     // Even the real OTP is now rejected because challenge was consumed on max attempts
-    expect(() =>
+    await expect(
       service.verifyOtpChallenge({ challengeId: init.challengeId, otpCode: realOtp }, 'ip-1')
-    ).toThrow(/Invalid or expired/i);
+    ).rejects.toThrow(/Invalid or expired/i);
 
     // Test OTP expiry -> wipes otpHash and encrypted destination
     const init2 = await service.initiateParentOtpChallenge(
@@ -154,9 +158,9 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
     );
     const realOtp2 = spy.lastOtpFor(realE164)!;
     fakeNow += OTP_TTL_MS + 1000;
-    expect(() =>
+    await expect(
       service.verifyOtpChallenge({ challengeId: init2.challengeId, otpCode: realOtp2 }, 'ip-2')
-    ).toThrow(/expired/i);
+    ).rejects.toThrow(/expired/i);
     const stored2 = service.store.challenges.get(init2.challengeId)!;
     expect(stored2.otpHash).toBeNull();
     expect(stored2.encryptedMobileDestination).toBeNull();
@@ -180,11 +184,11 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
     const resentOtp3 = spy.sent[1].otpCode;
     // Verify using resent OTP succeeds and wipes encrypted destination + OTP hash
     if (resentOtp3 !== initialOtp3) {
-      expect(() =>
+      await expect(
         service.verifyOtpChallenge({ challengeId: init3.challengeId, otpCode: initialOtp3 }, 'ip-3')
-      ).toThrow(/Invalid verification code/i);
+      ).rejects.toThrow(/Invalid verification code/i);
     }
-    const verified3 = service.verifyOtpChallenge({ challengeId: init3.challengeId, otpCode: resentOtp3 }, 'ip-3');
+    const verified3 = await service.verifyOtpChallenge({ challengeId: init3.challengeId, otpCode: resentOtp3 }, 'ip-3');
     expect(verified3.verified).toBe(true);
     const stored3 = service.store.challenges.get(init3.challengeId)!;
     expect(stored3.otpHash).toBeNull();
@@ -205,8 +209,9 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
     };
     fakeNow += OTP_RESEND_COOLDOWN_MS + 500;
     await expect(service.resendParentOtpChallenge(init4.challengeId, 'ip-4')).rejects.toThrow(/invalid or expired/i);
-    expect(stored4.consumed).toBe(true);
-    expect(stored4.encryptedMobileDestination).toBeNull();
+    const stored4After = service.store.challenges.get(init4.challengeId)!;
+    expect(stored4After.consumed).toBe(true);
+    expect(stored4After.encryptedMobileDestination).toBeNull();
   });
 
   it('completes parent registration, links all eligible children, blocks duplicates, and enforces parent-only student password resets', async () => {
@@ -219,9 +224,9 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
       'ip-reg'
     );
     const otp = spy.lastOtpFor(`+91${DEMO_SYNTHETIC_PARENT_MOBILE}`)!;
-    const verified = service.verifyOtpChallenge({ challengeId: init.challengeId, otpCode: otp }, 'ip-reg');
+    const verified = await service.verifyOtpChallenge({ challengeId: init.challengeId, otpCode: otp }, 'ip-reg');
 
-    const reg = service.completeParentRegistration({
+    const reg = await service.completeParentRegistration({
       registrationToken: verified.registrationToken,
       displayName: 'Debashish Sen',
       password: 'ParentPassword2026',
@@ -232,13 +237,13 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
     expect(reg.linkedStudentCount).toBe(2);
 
     // Reusing the single-use token must fail
-    expect(() =>
+    await expect(
       service.completeParentRegistration({
         registrationToken: verified.registrationToken,
         password: 'AnotherPassword99',
         confirmPassword: 'AnotherPassword99',
       })
-    ).toThrow(/expired/i);
+    ).rejects.toThrow(/expired/i);
 
     // Duplicate registration for the same school + mobile must NOT send a registration OTP
     spy.sent.length = 0;
@@ -252,7 +257,7 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
 
     // Linked parent resets student password -> returns one-time password, zero plaintext stored
     const childId = reg.linkedStudents[0].studentId;
-    const reset1 = service.resetStudentPasswordByParent(reg.user, childId);
+    const reset1 = await service.resetStudentPasswordByParent(reg.user, childId);
     expect(reset1.oneTimePassword.length).toBeGreaterThanOrEqual(12);
     expect(reset1.studentCanChangePassword).toBe(false);
 
@@ -265,7 +270,7 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
     expect(storeSnapshot).not.toContain('ParentPassword2026');
 
     // Student can sign in with issued username + one-time password, and CANNOT change own password
-    const stuLogin = service.loginStudent({
+    const stuLogin = await service.loginStudent({
       schoolId: DEMO_SCHOOL.id,
       username: reset1.username,
       password: reset1.oneTimePassword,
@@ -274,7 +279,7 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
     expect(() => service.rejectStudentSelfPasswordChange(stuLogin.user)).toThrow(/Students cannot change/i);
 
     // Student cannot reset their own or another student's password
-    expect(() => service.resetStudentPasswordByParent(stuLogin.user, childId)).toThrow(/Only the verified parent/i);
+    await expect(service.resetStudentPasswordByParent(stuLogin.user, childId)).rejects.toThrow(/Only the verified parent/i);
 
     // Another parent (or cross-school student) cannot reset this student's password
     const otherSchoolParent = {
@@ -282,21 +287,21 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
       uid: 'usr-par-other',
       schoolId: DEMO_SECONDARY_SCHOOL_ID,
     };
-    expect(() => service.resetStudentPasswordByParent(otherSchoolParent, childId)).toThrow(/not authorized/i);
-    expect(() => service.resetStudentPasswordByParent(reg.user, 'stu-northstar-01')).toThrow(/not authorized/i);
+    await expect(service.resetStudentPasswordByParent(otherSchoolParent, childId)).rejects.toThrow(/not found|not authorized/i);
+    await expect(service.resetStudentPasswordByParent(reg.user, 'stu-northstar-01')).rejects.toThrow(/not authorized/i);
 
     // Second parent reset immediately revokes the prior student session token
-    const reset2 = service.resetStudentPasswordByParent(reg.user, childId);
+    const reset2 = await service.resetStudentPasswordByParent(reg.user, childId);
     expect(reset2.oneTimePassword).not.toBe(reset1.oneTimePassword);
-    expect(() => service.authenticateToken(stuLogin.accessToken)).toThrow(/no longer valid/i);
+    await expect(service.authenticateToken(stuLogin.accessToken)).rejects.toThrow(/expired|no longer valid/i);
   });
 
-  it('prevents role escalation, enforces bootstrap locking, and isolates school administrators by schoolId', () => {
+  it('prevents role escalation, enforces bootstrap locking, and isolates school administrators by schoolId', async () => {
     const spy = createTestSmsSpy();
     const service = new AuthService({ store: createSeededAuthStore(), smsProvider: spy.provider });
 
     // One-time bootstrap succeeds once and immediately locks
-    const adminRes = service.bootstrapInitialAdmin({
+    const adminRes = await service.bootstrapInitialAdmin({
       schoolId: DEMO_SCHOOL.id,
       displayName: 'Admin One',
       email: 'admin1@vda-demo.invalid',
@@ -305,7 +310,7 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
     });
     expect(adminRes.user.role).toBe('school_admin');
 
-    expect(() =>
+    await expect(
       service.bootstrapInitialAdmin({
         schoolId: DEMO_SCHOOL.id,
         displayName: 'Attacker',
@@ -313,10 +318,10 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
         password: 'EvilPassword2026',
         confirmPassword: 'EvilPassword2026',
       })
-    ).toThrow(/locked/i);
+    ).rejects.toThrow(/locked/i);
 
     // school_admin CANNOT create super_admin
-    expect(() =>
+    await expect(
       service.createStaffAccount(adminRes.user, {
         schoolId: DEMO_SCHOOL.id,
         displayName: 'Fake Super',
@@ -324,11 +329,11 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
         role: 'super_admin',
         initialPassword: 'StrongPassword99',
       })
-    ).toThrow(/permission/i);
+    ).rejects.toThrow(/permission/i);
 
     // school_admin CANNOT access or create staff in another school
-    expect(() => service.listStaffAccounts(adminRes.user, DEMO_SECONDARY_SCHOOL_ID)).toThrow(/another school/i);
-    expect(() =>
+    await expect(service.listStaffAccounts(adminRes.user, DEMO_SECONDARY_SCHOOL_ID)).rejects.toThrow(/another school/i);
+    await expect(
       service.createStaffAccount(adminRes.user, {
         schoolId: DEMO_SECONDARY_SCHOOL_ID,
         displayName: 'Cross School Staff',
@@ -336,28 +341,28 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
         role: 'teacher',
         initialPassword: 'StrongPassword99',
       })
-    ).toThrow(/another school/i);
+    ).rejects.toThrow(/another school/i);
 
     // school_admin can create a teacher in their own school and deactivate them (revoking sessions)
-    const teacher = service.createStaffAccount(adminRes.user, {
+    const teacher = await service.createStaffAccount(adminRes.user, {
       schoolId: DEMO_SCHOOL.id,
       displayName: 'Rituparna Ghosh',
       email: 'rituparna@vda-demo.invalid',
       role: 'teacher',
       initialPassword: 'TeacherPassword9',
     });
-    const teacherLogin = service.loginStaff({
+    const teacherLogin = await service.loginStaff({
       schoolId: DEMO_SCHOOL.id,
       email: teacher.email,
       password: 'TeacherPassword9',
     });
-    expect(service.authenticateToken(teacherLogin.accessToken).uid).toBe(teacher.uid);
+    expect((await service.authenticateToken(teacherLogin.accessToken)).uid).toBe(teacher.uid);
 
-    service.updateStaffAccount(adminRes.user, teacher.uid, { isActive: false });
-    expect(() => service.authenticateToken(teacherLogin.accessToken)).toThrow(/no longer valid/i);
+    await service.updateStaffAccount(adminRes.user, teacher.uid, { isActive: false });
+    await expect(service.authenticateToken(teacherLogin.accessToken)).rejects.toThrow(/expired|no longer valid/i);
 
     // school_admin cannot deactivate themselves or escalate own role
-    expect(() => service.updateStaffAccount(adminRes.user, adminRes.user.uid, { isActive: false })).toThrow(/not authorized/i);
+    await expect(service.updateStaffAccount(adminRes.user, adminRes.user.uid, { isActive: false })).rejects.toThrow(/not authorized/i);
     expect(canAssignRole({ actorRole: 'school_admin', actorSchoolId: DEMO_SCHOOL.id, targetSchoolId: DEMO_SCHOOL.id, targetRole: 'super_admin' })).toBe(false);
     expect(canManageAccount({ actorUid: adminRes.user.uid, actorRole: 'school_admin', actorSchoolId: DEMO_SCHOOL.id, targetUid: adminRes.user.uid, targetRole: 'school_admin', targetSchoolId: DEMO_SCHOOL.id })).toBe(false);
   });
@@ -365,7 +370,7 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
   it('validates CSV imports, blocks duplicates/conflicts/cross-school rows, neutralizes formulas, and commits clean batches with auto-linking', async () => {
     const spy = createTestSmsSpy();
     const service = new AuthService({ store: createSeededAuthStore(), smsProvider: spy.provider });
-    const admin = service.bootstrapInitialAdmin({
+    const admin = await service.bootstrapInitialAdmin({
       schoolId: DEMO_SCHOOL.id,
       displayName: 'Admin One',
       email: 'admin1@vda-demo.invalid',
@@ -406,7 +411,7 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
       fileName: 'bad-roster.csv',
       buffer: Buffer.from(badCsv, 'utf8'),
     });
-    const badReport = service.validateStudentImport({
+    const badReport = await service.validateStudentImport({
       actor: admin.user,
       schoolId: DEMO_SCHOOL.id,
       academicYear: '2026-27',
@@ -425,8 +430,8 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
       'ip-import'
     );
     const otp = spy.lastOtpFor(`+91${DEMO_SYNTHETIC_PARENT_MOBILE}`)!;
-    const ver = service.verifyOtpChallenge({ challengeId: init.challengeId, otpCode: otp }, 'ip-import');
-    service.completeParentRegistration({
+    const ver = await service.verifyOtpChallenge({ challengeId: init.challengeId, otpCode: otp }, 'ip-import');
+    await service.completeParentRegistration({
       registrationToken: ver.registrationToken,
       password: 'ParentPassword2026',
       confirmPassword: 'ParentPassword2026',
@@ -443,7 +448,7 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
       fileName: 'clean-roster.csv',
       buffer: Buffer.from(goodCsv, 'utf8'),
     });
-    const commit = service.commitStudentImport({
+    const commit = await service.commitStudentImport({
       actor: admin.user,
       schoolId: DEMO_SCHOOL.id,
       academicYear: '2026-27',
@@ -456,25 +461,269 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
     expect(commit.auditLogId).toBeTruthy();
   });
 
-  it('enforces HTTP auth guards and security headers on Express routes', async () => {
+  it('enforces HTTP auth guards, HttpOnly SameSite=None Partitioned cookies, CSRF protection, and security headers', async () => {
     const spy = createTestSmsSpy();
     const { app } = createExpressApp({ smsProvider: spy.provider });
     const server = app.listen(0, '127.0.0.1');
     await new Promise<void>((resolve) => server.once('listening', () => resolve()));
     const address = server.address();
     const port = typeof address === 'object' && address ? address.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
 
     try {
-      const unauthRes = await fetch(`http://127.0.0.1:${port}/api/admin/staff`);
+      const unauthRes = await fetch(`${baseUrl}/api/admin/staff`);
       expect(unauthRes.status).toBe(401);
       expect(unauthRes.headers.get('x-content-type-options')).toBe('nosniff');
       expect(unauthRes.headers.get('cache-control')).toBe('no-store');
 
-      const statusRes = await fetch(`http://127.0.0.1:${port}/api/auth/status?schoolId=${DEMO_SCHOOL.id}`);
+      const statusRes = await fetch(`${baseUrl}/api/auth/status?schoolId=${DEMO_SCHOOL.id}`);
       expect(statusRes.status).toBe(200);
       const statusJson = await statusRes.json();
       expect(statusJson.adminBootstrapRequired).toBe(true);
       expect(statusJson.smsProviderConfigured).toBe(true);
+      expect(statusJson.storageBackend).toBe('memory_preview');
+      expect(statusJson.productionReady).toBe(false);
+
+      // Bootstrap emits hardened HttpOnly; Secure; SameSite=None; Partitioned session cookie
+      const bootRes = await fetch(`${baseUrl}/api/auth/bootstrap-admin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          schoolId: DEMO_SCHOOL.id,
+          displayName: 'Admin Cookie Test',
+          email: 'cookie-admin@vda-demo.invalid',
+          password: 'AdminPassword2026',
+          confirmPassword: 'AdminPassword2026',
+        }),
+      });
+      expect(bootRes.status).toBe(201);
+      const setCookie = bootRes.headers.get('set-cookie') || '';
+      expect(setCookie).toContain('vda_session=');
+      expect(setCookie).toContain('HttpOnly');
+      expect(setCookie).toContain('Secure');
+      expect(setCookie).toContain('SameSite=None');
+      expect(setCookie).toContain('Partitioned');
+      const cookiePair = setCookie.split(';')[0];
+
+      // Cookie-authenticated GET succeeds
+      const meRes = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Cookie: cookiePair },
+      });
+      expect(meRes.status).toBe(200);
+
+      // Cookie-authenticated mutating POST WITHOUT Origin or X-Requested-With is blocked (CSRF)
+      const csrfFail = await fetch(`${baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Cookie: cookiePair },
+      });
+      expect(csrfFail.status).toBe(403);
+      const csrfFailJson = await csrfFail.json();
+      expect(csrfFailJson.code).toBe('CSRF_REJECTED');
+
+      // Cookie-authenticated mutating POST WITH X-Requested-With: VDA-Connect succeeds & clears cookie
+      const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Cookie: cookiePair, 'X-Requested-With': 'VDA-Connect' },
+      });
+      expect(logoutRes.status).toBe(200);
+      expect(logoutRes.headers.get('set-cookie') || '').toContain('Max-Age=0');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('fails closed in production on missing Firebase credentials, memory mode, emulator flag, or weak/ephemeral secrets', () => {
+    // 1. Missing everything in production -> throws FirebaseConfigError
+    expect(() =>
+      validateRuntimeAuthConfig({ NODE_ENV: 'production' })
+    ).toThrow(FirebaseConfigError);
+
+    // 2. Explicit AUTH_STORAGE_MODE=memory forbidden in production
+    try {
+      validateRuntimeAuthConfig({
+        NODE_ENV: 'production',
+        AUTH_STORAGE_MODE: 'memory',
+      });
+      expect.unreachable('should have thrown');
+    } catch (err) {
+      expect(err).toBeInstanceOf(FirebaseConfigError);
+      expect((err as FirebaseConfigError).issues.join(' ')).toMatch(/memory/i);
+    }
+
+    // 3. FIRESTORE_EMULATOR_HOST forbidden in production
+    try {
+      validateRuntimeAuthConfig({
+        NODE_ENV: 'production',
+        FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080',
+      });
+      expect.unreachable('should have thrown');
+    } catch (err) {
+      expect(err).toBeInstanceOf(FirebaseConfigError);
+      expect((err as FirebaseConfigError).issues.join(' ')).toMatch(/emulator/i);
+    }
+
+    // 4. Placeholder secrets rejected
+    expect(() =>
+      assertProductionCryptoSecrets({
+        AUTH_PHONE_INDEX_SECRET: 'MY_PLACEHOLDER_SECRET_CHANGE_ME_123456',
+        AUTH_SESSION_SECRET: 'short',
+        AUTH_OTP_ENCRYPTION_KEY: '',
+      })
+    ).toThrow(/Invalid production cryptographic configuration/i);
+
+    // 5. Ephemeral key fallback and InMemoryAuthRepository blocked under NODE_ENV=production
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevPhoneSecret = process.env.AUTH_PHONE_INDEX_SECRET;
+    process.env.NODE_ENV = 'production';
+    delete process.env.AUTH_PHONE_INDEX_SECRET;
+    try {
+      expect(() => computeMobileBlindIndex(DEMO_SCHOOL.id, '+919000004321')).toThrow(/ephemeral fallback is forbidden/i);
+      expect(() => new InMemoryAuthRepository()).toThrow(/strictly forbidden/i);
+      expect(() => new AuthService({ smsProvider: createEnvSmsProvider() })).toThrow(/FirestoreAuthRepository/i);
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+      if (prevPhoneSecret !== undefined) process.env.AUTH_PHONE_INDEX_SECRET = prevPhoneSecret;
+    }
+
+    // 6. Valid production config passes
+    const valid = validateRuntimeAuthConfig({
+      NODE_ENV: 'production',
+      AUTH_STORAGE_MODE: 'firestore',
+      FIREBASE_PROJECT_ID: 'vda-connect-live-9012',
+      FIREBASE_CLIENT_EMAIL: 'auth-service@vda-connect-live-9012.iam.gserviceaccount.com',
+      FIREBASE_PRIVATE_KEY: '-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0\n-----END PRIVATE KEY-----\n',
+      AUTH_PHONE_INDEX_SECRET: 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0',
+      AUTH_SESSION_SECRET: 'z9y8x7w6v5u4t3s2r1q0p9o8n7m6l5k4j3i2h1g0',
+      AUTH_OTP_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    });
+    expect(valid.mode).toBe('firestore');
+    expect(valid.isProduction).toBe(true);
+  });
+
+  it('supports cursor pagination, cross-school isolation, stripped blind indexes, and multi-parent linking', async () => {
+    const { provider } = createTestSmsSpy();
+    const { app, service } = createExpressApp({ smsProvider: provider });
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}/api`;
+
+    try {
+      const admin = await service.bootstrapInitialAdmin({
+        schoolId: DEMO_SCHOOL.id,
+        displayName: 'Scale Admin',
+        email: 'scale-admin@vda-demo.invalid',
+        password: 'AdminPassword2026',
+        confirmPassword: 'AdminPassword2026',
+      });
+      const authHeader = {
+        Authorization: `Bearer ${admin.accessToken}`,
+        'Content-Type': 'application/json',
+      };
+
+      // Import 6 synthetic students (split across 2 families)
+      const csvRows = [
+        'admissionId,fullName,className,sectionName,rollNumber,parentMobile,academicYear,parentName,relationship',
+        'SCL-2026-0001,Arjun Roy,Class VIII,Section A,1,9000011101,2026-27,Suman Roy,father',
+        'SCL-2026-0002,Diya Roy,Class VI,Section B,2,9000011101,2026-27,Suman Roy,father',
+        'SCL-2026-0003,Riya Pal,Class VIII,Section A,3,9000011102,2026-27,Neha Pal,mother',
+        'SCL-2026-0004,Kabir Dutta,Class IX,Section A,4,9000011103,2026-27,Raju Dutta,father',
+        'SCL-2026-0005,Meera Sen,Class X,Section A,5,9000011104,2026-27,Bani Sen,mother',
+        'SCL-2026-0006,Rohan Ghosh,Class VIII,Section A,6,9000011105,2026-27,Amit Ghosh,father',
+      ].join('\n');
+
+      const commitRes = await fetch(`${base}/admin/students/import/commit`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          schoolId: DEMO_SCHOOL.id,
+          academicYear: '2026-27',
+          fileName: 'scale-check.csv',
+          fileBase64: Buffer.from(csvRows, 'utf8').toString('base64'),
+        }),
+      });
+      expect(commitRes.status).toBe(201);
+      const commitBody = await commitRes.json();
+      expect(commitBody.importedCount).toBe(6);
+
+      // Walk paginated student endpoint (limit=3) with zero duplicates and no blind-index leaks
+      const seenIds = new Set<string>();
+      let cursor: string | null = null;
+      let pages = 0;
+      do {
+        const qs = new URLSearchParams({
+          schoolId: DEMO_SCHOOL.id,
+          limit: '3',
+          ...(cursor ? { cursor } : {}),
+        });
+        const pageRes = await fetch(`${base}/admin/students?${qs.toString()}`, {
+          headers: authHeader,
+        });
+        expect(pageRes.status).toBe(200);
+        const pageBody = await pageRes.json();
+        expect(pageBody.students.length).toBeLessThanOrEqual(3);
+        for (const s of pageBody.students) {
+          expect(seenIds.has(s.studentId)).toBe(false);
+          expect(s.parentMobileBlindIndex).toBeUndefined();
+          seenIds.add(s.studentId);
+        }
+        cursor = pageBody.hasMore ? pageBody.nextCursor : null;
+        pages += 1;
+      } while (cursor && pages < 10);
+      expect(seenIds.size).toBe(8); // 2 seeded + 6 imported
+      expect(pages).toBe(3);
+
+      // Search by admissionCode prefix
+      const searchRes = await fetch(
+        `${base}/admin/students?schoolId=${DEMO_SCHOOL.id}&search=SCL-2026-0003&searchField=admissionCode`,
+        { headers: authHeader }
+      );
+      const searchBody = await searchRes.json();
+      expect(searchBody.students).toHaveLength(1);
+      expect(searchBody.students[0].admissionCode).toBe('SCL-2026-0003');
+
+      // Cross-school denial on paginated students
+      const crossRes = await fetch(
+        `${base}/admin/students?schoolId=${DEMO_SECONDARY_SCHOOL_ID}&limit=5`,
+        { headers: authHeader }
+      );
+      expect(crossRes.status).toBe(403);
+
+      // Paginated staff & audit logs return expected envelope
+      const staffRes = await fetch(`${base}/admin/staff?schoolId=${DEMO_SCHOOL.id}&limit=10`, {
+        headers: authHeader,
+      });
+      expect(staffRes.status).toBe(200);
+      const staffBody = await staffRes.json();
+      expect(Array.isArray(staffBody.staff)).toBe(true);
+      expect(typeof staffBody.hasMore).toBe('boolean');
+
+      const logRes = await fetch(`${base}/admin/audit-logs?schoolId=${DEMO_SCHOOL.id}&limit=2`, {
+        headers: authHeader,
+      });
+      expect(logRes.status).toBe(200);
+      const logBody = await logRes.json();
+      expect(logBody.logs.length).toBeLessThanOrEqual(2);
+
+      // Verify O(batch) import validator catches existing admissionCode conflict
+      const dupRes = await fetch(`${base}/admin/students/import/validate`, {
+        method: 'POST',
+        headers: authHeader,
+        body: JSON.stringify({
+          schoolId: DEMO_SCHOOL.id,
+          academicYear: '2026-27',
+          fileName: 'dup.csv',
+          fileBase64: Buffer.from(
+            'admissionId,fullName,className,sectionName,rollNumber,parentMobile,academicYear\nSCL-2026-0001,Arjun Roy,Class VIII,Section A,1,9000011101,2026-27',
+            'utf8'
+          ).toString('base64'),
+        }),
+      });
+      expect(dupRes.status).toBe(200);
+      const dupBody = await dupRes.json();
+      expect(dupBody.canCommit).toBe(false);
+      expect(dupBody.errorCount).toBe(1);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
