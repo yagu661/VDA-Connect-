@@ -41,6 +41,8 @@ import type {
 } from '../packages/types';
 import {
   computeMobileBlindIndex,
+  decryptOtpDestination,
+  encryptOtpDestination,
   generateOpaqueToken,
   generateRandomId,
   generateSecureStudentPassword,
@@ -392,6 +394,10 @@ export class AuthService {
       mobileBlindIndex,
       isEligibleTarget,
       otpHash: otpCode && deliveryStatus === 'sent' ? hashSecret(otpCode) : null,
+      encryptedMobileDestination:
+        isEligibleTarget && deliveryStatus === 'sent'
+          ? encryptOtpDestination({ mobileE164, schoolId, challengeId, purpose })
+          : null,
       expiresAtMs: nowMs + OTP_TTL_MS,
       resendAvailableAtMs: nowMs + OTP_RESEND_COOLDOWN_MS,
       resendCount: 0,
@@ -428,6 +434,9 @@ export class AuthService {
 
     const nowMs = this.now();
     if (nowMs > challenge.expiresAtMs) {
+      challenge.consumed = true;
+      challenge.otpHash = null;
+      challenge.encryptedMobileDestination = null;
       throw new AuthServiceError(400, 'OTP_EXPIRED', 'Verification session expired. Start again.');
     }
     if (challenge.resendCount >= challenge.maxResends) {
@@ -448,15 +457,32 @@ export class AuthService {
       : 'provider_not_configured';
 
     if (challenge.isEligibleTarget) {
-      // Note: never stores raw mobile number, so resend relies on SMS provider webhook/session token in production.
-      // In Phase 2A reference service, live SMS requires an external provider token store.
       if (!this.smsProvider.isConfigured) {
         deliveryStatus = 'provider_not_configured';
+        challenge.otpHash = null;
+        challenge.encryptedMobileDestination = null;
       } else {
+        const decryptedMobile = decryptOtpDestination({
+          payload: challenge.encryptedMobileDestination,
+          schoolId: challenge.schoolId,
+          challengeId: challenge.challengeId,
+          purpose: challenge.purpose,
+        });
+        if (!decryptedMobile || !/^\+91[6-9]\d{9}$/.test(decryptedMobile)) {
+          challenge.consumed = true;
+          challenge.otpHash = null;
+          challenge.encryptedMobileDestination = null;
+          throw new AuthServiceError(
+            400,
+            'INVALID_CHALLENGE',
+            'Verification session is invalid or expired. Please start again.'
+          );
+        }
+
         const otpCode = generateSixDigitOtp();
         const dispatch = await this.smsProvider.sendOtp({
           schoolId: challenge.schoolId,
-          mobileE164: '[server-encrypted-mobile-lookup]',
+          mobileE164: decryptedMobile,
           otpCode,
           purpose: challenge.purpose,
           expiresInMinutes: OTP_TTL_MS / 60000,
@@ -496,11 +522,15 @@ export class AuthService {
     const nowMs = this.now();
     if (nowMs > challenge.expiresAtMs) {
       challenge.consumed = true;
+      challenge.otpHash = null;
+      challenge.encryptedMobileDestination = null;
       throw new AuthServiceError(400, 'OTP_EXPIRED', 'Verification code has expired. Request a new code.');
     }
 
     if (challenge.attempts >= challenge.maxAttempts) {
       challenge.consumed = true;
+      challenge.otpHash = null;
+      challenge.encryptedMobileDestination = null;
       throw new AuthServiceError(429, 'OTP_ATTEMPTS_EXCEEDED', 'Too many incorrect attempts. Start a new verification.');
     }
 
@@ -514,12 +544,16 @@ export class AuthService {
     if (!matched) {
       if (challenge.attempts >= challenge.maxAttempts) {
         challenge.consumed = true;
+        challenge.otpHash = null;
+        challenge.encryptedMobileDestination = null;
         throw new AuthServiceError(429, 'OTP_ATTEMPTS_EXCEEDED', 'Too many incorrect attempts. Start a new verification.');
       }
       throw new AuthServiceError(400, 'INVALID_OTP', 'Invalid verification code. Please try again.');
     }
 
     challenge.consumed = true;
+    challenge.otpHash = null;
+    challenge.encryptedMobileDestination = null;
     const rawRegToken = generateOpaqueToken(32);
     const regTokenHash = hashOpaqueToken(rawRegToken);
     this.store.registrationTokens.set(regTokenHash, {

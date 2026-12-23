@@ -129,6 +129,87 @@ export function generateSecureStudentPassword(length = 14): string {
   return chars.join('');
 }
 
+export interface EncryptedPayload {
+  algorithm: 'aes-256-gcm';
+  ivHex: string;
+  tagHex: string;
+  ciphertextHex: string;
+}
+
+const EPHEMERAL_OTP_DEST_KEY = crypto.randomBytes(32);
+
+function getOtpDestinationKey(): Buffer {
+  const fromEnv = process.env.AUTH_OTP_ENCRYPTION_KEY?.trim();
+  if (fromEnv && /^[0-9a-fA-F]{64}$/.test(fromEnv)) {
+    return Buffer.from(fromEnv, 'hex');
+  }
+  if (fromEnv && fromEnv.length >= 32) {
+    return crypto.createHash('sha256').update(fromEnv, 'utf8').digest();
+  }
+  return EPHEMERAL_OTP_DEST_KEY;
+}
+
+function buildOtpDestinationAad(schoolId: string, challengeId: string, purpose: string): Buffer {
+  return Buffer.from(`${schoolId}::${challengeId}::${purpose}`, 'utf8');
+}
+
+/**
+ * Encrypts a verified E.164 destination strictly for temporary server-side OTP resend.
+ * Bound via AAD to (schoolId, challengeId, purpose) so ciphertext cannot be transplanted.
+ */
+export function encryptOtpDestination(params: {
+  mobileE164: string;
+  schoolId: string;
+  challengeId: string;
+  purpose: string;
+}): EncryptedPayload {
+  const key = getOtpDestinationKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(buildOtpDestinationAad(params.schoolId, params.challengeId, params.purpose));
+  const ciphertext = Buffer.concat([
+    cipher.update(params.mobileE164, 'utf8'),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  return {
+    algorithm: 'aes-256-gcm',
+    ivHex: iv.toString('hex'),
+    tagHex: tag.toString('hex'),
+    ciphertextHex: ciphertext.toString('hex'),
+  };
+}
+
+/** Decrypts and authenticates an OTP resend destination; returns null on any tampering or mismatch. */
+export function decryptOtpDestination(params: {
+  payload: EncryptedPayload | null | undefined;
+  schoolId: string;
+  challengeId: string;
+  purpose: string;
+}): string | null {
+  const { payload } = params;
+  if (!payload || payload.algorithm !== 'aes-256-gcm') return null;
+  try {
+    const key = getOtpDestinationKey();
+    const iv = Buffer.from(payload.ivHex, 'hex');
+    const tag = Buffer.from(payload.tagHex, 'hex');
+    const ciphertext = Buffer.from(payload.ciphertextHex, 'hex');
+    if (iv.length !== 12 || tag.length !== 16 || ciphertext.length === 0) return null;
+
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAAD(buildOtpDestinationAad(params.schoolId, params.challengeId, params.purpose));
+    decipher.setAuthTag(tag);
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    return plaintext;
+  } catch {
+    return null;
+  }
+}
+
 export function isUsingEphemeralAuthSecrets(): boolean {
-  return !process.env.AUTH_PHONE_INDEX_SECRET?.trim() || !process.env.AUTH_SESSION_SECRET?.trim();
+  return (
+    !process.env.AUTH_PHONE_INDEX_SECRET?.trim() ||
+    !process.env.AUTH_SESSION_SECRET?.trim() ||
+    !process.env.AUTH_OTP_ENCRYPTION_KEY?.trim()
+  );
 }

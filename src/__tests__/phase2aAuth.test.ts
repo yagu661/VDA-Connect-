@@ -100,7 +100,7 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
     ).toThrow(/Invalid or expired/i);
   });
 
-  it('enforces OTP expiry, attempt limits, resend cooldown, and salted scrypt OTP hashing', async () => {
+  it('enforces OTP expiry, attempt limits, resend cooldown, salted scrypt hashing, and encrypted resend lookup', async () => {
     let fakeNow = Date.parse('2026-12-23T06:00:00Z');
     const spy = createTestSmsSpy();
     const service = new AuthService({
@@ -114,17 +114,21 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
       'parent_registration',
       'ip-1'
     );
-    const realOtp = spy.lastOtpFor(`+91${DEMO_SYNTHETIC_PARENT_MOBILE}`)!;
+    const realE164 = `+91${DEMO_SYNTHETIC_PARENT_MOBILE}`;
+    const realOtp = spy.lastOtpFor(realE164)!;
 
-    // Plaintext OTP must never appear inside stored challenge
+    // Plaintext OTP AND plaintext mobile number must NEVER appear inside stored challenge
     const stored = service.store.challenges.get(init.challengeId)!;
-    expect(JSON.stringify(stored)).not.toContain(realOtp);
+    const storedJson = JSON.stringify(stored);
+    expect(storedJson).not.toContain(realOtp);
+    expect(storedJson).not.toContain(DEMO_SYNTHETIC_PARENT_MOBILE);
     expect(stored.otpHash?.algorithm).toBe('scrypt');
+    expect(stored.encryptedMobileDestination?.algorithm).toBe('aes-256-gcm');
 
     // Resend cooldown enforced before 60s
     await expect(service.resendParentOtpChallenge(init.challengeId, 'ip-1')).rejects.toThrow(/wait/i);
 
-    // Exhaust attempt limit with wrong OTPs
+    // Exhaust attempt limit with wrong OTPs -> wipes otpHash and encrypted destination
     const wrongOtp = realOtp === '000000' ? '999999' : '000000';
     for (let i = 0; i < OTP_MAX_ATTEMPTS - 1; i += 1) {
       expect(() =>
@@ -134,33 +138,75 @@ describe('Phase 2A — Secure Auth, OTP Lifecycle, Student Provisioning & Import
     expect(() =>
       service.verifyOtpChallenge({ challengeId: init.challengeId, otpCode: wrongOtp }, 'ip-1')
     ).toThrow(/Too many incorrect attempts/i);
+    expect(stored.otpHash).toBeNull();
+    expect(stored.encryptedMobileDestination).toBeNull();
 
     // Even the real OTP is now rejected because challenge was consumed on max attempts
     expect(() =>
       service.verifyOtpChallenge({ challengeId: init.challengeId, otpCode: realOtp }, 'ip-1')
     ).toThrow(/Invalid or expired/i);
 
-    // Test OTP expiry
+    // Test OTP expiry -> wipes otpHash and encrypted destination
     const init2 = await service.initiateParentOtpChallenge(
       { schoolId: DEMO_SCHOOL.id, mobileNumber: DEMO_SYNTHETIC_PARENT_MOBILE },
       'parent_registration',
       'ip-2'
     );
-    const realOtp2 = spy.lastOtpFor(`+91${DEMO_SYNTHETIC_PARENT_MOBILE}`)!;
+    const realOtp2 = spy.lastOtpFor(realE164)!;
     fakeNow += OTP_TTL_MS + 1000;
     expect(() =>
       service.verifyOtpChallenge({ challengeId: init2.challengeId, otpCode: realOtp2 }, 'ip-2')
     ).toThrow(/expired/i);
+    const stored2 = service.store.challenges.get(init2.challengeId)!;
+    expect(stored2.otpHash).toBeNull();
+    expect(stored2.encryptedMobileDestination).toBeNull();
 
-    // Verify resend succeeds after cooldown on a live challenge
+    // Verify resend decrypts real E.164 destination (never a placeholder!) and verifies new OTP
+    spy.sent.length = 0;
     const init3 = await service.initiateParentOtpChallenge(
       { schoolId: DEMO_SCHOOL.id, mobileNumber: DEMO_SYNTHETIC_PARENT_MOBILE },
       'parent_registration',
       'ip-3'
     );
+    const initialOtp3 = spy.lastOtpFor(realE164)!;
     fakeNow += OTP_RESEND_COOLDOWN_MS + 500;
     const resent = await service.resendParentOtpChallenge(init3.challengeId, 'ip-3');
     expect(resent.deliveryStatus).toBe('sent');
+    expect(spy.sent).toHaveLength(2);
+    expect(spy.sent[1].mobileE164).toBe(realE164);
+    expect(spy.sent[1].mobileE164).not.toContain('placeholder');
+    expect(spy.sent[1].mobileE164).not.toContain('lookup');
+
+    const resentOtp3 = spy.sent[1].otpCode;
+    // Verify using resent OTP succeeds and wipes encrypted destination + OTP hash
+    if (resentOtp3 !== initialOtp3) {
+      expect(() =>
+        service.verifyOtpChallenge({ challengeId: init3.challengeId, otpCode: initialOtp3 }, 'ip-3')
+      ).toThrow(/Invalid verification code/i);
+    }
+    const verified3 = service.verifyOtpChallenge({ challengeId: init3.challengeId, otpCode: resentOtp3 }, 'ip-3');
+    expect(verified3.verified).toBe(true);
+    const stored3 = service.store.challenges.get(init3.challengeId)!;
+    expect(stored3.otpHash).toBeNull();
+    expect(stored3.encryptedMobileDestination).toBeNull();
+
+    // Tampered encrypted destination must fail cleanly and wipe the challenge
+    const init4 = await service.initiateParentOtpChallenge(
+      { schoolId: DEMO_SCHOOL.id, mobileNumber: DEMO_SYNTHETIC_PARENT_MOBILE },
+      'parent_registration',
+      'ip-4'
+    );
+    const stored4 = service.store.challenges.get(init4.challengeId)!;
+    stored4.encryptedMobileDestination = {
+      ...stored4.encryptedMobileDestination!,
+      ciphertextHex: stored4.encryptedMobileDestination!.ciphertextHex.replace(/^./, (c) =>
+        c === '0' ? '1' : '0'
+      ),
+    };
+    fakeNow += OTP_RESEND_COOLDOWN_MS + 500;
+    await expect(service.resendParentOtpChallenge(init4.challengeId, 'ip-4')).rejects.toThrow(/invalid or expired/i);
+    expect(stored4.consumed).toBe(true);
+    expect(stored4.encryptedMobileDestination).toBeNull();
   });
 
   it('completes parent registration, links all eligible children, blocks duplicates, and enforces parent-only student password resets', async () => {

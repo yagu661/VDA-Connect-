@@ -11,6 +11,7 @@ Firebase Phone Authentication (`signInWithPhoneNumber`) issues a passwordless ph
 
 2. **Provider-Agnostic OTP Delivery & Verification**
    - Generates a CSPRNG 6-digit OTP (`crypto.randomInt`), stores ONLY a **salted `scrypt` hash** (`N=16384, r=8, p=1`), never plaintext.
+   - For OTP resends, stores the verified E.164 destination strictly as an **AES-256-GCM authenticated ciphertext** (`AUTH_OTP_ENCRYPTION_KEY`) bound via AAD to `(schoolId, challengeId, purpose)`—never a plaintext number and never a placeholder sent to an SMS gateway. Both `otpHash` and `encryptedMobileDestination` are wiped immediately when a challenge is verified, expired, or locked out.
    - Enforces: 5-minute TTL, max 5 verification attempts (challenge consumed on exhaustion), 60-second resend cooldown, max 3 resends, and per-IP + per-mobile rate limiting.
    - Uses an explicit `SmsOtpProvider` adapter (`server/smsProvider.ts`). When `SMS_PROVIDER` / `SMS_API_KEY` / DLT template env vars are absent, the server reports `provider_not_configured` honestly instead of simulating real SMS delivery.
 
@@ -31,10 +32,13 @@ Firebase Phone Authentication (`signInWithPhoneNumber`) issues a passwordless ph
    - `school_admin` cannot grant/edit `super_admin`, cannot change their own role or deactivate themselves, and cannot cross `schoolId` boundaries.
    - Roster importer supports `.csv` and `.xlsx` (via `read-excel-file/node`, max 5 MB / 1,000 rows, ZIP signature verification for `.xlsx`, formula-injection neutralization), performs dry-run validation detecting duplicates, conflicting parent mobiles, invalid fields, and school/academic-year mismatches before committing atomically.
 
+## Current Readiness Status (Not Production-Ready Yet)
+Authentication storage (`server/authStore.ts`) is currently an **in-memory reference store** for Phase 2A architecture verification. It resets on server restart and must be replaced with persistent Firestore/Admin SDK storage before any production pilot. Live SMS OTP delivery is likewise inactive until real provider credentials and a DLT-registered Indian SMS transport are wired.
+
 ## External Configuration Required for Live Production
 - **Firebase Admin SDK** (`FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`) + deployed Firestore/Storage rules + App Check.
 - **TRAI DLT-registered Indian SMS Gateway** (e.g., MSG91, Twilio, AWS SNS) configured via `SMS_PROVIDER`, `SMS_API_KEY`, `SMS_SENDER_ID`, and `SMS_DLT_TEMPLATE_ID`.
-- **Persistent Secret Keys** (`AUTH_PHONE_INDEX_SECRET`, `AUTH_SESSION_SECRET`, optional `VDA_ADMIN_BOOTSTRAP_PASSWORD`).
+- **Persistent Secret Keys** (`AUTH_PHONE_INDEX_SECRET`, `AUTH_SESSION_SECRET`, `AUTH_OTP_ENCRYPTION_KEY`, optional `VDA_ADMIN_BOOTSTRAP_PASSWORD`).
 - **Written school authorization & DPDP legal review** prior to loading any real student/parent records.
 
 ## Scope Boundary

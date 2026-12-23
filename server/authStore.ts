@@ -15,6 +15,7 @@ import {
   computeMobileBlindIndex,
   generateRandomId,
   hashSecret,
+  type EncryptedPayload,
   type PasswordHashRecord,
 } from './crypto';
 
@@ -86,6 +87,11 @@ export interface StoredOtpChallenge {
   isEligibleTarget: boolean;
   /** Salted scrypt hash of the 6-digit OTP; null when target is ineligible (enumeration safety). */
   otpHash: PasswordHashRecord | null;
+  /**
+   * AES-256-GCM encrypted E.164 destination strictly for OTP resend on active eligible challenges.
+   * Bound via AAD to (schoolId, challengeId, purpose); wiped immediately on consume, expiry, or lockout.
+   */
+  encryptedMobileDestination: EncryptedPayload | null;
   expiresAtMs: number;
   resendAvailableAtMs: number;
   resendCount: number;
