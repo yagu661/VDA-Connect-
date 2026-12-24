@@ -644,6 +644,15 @@ describe('VDA Connect — Live Firebase Emulator Security Rules Suite', () => {
     await assertFails(setDoc(doc(adminDb, `schools/${SCHOOL_A}/importBatches/imp-1`), { schoolId: SCHOOL_A }));
     await assertFails(getDoc(doc(parentDb, `schools/${SCHOOL_A}/importBatches/imp-1`)));
 
+    // importBatches/{batchId}/chunks/{chunkIndex}: strictly server-only
+    const chunkPath = `schools/${SCHOOL_A}/importBatches/imp-1/chunks/0`;
+    await assertFails(getDoc(doc(adminDb, chunkPath)));
+    await assertFails(setDoc(doc(adminDb, chunkPath), { chunkIndex: 0 }));
+    await assertFails(getDoc(doc(superDb, chunkPath)));
+    await assertFails(setDoc(doc(superDb, chunkPath), { chunkIndex: 0 }));
+    await assertFails(getDoc(doc(parentDb, chunkPath)));
+    await assertFails(getDoc(doc(studentDb, chunkPath)));
+
     // school_admin cannot move a user across schoolId boundaries
     await assertFails(
       updateDoc(doc(adminDb, `schools/${SCHOOL_A}/users/stu-uid-1`), { schoolId: SCHOOL_B })

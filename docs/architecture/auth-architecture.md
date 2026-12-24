@@ -54,9 +54,13 @@ Firebase Phone Authentication (`signInWithPhoneNumber`) issues a passwordless ph
   - `GET /api/admin/staff` (`schoolId`, `role`, `isActive`, `limit`, `cursor`).
   - `GET /api/admin/audit-logs` (`schoolId`, `entityType`, `limit`, `cursor`).
   - `POST /api/admin/parent-links` & `GET /api/admin/students/:studentId/parents` (admin-only, `schoolId`-scoped multi-parent link management).
-- **O(batch) uniqueness checks & chunked atomic imports**:
+  - `GET /api/admin/students/imports`, `GET /api/admin/students/imports/:importId`, and `POST /api/admin/students/import/:importId/resume` (admin-only, `schoolId`-scoped resumable import job inspection and recovery).
+- **O(batch) uniqueness checks & resumable chunked atomic imports**:
   - Import validation and commit replace full-collection scans with `db.getAll` lookups in chunks of 100 against `admissionCodeLocks` and `studentUsernameLocks`.
-  - Commits execute in chunked Firestore transactions of `IMPORT_CHUNK_SIZE = 50` rows (~350 writes max per transaction, safely below Firestore's 500-operation ceiling). Single HTTP uploads remain capped at `MAX_IMPORT_ROWS = 1000` (5 MB max) so onboarding 5,000 students runs cleanly in 5 × 1,000-row batches without blocking the Node.js event loop on synchronous `scrypt` hashing.
+  - Commits execute in chunked Firestore transactions of `IMPORT_CHUNK_SIZE = 50` rows (<= 402 writes max per transaction including `chunks/{chunkIndex}` and `importBatches/{batchId}`, safely below Firestore's 500-operation ceiling).
+  - Each import job stores a deterministic SHA-256 `contentFingerprint`, row counts (`totalRows`, `importedCount`, `failedRowsCount`, `remainingRowsCount`), committed chunk indices, `status` (`pending | processing | partially_completed | completed | failed`), timestamps, and error codes/row numbers — with **no student PII** in metadata.
+  - A 60-second atomic processing lease prevents concurrent resume calls from processing the same chunk twice (`409 IMPORT_IN_PROGRESS`). Reusing an import ID with modified file contents is rejected (`409 IMPORT_FINGERPRINT_MISMATCH`), and already committed chunk checkpoints are skipped idempotently across restarts.
+  - Single HTTP uploads remain capped at `MAX_IMPORT_ROWS = 1000` (5 MB max) so onboarding 5,000 students runs cleanly in 5 × 1,000-row batches without blocking the Node.js event loop on synchronous `scrypt` hashing.
 - **Avoiding single-document write hotspots**:
   - Phase 2B avoids global counters, single-document user registries, and single-document rate-limit buckets. Sessions (`/authSessions/{tokenHash}`), challenges (`/authChallenges/{id}`), rate limits (`/authRateLimits/{sha256(bucketKey)}`), failed logins (`/authFailedLogins/{sha256(lockKey)}`), and lock documents are partitioned per user/token/mobile/email/admission code.
 - **O(1) login lookups**:

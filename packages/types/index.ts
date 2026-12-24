@@ -384,15 +384,58 @@ export interface StudentImportValidationReport {
   issues: StudentImportIssue[];
 }
 
-export interface StudentImportCommitResult {
+export type ImportJobStatus =
+  | 'pending'
+  | 'processing'
+  | 'partially_completed'
+  | 'completed'
+  | 'failed';
+
+export interface StudentImportJobSummary {
+  importId: string;
   batchId: string;
   schoolId: string;
   academicYear: string;
+  fileName: string;
+  contentFingerprint: string;
+  status: ImportJobStatus;
+  totalRows: number;
+  totalChunks: number;
+  chunkSize: number;
   importedCount: number;
+  failedRowsCount: number;
+  remainingRowsCount: number;
+  linkedParentsCount: number;
+  committedChunks: number[];
+  lastCommittedChunkIndex: number;
+  currentChunkIndex: number;
+  lastErrorCode?: string;
+  lastErrorMessage?: string;
+  lastErrorChunkIndex?: number;
+  failedRowNumbers?: number[];
+  createdAtIso: string;
+  updatedAtIso: string;
+  auditLogId: string;
+}
+
+export interface StudentImportCommitResult {
+  importId: string;
+  batchId: string;
+  schoolId: string;
+  academicYear: string;
+  status: ImportJobStatus;
+  contentFingerprint: string;
+  totalRows: number;
+  importedCount: number;
+  failedRowsCount: number;
+  remainingRowsCount: number;
+  lastCommittedChunkIndex: number;
+  totalChunks: number;
   linkedParentsCount: number;
   committedAtIso: string;
   auditLogId: string;
   chunksCommitted?: number;
+  chunksSkipped?: number;
   provisionedStudents: Array<{
     studentId: string;
     admissionId: string;

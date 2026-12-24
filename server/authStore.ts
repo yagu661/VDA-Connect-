@@ -6,6 +6,7 @@ import {
 } from '../packages/business-logic';
 import type {
   AuditLogEntry,
+  ImportJobStatus,
   OtpChallengePurpose,
   ParentChildLink,
   StudentCredentialMeta,
@@ -128,12 +129,43 @@ export interface StoredImportBatch {
   schoolId: string;
   academicYear: string;
   fileName: string;
+  contentFingerprint: string;
+  chunkSize: number;
+  totalRows: number;
+  totalChunks: number;
   importedCount: number;
+  failedRowsCount: number;
+  remainingRowsCount: number;
   linkedParentsCount: number;
+  committedChunks: number[];
+  lastCommittedChunkIndex: number;
+  currentChunkIndex: number;
+  status: ImportJobStatus;
+  lastErrorCode?: string;
+  lastErrorMessage?: string;
+  lastErrorChunkIndex?: number;
+  failedRowNumbers?: number[];
+  processingLeaseUntilMs?: number;
+  processingLeaseOwner?: string;
   committedByUid: string;
   committedByName: string;
+  createdAtIso: string;
+  updatedAtIso: string;
   committedAtIso: string;
   auditLogId: string;
+}
+
+export interface StoredImportChunk {
+  batchId: string;
+  schoolId: string;
+  chunkIndex: number;
+  rowStartIndex: number;
+  rowEndIndex: number;
+  rowCount: number;
+  rowIds: string[];
+  contentFingerprint: string;
+  linkedParentsCount: number;
+  committedAtIso: string;
 }
 
 export interface RateLimitBucket {
@@ -151,6 +183,7 @@ export interface AuthDataStore {
   registrationTokens: Map<string, StoredRegistrationToken>;
   sessions: Map<string, StoredSessionRecord>;
   importBatches: Map<string, StoredImportBatch>;
+  importChunks: Map<string, StoredImportChunk>;
   auditLogs: AuditLogEntry[];
   rateLimits: Map<string, RateLimitBucket>;
   failedLogins: Map<string, { count: number; lockedUntilMs: number }>;
@@ -183,6 +216,7 @@ export function createSeededAuthStore(options?: { seedSyntheticDemo?: boolean })
     registrationTokens: new Map(),
     sessions: new Map(),
     importBatches: new Map(),
+    importChunks: new Map(),
     auditLogs: [],
     rateLimits: new Map(),
     failedLogins: new Map(),

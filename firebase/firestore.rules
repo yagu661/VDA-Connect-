@@ -158,6 +158,10 @@ service cloud.firestore {
       match /importBatches/{batchId} {
         allow read: if isAdmin(schoolId);
         allow write: if false;
+
+        match /chunks/{chunkIndex} {
+          allow read, write: if false;
+        }
       }
 
       // Teacher-to-class assignments managed exclusively by backend / Admin SDK

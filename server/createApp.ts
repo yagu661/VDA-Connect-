@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type { AuthSessionUser } from '../packages/types';
 import { AuthService, AuthServiceError, SESSION_TTL_MS } from './authService';
@@ -429,8 +430,12 @@ export function createApiRouter(options?: CreateAppOptions) {
     })
   );
 
-  // Admin CSV/XLSX import dry-run validation & commit
-  const handleImport = async (req: AuthedRequest, res: Response, commit: boolean) => {
+  // Admin CSV/XLSX import dry-run validation, commit, inspect & resume
+  const handleImport = async (
+    req: AuthedRequest,
+    res: Response,
+    mode: 'validate' | 'commit' | 'resume'
+  ) => {
     const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : '';
     const fileBase64 = typeof req.body?.fileBase64 === 'string' ? req.body.fileBase64 : '';
     const academicYear = typeof req.body?.academicYear === 'string' ? req.body.academicYear : '';
@@ -438,6 +443,15 @@ export function createApiRouter(options?: CreateAppOptions) {
       typeof req.body?.schoolId === 'string' && req.body.schoolId.trim()
         ? req.body.schoolId.trim()
         : req.authUser!.schoolId;
+    const paramImportId =
+      mode === 'resume' && typeof req.params.importId === 'string'
+        ? req.params.importId.trim()
+        : undefined;
+    const bodyImportId =
+      typeof req.body?.importId === 'string' && req.body.importId.trim()
+        ? req.body.importId.trim()
+        : undefined;
+    const importId = paramImportId || bodyImportId;
 
     if (!fileName || !fileBase64) {
       throw new AuthServiceError(400, 'MISSING_FILE', 'Upload a .csv or .xlsx student roster file.');
@@ -447,6 +461,8 @@ export function createApiRouter(options?: CreateAppOptions) {
     if (buffer.length > MAX_IMPORT_BYTES) {
       throw new AuthServiceError(413, 'FILE_TOO_LARGE', 'Import file exceeds the 5 MB safety limit.');
     }
+
+    const contentFingerprint = crypto.createHash('sha256').update(buffer).digest('hex');
 
     let parsed;
     try {
@@ -467,12 +483,31 @@ export function createApiRouter(options?: CreateAppOptions) {
       );
     }
 
-    if (commit) {
+    if (mode === 'resume') {
+      if (!importId) {
+        throw new AuthServiceError(400, 'VALIDATION_ERROR', 'importId is required to resume an import.');
+      }
+      const result = await service.resumeStudentImport({
+        actor: req.authUser!,
+        schoolId,
+        importId,
+        academicYear,
+        fileName,
+        contentFingerprint,
+        records: parsed.records,
+      });
+      res.status(200).json(result);
+      return;
+    }
+
+    if (mode === 'commit') {
       const result = await service.commitStudentImport({
         actor: req.authUser!,
         schoolId,
         academicYear,
         fileName,
+        importId,
+        contentFingerprint,
         records: parsed.records,
       });
       res.status(201).json(result);
@@ -489,17 +524,53 @@ export function createApiRouter(options?: CreateAppOptions) {
     res.status(200).json(report);
   };
 
+  router.get(
+    '/admin/students/imports',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const imports = await service.listImportJobs(
+        req.authUser!,
+        schoolId,
+        Number.isFinite(limitRaw) ? limitRaw : undefined
+      );
+      res.json({ imports });
+    })
+  );
+
+  router.get(
+    '/admin/students/imports/:importId',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const importJob = await service.getImportJob(
+        req.authUser!,
+        schoolId,
+        String(req.params.importId)
+      );
+      res.json({ importJob });
+    })
+  );
+
   router.post(
     '/admin/students/import/validate',
     withAuth(async (req, res) => {
-      await handleImport(req, res, false);
+      await handleImport(req, res, 'validate');
     })
   );
 
   router.post(
     '/admin/students/import/commit',
     withAuth(async (req, res) => {
-      await handleImport(req, res, true);
+      await handleImport(req, res, 'commit');
+    })
+  );
+
+  router.post(
+    '/admin/students/import/:importId/resume',
+    withAuth(async (req, res) => {
+      await handleImport(req, res, 'resume');
     })
   );
 
@@ -527,10 +598,14 @@ export function createApiRouter(options?: CreateAppOptions) {
   // Centralized error responder (never leaks stack traces or secrets)
   router.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof AuthServiceError) {
-      res.status(err.statusCode).json({
+      const body: Record<string, unknown> = {
         error: err.message,
         code: err.code,
-      });
+      };
+      if (err.details !== undefined) {
+        body.details = err.details;
+      }
+      res.status(err.statusCode).json(body);
       return;
     }
     res.status(500).json({

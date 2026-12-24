@@ -133,28 +133,45 @@ export interface UpdateStaffAccountInput {
   canAssign: (target: StoredUserAccount, nextRole: UserRole) => boolean;
 }
 
+export interface CommitStudentImportRowInput {
+  rowIndex: number;
+  rowNumber?: number;
+  rowId: string;
+  admission: StoredStudentAdmission;
+  provisionUserUid: string;
+  provisionPasswordHash: StoredUserAccount['passwordHash'];
+}
+
 export interface CommitStudentImportInput {
   schoolId: string;
   academicYear: string;
   fileName: string;
   batchId: string;
+  contentFingerprint?: string;
+  leaseOwner?: string;
   committedByUid: string;
   committedByName: string;
   nowIso: string;
   nowMs: number;
   auditLogId: string;
   auditTimestampLabel: string;
-  rows: Array<{
-    admission: StoredStudentAdmission;
-    provisionUserUid: string;
-    provisionPasswordHash: StoredUserAccount['passwordHash'];
-  }>;
+  /** Optional non-production test hook to fail before committing a specific chunk index. */
+  failBeforeChunkIndex?: number;
+  rows: CommitStudentImportRowInput[];
+}
+
+export interface ImportJobFailureDetails {
+  batch: StoredImportBatch;
+  failedChunkIndex: number;
+  failedRowsCount: number;
+  failedRowNumbers: number[];
 }
 
 export interface CommitStudentImportOutput {
   batch: StoredImportBatch;
   linkedParentsCount: number;
   chunksCommitted: number;
+  chunksSkipped: number;
   provisionedStudents: Array<{
     studentId: string;
     admissionId: string;
@@ -167,7 +184,8 @@ export interface CommitStudentImportOutput {
 
 export const DEFAULT_PAGE_SIZE = 25;
 export const MAX_PAGE_SIZE = 100;
-export const IMPORT_CHUNK_SIZE = 50; // ~350 writes max per Firestore transaction (ceiling: 500)
+export const IMPORT_CHUNK_SIZE = 50; // <= 402 writes max per Firestore transaction (ceiling: 500)
+export const IMPORT_LEASE_TTL_MS = 60 * 1000; // 60s lease to prevent concurrent resume races
 
 export interface PageResult<T> {
   items: T[];
@@ -287,9 +305,20 @@ export interface AuthRepository {
   linkApprovedParentToStudentAtomic(
     input: LinkParentToStudentInput
   ): Promise<AtomicOutcome<ParentChildLinkRecord>>;
+  getImportBatch(
+    schoolId: string,
+    batchId: string
+  ): Promise<StoredImportBatch | null>;
+  listImportBatches(
+    schoolId: string,
+    limit?: number
+  ): Promise<StoredImportBatch[]>;
   commitStudentImportAtomic(
     input: CommitStudentImportInput
-  ): Promise<AtomicOutcome<CommitStudentImportOutput>>;
+  ): Promise<
+    | AtomicResult<CommitStudentImportOutput>
+    | (AtomicFailure & { details?: ImportJobFailureDetails })
+  >;
 
   // OTP Challenges & Single-Use Registration Tokens
   createOtpChallenge(challenge: StoredOtpChallenge): Promise<void>;

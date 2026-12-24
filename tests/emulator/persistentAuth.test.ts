@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { deleteApp } from 'firebase-admin/app';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { DEMO_SCHOOL } from '../../packages/synthetic-data';
@@ -598,5 +599,486 @@ describe('Phase 2B — Persistent Firestore Auth Repository (Live Emulator)', ()
       `[emulator-measure] 5,000 students: seed=${seedDurationMs}ms (${seeded.batchesCommitted} batches), ` +
         `4x100-page walk=${fourPagesMs}ms, class-filter=${filterMs}ms, admission-prefix-search=${searchMs}ms`
     );
+  }, 120000);
+
+  it('protects studentUsernameLocks from overwrite, rejects inactive parent links, and exposes partial-chunk import behavior', async () => {
+    const spy = createTestSmsSpy();
+    const s = createFreshService({ smsProvider: spy.provider });
+
+    const admin = await s.service.bootstrapInitialAdmin({
+      schoolId: DEMO_SCHOOL.id,
+      displayName: 'Review Admin',
+      email: 'review-admin@vda-demo.invalid',
+      password: 'AdminPassword2026',
+      confirmPassword: 'AdminPassword2026',
+    });
+
+    // 1. Pre-seed conflicting studentUsernameLock owned by another student for the first seeded student
+    const firstStuSnap = await s.db
+      .collection(`schools/${DEMO_SCHOOL.id}/students`)
+      .limit(1)
+      .get();
+    const firstStu = firstStuSnap.docs[0].data() as { studentId: string; username: string };
+    const lockId = crypto
+      .createHash('sha256')
+      .update(firstStu.username.toLowerCase(), 'utf8')
+      .digest('hex');
+    const lockRef = s.db.doc(`schools/${DEMO_SCHOOL.id}/studentUsernameLocks/${lockId}`);
+    await lockRef.set({
+      schoolId: DEMO_SCHOOL.id,
+      studentId: 'other-student-owner',
+      userId: 'other-user-owner',
+      createdAtIso: new Date().toISOString(),
+    });
+
+    // Parent registration MUST fail with DUPLICATE_USERNAME and leave existing lock untouched
+    const init = await s.service.initiateParentOtpChallenge(
+      { schoolId: DEMO_SCHOOL.id, mobileNumber: DEMO_SYNTHETIC_PARENT_MOBILE },
+      'parent_registration',
+      'ip-lock-1'
+    );
+    const ver = await s.service.verifyOtpChallenge(
+      { challengeId: init.challengeId, otpCode: spy.lastOtpFor(`+91${DEMO_SYNTHETIC_PARENT_MOBILE}`)! },
+      'ip-lock-1'
+    );
+    await expect(
+      s.service.completeParentRegistration({
+        registrationToken: ver.registrationToken,
+        displayName: 'Blocked Parent',
+        password: 'ParentPassword2026',
+        confirmPassword: 'ParentPassword2026',
+      })
+    ).rejects.toMatchObject({ code: 'DUPLICATE_USERNAME' });
+
+    const lockAfter = (await lockRef.get()).data();
+    expect(lockAfter?.studentId).toBe('other-student-owner');
+    expect(lockAfter?.userId).toBe('other-user-owner');
+
+    // Inactive parent linking MUST fail with PARENT_INACTIVE
+    await s.db.doc(`schools/${DEMO_SCHOOL.id}/users/usr-par-inactive`).set({
+      uid: 'usr-par-inactive',
+      schoolId: DEMO_SCHOOL.id,
+      role: 'parent',
+      displayName: 'Inactive Parent',
+      firstName: 'Inactive',
+      passwordHash: { algorithm: 'scrypt', saltHex: '00', hashHex: '00' },
+      isActive: false,
+      tokenVersion: 1,
+      isSyntheticDemo: true,
+      createdAtIso: new Date().toISOString(),
+      updatedAtIso: new Date().toISOString(),
+    });
+    await expect(
+      s.service.linkApprovedParentToStudent(admin.user, {
+        schoolId: DEMO_SCHOOL.id,
+        parentUid: 'usr-par-inactive',
+        studentId: firstStu.studentId,
+        relationship: 'guardian',
+      })
+    ).rejects.toMatchObject({ code: 'PARENT_INACTIVE' });
+
+    // Remove conflicting lock & verify registration then works cleanly
+    await lockRef.delete();
+    const regOk = await s.service.completeParentRegistration({
+      registrationToken: ver.registrationToken,
+      displayName: 'Recovered Parent',
+      password: 'ParentPassword2026',
+      confirmPassword: 'ParentPassword2026',
+    });
+    expect(regOk.linkedStudentCount).toBe(2);
+    const lockNow = (await lockRef.get()).data();
+    expect(lockNow?.studentId).toBe(firstStu.studentId);
+
+    // 2. Verify chunked import mid-batch failure records partially_completed job & resumes safely
+    const rows = Array.from({ length: 55 }, (_, idx) => {
+      const n = idx + 1;
+      const pad = String(n).padStart(4, '0');
+      const rowId = `row-partial-${pad}`;
+      return {
+        rowIndex: idx,
+        rowNumber: n,
+        rowId,
+        admission: {
+          studentId: `stu-partial-${pad}`,
+          schoolId: DEMO_SCHOOL.id,
+          admissionCode: `PRT-2026-${pad}`,
+          admissionCodeLower: `prt-2026-${pad}`,
+          username: `partial.user.${pad}`,
+          displayName: `Partial User ${pad}`,
+          displayNameLower: `partial user ${pad}`,
+          firstName: 'Partial',
+          classId: 'cls-8a',
+          className: 'Class VIII',
+          sectionName: 'Section A',
+          rollNumber: (n % 40) + 1,
+          academicYear: '2026-27',
+          parentMobileBlindIndex: `blind-mob-${pad}`,
+          parentMobileMasked: '+91 ******0000',
+          relationship: 'guardian' as const,
+          isSyntheticDemo: true,
+          createdAtIso: new Date().toISOString(),
+        },
+        provisionUserUid: `usr-stu-partial-${pad}`,
+        provisionPasswordHash: { algorithm: 'scrypt' as const, saltHex: '00', hashHex: '00' },
+      };
+    });
+    const conflictLockId = crypto
+      .createHash('sha256')
+      .update('partial.user.0052', 'utf8')
+      .digest('hex');
+    const conflictLockRef = s.db.doc(`schools/${DEMO_SCHOOL.id}/studentUsernameLocks/${conflictLockId}`);
+    await conflictLockRef.set({
+      schoolId: DEMO_SCHOOL.id,
+      studentId: 'pre-existing-other',
+      userId: 'pre-existing-user',
+      createdAtIso: new Date().toISOString(),
+    });
+
+    const partialOutcome = await s.repository.commitStudentImportAtomic({
+      schoolId: DEMO_SCHOOL.id,
+      academicYear: '2026-27',
+      fileName: 'partial-55.csv',
+      batchId: 'imp-partial-test',
+      committedByUid: admin.user.uid,
+      committedByName: admin.user.displayName,
+      nowIso: new Date().toISOString(),
+      nowMs: Date.now(),
+      auditLogId: 'aud-partial-test',
+      auditTimestampLabel: 'test',
+      rows,
+    });
+    expect(partialOutcome.ok).toBe(false);
+    if (!partialOutcome.ok) {
+      expect(partialOutcome.code).toBe('DUPLICATE_USERNAME');
+      expect(partialOutcome.details?.batch.status).toBe('partially_completed');
+      expect(partialOutcome.details?.batch.importedCount).toBe(50);
+      expect(partialOutcome.details?.batch.failedRowsCount).toBe(5);
+      expect(partialOutcome.details?.batch.remainingRowsCount).toBe(5);
+      expect(partialOutcome.details?.batch.lastCommittedChunkIndex).toBe(0);
+      expect(partialOutcome.details?.failedRowNumbers).toEqual([51, 52, 53, 54, 55]);
+    }
+    const chunk1First = await s.db.doc(`schools/${DEMO_SCHOOL.id}/students/stu-partial-0001`).get();
+    const chunk2First = await s.db.doc(`schools/${DEMO_SCHOOL.id}/students/stu-partial-0051`).get();
+    const batchDoc = await s.db.doc(`schools/${DEMO_SCHOOL.id}/importBatches/imp-partial-test`).get();
+    const chunk0Doc = await s.db.doc(`schools/${DEMO_SCHOOL.id}/importBatches/imp-partial-test/chunks/0`).get();
+    expect(chunk1First.exists).toBe(true);
+    expect(chunk2First.exists).toBe(false);
+    expect(batchDoc.exists).toBe(true);
+    expect(batchDoc.data()?.status).toBe('partially_completed');
+    expect(chunk0Doc.exists).toBe(true);
+
+    // Separate batchId with same rows still rejects existing admission codes (uniqueness preserved)
+    const separateBatchOutcome = await s.repository.commitStudentImportAtomic({
+      schoolId: DEMO_SCHOOL.id,
+      academicYear: '2026-27',
+      fileName: 'partial-55.csv',
+      batchId: 'imp-partial-retry',
+      committedByUid: admin.user.uid,
+      committedByName: admin.user.displayName,
+      nowIso: new Date().toISOString(),
+      nowMs: Date.now(),
+      auditLogId: 'aud-partial-retry',
+      auditTimestampLabel: 'test',
+      rows,
+    });
+    expect(separateBatchOutcome.ok).toBe(false);
+    if (!separateBatchOutcome.ok) expect(separateBatchOutcome.code).toBe('DUPLICATE_ADMISSION_EXISTING');
+
+    // Clear the conflicting lock & resume the SAME importId -> skips chunk 0, commits chunk 1
+    await conflictLockRef.delete();
+    const resumedOutcome = await s.repository.commitStudentImportAtomic({
+      schoolId: DEMO_SCHOOL.id,
+      academicYear: '2026-27',
+      fileName: 'partial-55.csv',
+      batchId: 'imp-partial-test',
+      committedByUid: admin.user.uid,
+      committedByName: admin.user.displayName,
+      nowIso: new Date().toISOString(),
+      nowMs: Date.now(),
+      auditLogId: 'aud-partial-resume',
+      auditTimestampLabel: 'test',
+      rows,
+    });
+    expect(resumedOutcome.ok).toBe(true);
+    if (resumedOutcome.ok) {
+      expect(resumedOutcome.value.batch.status).toBe('completed');
+      expect(resumedOutcome.value.batch.importedCount).toBe(55);
+      expect(resumedOutcome.value.batch.remainingRowsCount).toBe(0);
+      expect(resumedOutcome.value.chunksSkipped).toBe(1);
+      expect(resumedOutcome.value.chunksCommitted).toBe(1);
+    }
+  }, 60000);
+
+  it('supports full resumable 120-row (3-chunk) imports: mid-batch failure, restart recovery, idempotent retry, lease conflict, fingerprint check, uniqueness, reporting, and cross-school isolation', async () => {
+    const spy = createTestSmsSpy();
+    const s1 = createFreshService({ smsProvider: spy.provider });
+
+    const adminA = await s1.service.bootstrapInitialAdmin({
+      schoolId: DEMO_SCHOOL.id,
+      displayName: 'Import Admin A',
+      email: 'imp-admin-a@vda-demo.invalid',
+      password: 'AdminPassword2026',
+      confirmPassword: 'AdminPassword2026',
+    });
+    const adminB = await s1.service.bootstrapInitialAdmin({
+      schoolId: DEMO_SECONDARY_SCHOOL_ID,
+      displayName: 'Import Admin B',
+      email: 'imp-admin-b@northstar-demo.invalid',
+      password: 'AdminPassword2026',
+      confirmPassword: 'AdminPassword2026',
+    });
+
+    // Build 120 synthetic students -> 3 chunks (50 + 50 + 20)
+    const buildCsv = (mutateRow?: { index: number; fullName: string }) => {
+      const lines = [
+        'admissionId,fullName,className,sectionName,rollNumber,parentMobile,academicYear,parentName,relationship',
+      ];
+      for (let i = 1; i <= 120; i += 1) {
+        const pad = String(i).padStart(4, '0');
+        const mob = `9${String(340000000 + i).slice(0, 9)}`;
+        const name = mutateRow && mutateRow.index === i ? mutateRow.fullName : `Resumable Student${i}`;
+        lines.push(`RES-2026-${pad},${name},Class VII,Section A,${(i % 40) + 1},${mob},2026-27,Parent ${i},mother`);
+      }
+      return Buffer.from(lines.join('\n'), 'utf8');
+    };
+
+    const csvBuf = buildCsv();
+    const fingerprint = crypto.createHash('sha256').update(csvBuf).digest('hex');
+    const parsed = await parseStudentImportFile({ fileName: 'roster-120.csv', buffer: csvBuf });
+    const importId = 'imp-resumable-120';
+
+    // 1. Failure on chunk 2 (3rd chunk) after chunks 0 and 1 commit (100 rows saved, 20 remaining)
+    let caughtErr: unknown;
+    try {
+      await s1.service.commitStudentImport({
+        actor: adminA.user,
+        schoolId: DEMO_SCHOOL.id,
+        academicYear: '2026-27',
+        fileName: 'roster-120.csv',
+        importId,
+        contentFingerprint: fingerprint,
+        failBeforeChunkIndex: 2,
+        records: parsed.records,
+      });
+    } catch (err) {
+      caughtErr = err;
+    }
+    expect(caughtErr).toBeDefined();
+    const failErr = caughtErr as {
+      statusCode: number;
+      code: string;
+      details?: {
+        importJob: {
+          status: string;
+          importedCount: number;
+          failedRowsCount: number;
+          remainingRowsCount: number;
+          lastCommittedChunkIndex: number;
+          committedChunks: number[];
+          totalRows: number;
+          totalChunks: number;
+        };
+        failedChunkIndex: number;
+        failedRowsCount: number;
+      };
+    };
+    expect(failErr.code).toBe('INJECTED_CHUNK_FAILURE');
+    expect(failErr.details?.importJob.status).toBe('partially_completed');
+    expect(failErr.details?.importJob.totalRows).toBe(120);
+    expect(failErr.details?.importJob.totalChunks).toBe(3);
+    expect(failErr.details?.importJob.importedCount).toBe(100);
+    expect(failErr.details?.importJob.failedRowsCount).toBe(20);
+    expect(failErr.details?.importJob.remainingRowsCount).toBe(20);
+    expect(failErr.details?.importJob.lastCommittedChunkIndex).toBe(1);
+    expect(failErr.details?.importJob.committedChunks).toEqual([0, 1]);
+    expect(failErr.details?.failedChunkIndex).toBe(2);
+    expect(failErr.details?.failedRowsCount).toBe(20);
+
+    // Ensure NO student PII (names or parent mobiles) leaked into importBatches or chunks metadata
+    const rawBatch = (await s1.db.doc(`schools/${DEMO_SCHOOL.id}/importBatches/${importId}`).get()).data();
+    const rawChunk0 = (await s1.db.doc(`schools/${DEMO_SCHOOL.id}/importBatches/${importId}/chunks/0`).get()).data();
+    expect(JSON.stringify(rawBatch)).not.toContain('Resumable Student1');
+    expect(JSON.stringify(rawBatch)).not.toContain('934000001');
+    expect(JSON.stringify(rawChunk0)).not.toContain('Resumable Student1');
+    expect(JSON.stringify(rawChunk0)).not.toContain('934000001');
+
+    // 7. Accurate partial-import reporting via getImportJob
+    const jobBeforeResume = await s1.service.getImportJob(adminA.user, DEMO_SCHOOL.id, importId);
+    expect(jobBeforeResume.status).toBe('partially_completed');
+    expect(jobBeforeResume.importedCount).toBe(100);
+    expect(jobBeforeResume.remainingRowsCount).toBe(20);
+    expect(jobBeforeResume.lastCommittedChunkIndex).toBe(1);
+
+    // 8. Cross-school import isolation: Admin B CANNOT inspect or resume School A's import job
+    await expect(
+      s1.service.getImportJob(adminB.user, DEMO_SCHOOL.id, importId)
+    ).rejects.toMatchObject({ statusCode: 403, code: 'CROSS_SCHOOL_DENIED' });
+    await expect(
+      s1.service.getImportJob(adminB.user, DEMO_SECONDARY_SCHOOL_ID, importId)
+    ).rejects.toMatchObject({ statusCode: 404, code: 'IMPORT_NOT_FOUND' });
+    await expect(
+      s1.service.resumeStudentImport({
+        actor: adminB.user,
+        schoolId: DEMO_SECONDARY_SCHOOL_ID,
+        importId,
+        academicYear: '2026-27',
+        fileName: 'roster-120.csv',
+        contentFingerprint: fingerprint,
+        records: parsed.records,
+      })
+    ).rejects.toMatchObject({ statusCode: 404, code: 'IMPORT_NOT_FOUND' });
+
+    // 5. Different file content using the same importId MUST be rejected
+    const modifiedBuf = buildCsv({ index: 110, fullName: 'Tampered Student110' });
+    const modifiedFp = crypto.createHash('sha256').update(modifiedBuf).digest('hex');
+    const parsedModified = await parseStudentImportFile({ fileName: 'roster-120.csv', buffer: modifiedBuf });
+    await expect(
+      s1.service.resumeStudentImport({
+        actor: adminA.user,
+        schoolId: DEMO_SCHOOL.id,
+        importId,
+        academicYear: '2026-27',
+        fileName: 'roster-120.csv',
+        contentFingerprint: modifiedFp,
+        records: parsedModified.records,
+      })
+    ).rejects.toMatchObject({ statusCode: 409, code: 'IMPORT_FINGERPRINT_MISMATCH' });
+
+    // 4. Concurrent resume protection: active processing lease rejects competing resume with 409 IMPORT_IN_PROGRESS
+    const s2 = createFreshService({ smsProvider: spy.provider });
+    const batchRef = s2.db.doc(`schools/${DEMO_SCHOOL.id}/importBatches/${importId}`);
+    await batchRef.update({
+      status: 'processing',
+      processingLeaseOwner: 'other-active-worker',
+      processingLeaseUntilMs: Date.now() + 30_000,
+    });
+    await expect(
+      s2.service.resumeStudentImport({
+        actor: adminA.user,
+        schoolId: DEMO_SCHOOL.id,
+        importId,
+        academicYear: '2026-27',
+        fileName: 'roster-120.csv',
+        contentFingerprint: fingerprint,
+        records: parsed.records,
+      })
+    ).rejects.toMatchObject({ statusCode: 409, code: 'IMPORT_IN_PROGRESS' });
+
+    // Expire the lease to simulate crashed worker recovery across restart
+    await batchRef.update({
+      processingLeaseUntilMs: Date.now() - 1000,
+    });
+
+    // 2. Resume after simulated server restart (fresh app + repo + service)
+    const s3 = createFreshService({ smsProvider: spy.provider });
+    const resumed = await s3.service.resumeStudentImport({
+      actor: adminA.user,
+      schoolId: DEMO_SCHOOL.id,
+      importId,
+      academicYear: '2026-27',
+      fileName: 'roster-120.csv',
+      contentFingerprint: fingerprint,
+      records: parsed.records,
+    });
+    expect(resumed.status).toBe('completed');
+    expect(resumed.importedCount).toBe(120);
+    expect(resumed.failedRowsCount).toBe(0);
+    expect(resumed.remainingRowsCount).toBe(0);
+    expect(resumed.lastCommittedChunkIndex).toBe(2);
+    expect(resumed.chunksSkipped).toBe(2);
+    expect(resumed.chunksCommitted).toBe(1);
+    expect(resumed.provisionedStudents).toHaveLength(20); // Only chunk 2 rows newly written
+
+    // Confirm exact student count (2 seeded + 120 imported = 122, ZERO duplicates)
+    const countSnap = await s3.db.collection(`schools/${DEMO_SCHOOL.id}/students`).count().get();
+    expect(countSnap.data().count).toBe(122);
+
+    // 3. Retrying an already completed import/chunk is an idempotent no-op
+    const retryDone = await s3.service.resumeStudentImport({
+      actor: adminA.user,
+      schoolId: DEMO_SCHOOL.id,
+      importId,
+      academicYear: '2026-27',
+      fileName: 'roster-120.csv',
+      contentFingerprint: fingerprint,
+      records: parsed.records,
+    });
+    expect(retryDone.status).toBe('completed');
+    expect(retryDone.importedCount).toBe(120);
+    expect(retryDone.chunksCommitted).toBe(0);
+    expect(retryDone.chunksSkipped).toBe(3);
+    expect(retryDone.provisionedStudents).toHaveLength(0);
+
+    const countAfterRetry = await s3.db.collection(`schools/${DEMO_SCHOOL.id}/students`).count().get();
+    expect(countAfterRetry.data().count).toBe(122);
+
+    // 6. Parallel concurrent resume test on a fresh partially_completed import (lease race)
+    const raceImportId = 'imp-race-resume-120';
+    await expect(
+      s3.service.commitStudentImport({
+        actor: adminA.user,
+        schoolId: DEMO_SCHOOL.id,
+        academicYear: '2026-27',
+        fileName: 'roster-120-race.csv',
+        importId: raceImportId,
+        contentFingerprint: fingerprint,
+        records: parsed.records,
+      })
+    ).rejects.toMatchObject({ statusCode: 422, code: 'IMPORT_VALIDATION_FAILED' }); // Already imported!
+
+    // Fresh 110-row batch that stops at chunk 1, then 2 concurrent resumes fire simultaneously
+    const raceLines = [
+      'admissionId,fullName,className,sectionName,rollNumber,parentMobile,academicYear,parentName,relationship',
+    ];
+    for (let i = 1; i <= 110; i += 1) {
+      const pad = String(i).padStart(4, '0');
+      const mob = `9${String(450000000 + i).slice(0, 9)}`;
+      raceLines.push(`RACE-2026-${pad},Race Student${i},Class V,Section A,${(i % 40) + 1},${mob},2026-27,Parent ${i},father`);
+    }
+    const raceBuf = Buffer.from(raceLines.join('\n'), 'utf8');
+    const raceFp = crypto.createHash('sha256').update(raceBuf).digest('hex');
+    const raceParsed = await parseStudentImportFile({ fileName: 'race-110.csv', buffer: raceBuf });
+    await expect(
+      s3.service.commitStudentImport({
+        actor: adminA.user,
+        schoolId: DEMO_SCHOOL.id,
+        academicYear: '2026-27',
+        fileName: 'race-110.csv',
+        importId: 'imp-concurrent-race',
+        contentFingerprint: raceFp,
+        failBeforeChunkIndex: 1,
+        records: raceParsed.records,
+      })
+    ).rejects.toMatchObject({ code: 'INJECTED_CHUNK_FAILURE' });
+
+    const [rA, rB] = await Promise.allSettled([
+      s3.service.resumeStudentImport({
+        actor: adminA.user,
+        schoolId: DEMO_SCHOOL.id,
+        importId: 'imp-concurrent-race',
+        academicYear: '2026-27',
+        fileName: 'race-110.csv',
+        contentFingerprint: raceFp,
+        records: raceParsed.records,
+      }),
+      s3.service.resumeStudentImport({
+        actor: adminA.user,
+        schoolId: DEMO_SCHOOL.id,
+        importId: 'imp-concurrent-race',
+        academicYear: '2026-27',
+        fileName: 'race-110.csv',
+        contentFingerprint: raceFp,
+        records: raceParsed.records,
+      }),
+    ]);
+    const fulfilled = [rA, rB].filter((r) => r.status === 'fulfilled');
+    const rejected = [rA, rB].filter((r) => r.status === 'rejected') as PromiseRejectedResult[];
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].reason.code).toBe('IMPORT_IN_PROGRESS');
+    expect(rejected[0].reason.statusCode).toBe(409);
+
+    const finalCount = await s3.db.collection(`schools/${DEMO_SCHOOL.id}/students`).count().get();
+    expect(finalCount.data().count).toBe(122 + 110);
   }, 120000);
 });

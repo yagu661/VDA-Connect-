@@ -1,8 +1,13 @@
+import crypto from 'crypto';
 import type { AuditLogEntry, StudentCredentialMeta } from '../packages/types';
 import {
   DEFAULT_PAGE_SIZE,
+  IMPORT_CHUNK_SIZE,
+  IMPORT_LEASE_TTL_MS,
   MAX_PAGE_SIZE,
+  type AtomicFailure,
   type AtomicOutcome,
+  type AtomicResult,
   type AuditLogPageQuery,
   type AuditLogWithTimestamp,
   type AuthRepository,
@@ -15,6 +20,7 @@ import {
   type CreateStaffAccountInput,
   type ExistingAdmissionLockSummary,
   type FailedLoginRecord,
+  type ImportJobFailureDetails,
   type LinkParentToStudentInput,
   type PageResult,
   type ParentChildLinkRecord,
@@ -27,6 +33,8 @@ import {
 import {
   createSeededAuthStore,
   type AuthDataStore,
+  type StoredImportBatch,
+  type StoredImportChunk,
   type StoredOtpChallenge,
   type StoredRegistrationToken,
   type StoredSchoolRecord,
@@ -58,8 +66,8 @@ function cloneChallenge(c: StoredOtpChallenge): StoredOtpChallenge {
 export class InMemoryAuthRepository implements AuthRepository {
   readonly store: AuthDataStore;
 
-  constructor(options?: { store?: AuthDataStore; seedSyntheticDemo?: boolean; allowInProdTest?: boolean }) {
-    if (process.env.NODE_ENV === 'production' && !options?.allowInProdTest) {
+  constructor(options?: { store?: AuthDataStore; seedSyntheticDemo?: boolean }) {
+    if (process.env.NODE_ENV === 'production') {
       throw new Error(
         'InMemoryAuthRepository is strictly forbidden when NODE_ENV=production. Use FirestoreAuthRepository.'
       );
@@ -482,6 +490,14 @@ export class InMemoryAuthRepository implements AuthRepository {
         message: 'Parent account not found in this school.',
       };
     }
+    if (!parent.isActive) {
+      return {
+        ok: false,
+        code: 'PARENT_INACTIVE',
+        statusCode: 409,
+        message: 'Cannot link an inactive parent account.',
+      };
+    }
     const student = this.store.students.get(input.studentId);
     if (!student || student.schoolId !== input.schoolId) {
       return {
@@ -516,104 +532,391 @@ export class InMemoryAuthRepository implements AuthRepository {
     return { ok: true, value: { ...record } };
   }
 
+  async getImportBatch(
+    schoolId: string,
+    batchId: string
+  ): Promise<StoredImportBatch | null> {
+    const batch = this.store.importBatches.get(batchId);
+    if (!batch || batch.schoolId !== schoolId) return null;
+    return {
+      ...batch,
+      committedChunks: [...batch.committedChunks],
+      failedRowNumbers: batch.failedRowNumbers ? [...batch.failedRowNumbers] : undefined,
+    };
+  }
+
+  async listImportBatches(
+    schoolId: string,
+    limit = DEFAULT_PAGE_SIZE
+  ): Promise<StoredImportBatch[]> {
+    const safeLimit = Math.min(Math.max(1, limit), MAX_PAGE_SIZE);
+    return Array.from(this.store.importBatches.values())
+      .filter((b) => b.schoolId === schoolId)
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+      .slice(0, safeLimit)
+      .map((batch) => ({
+        ...batch,
+        committedChunks: [...batch.committedChunks],
+        failedRowNumbers: batch.failedRowNumbers ? [...batch.failedRowNumbers] : undefined,
+      }));
+  }
+
+  private computeFallbackFingerprint(input: CommitStudentImportInput): string {
+    const canonical = input.rows
+      .map(
+        (r) =>
+          `${r.rowIndex}|${r.admission.admissionCode.toLowerCase()}|${r.admission.displayName.toLowerCase()}|${r.admission.className}|${r.admission.sectionName}|${r.admission.rollNumber}|${r.admission.parentMobileBlindIndex}|${r.admission.academicYear}`
+      )
+      .join('\n');
+    return crypto
+      .createHash('sha256')
+      .update(`${input.schoolId}::${input.academicYear}::${canonical}`)
+      .digest('hex');
+  }
+
   async commitStudentImportAtomic(
     input: CommitStudentImportInput
-  ): Promise<AtomicOutcome<CommitStudentImportOutput>> {
-    // Re-check admission uniqueness atomically
-    for (const row of input.rows) {
-      const codeLower = row.admission.admissionCode.toLowerCase();
-      const conflict = Array.from(this.store.students.values()).find(
-        (s) => s.schoolId === input.schoolId && s.admissionCode.toLowerCase() === codeLower
-      );
-      if (conflict) {
+  ): Promise<
+    | AtomicResult<CommitStudentImportOutput>
+    | (AtomicFailure & { details?: ImportJobFailureDetails })
+  > {
+    const totalRows = input.rows.length;
+    const totalChunks = Math.ceil(totalRows / IMPORT_CHUNK_SIZE);
+    const fingerprint = input.contentFingerprint || this.computeFallbackFingerprint(input);
+    const leaseOwner = input.leaseOwner || `lease-${crypto.randomBytes(6).toString('hex')}`;
+    const nowMs = Date.now();
+    const nowIso = input.nowIso || new Date(nowMs).toISOString();
+
+    const cloneBatch = (b: StoredImportBatch): StoredImportBatch => ({
+      ...b,
+      committedChunks: [...b.committedChunks],
+      failedRowNumbers: b.failedRowNumbers ? [...b.failedRowNumbers] : undefined,
+    });
+
+    const existing = this.store.importBatches.get(input.batchId);
+    let currentBatch: StoredImportBatch;
+    if (!existing) {
+      currentBatch = {
+        batchId: input.batchId,
+        schoolId: input.schoolId,
+        academicYear: input.academicYear,
+        fileName: input.fileName,
+        contentFingerprint: fingerprint,
+        chunkSize: IMPORT_CHUNK_SIZE,
+        totalRows,
+        totalChunks,
+        importedCount: 0,
+        failedRowsCount: 0,
+        remainingRowsCount: totalRows,
+        linkedParentsCount: 0,
+        committedChunks: [],
+        lastCommittedChunkIndex: -1,
+        currentChunkIndex: 0,
+        status: totalRows === 0 ? 'completed' : 'processing',
+        processingLeaseOwner: totalRows === 0 ? undefined : leaseOwner,
+        processingLeaseUntilMs: totalRows === 0 ? undefined : nowMs + IMPORT_LEASE_TTL_MS,
+        committedByUid: input.committedByUid,
+        committedByName: input.committedByName,
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+        committedAtIso: nowIso,
+        auditLogId: input.auditLogId,
+      };
+      this.store.importBatches.set(input.batchId, cloneBatch(currentBatch));
+    } else {
+      if (existing.schoolId !== input.schoolId) {
         return {
           ok: false,
-          code: 'DUPLICATE_ADMISSION_EXISTING',
-          statusCode: 409,
-          message: `Admission ID "${row.admission.admissionCode}" already exists in this school.`,
+          code: 'CROSS_SCHOOL_DENIED',
+          statusCode: 403,
+          message: 'Import job does not belong to this school.',
         };
       }
+      if (existing.contentFingerprint !== fingerprint) {
+        return {
+          ok: false,
+          code: 'IMPORT_FINGERPRINT_MISMATCH',
+          statusCode: 409,
+          message:
+            'This import ID is already bound to different file contents. Start a new import for a modified file.',
+        };
+      }
+      if (existing.status === 'completed') {
+        return {
+          ok: true,
+          value: {
+            batch: cloneBatch(existing),
+            linkedParentsCount: existing.linkedParentsCount,
+            chunksCommitted: 0,
+            chunksSkipped: existing.totalChunks,
+            provisionedStudents: [],
+          },
+        };
+      }
+      if (
+        existing.status === 'processing' &&
+        typeof existing.processingLeaseUntilMs === 'number' &&
+        existing.processingLeaseUntilMs > nowMs &&
+        existing.processingLeaseOwner !== leaseOwner
+      ) {
+        return {
+          ok: false,
+          code: 'IMPORT_IN_PROGRESS',
+          statusCode: 409,
+          message:
+            'This import job is currently being processed by another request. Please wait and retry.',
+        };
+      }
+      currentBatch = {
+        ...cloneBatch(existing),
+        status: 'processing',
+        processingLeaseOwner: leaseOwner,
+        processingLeaseUntilMs: nowMs + IMPORT_LEASE_TTL_MS,
+        updatedAtIso: nowIso,
+      };
+      this.store.importBatches.set(input.batchId, cloneBatch(currentBatch));
     }
+
+    const finalizeFailure = (params: {
+      chunkIndex: number;
+      chunkRows: CommitStudentImportInput['rows'];
+      code: string;
+      statusCode: number;
+      message: string;
+    }): AtomicFailure & { details: ImportJobFailureDetails } => {
+      const failedRowNumbers = params.chunkRows.map((r) => r.rowNumber ?? r.rowIndex + 1);
+      const latest = this.store.importBatches.get(input.batchId) ?? currentBatch;
+      const nextStatus: StoredImportBatch['status'] =
+        latest.importedCount > 0 ? 'partially_completed' : 'failed';
+      const nextBatch: StoredImportBatch = {
+        ...cloneBatch(latest),
+        status: nextStatus,
+        failedRowsCount: params.chunkRows.length,
+        remainingRowsCount: Math.max(0, latest.totalRows - latest.importedCount),
+        currentChunkIndex: params.chunkIndex,
+        lastErrorCode: params.code,
+        lastErrorMessage: params.message,
+        lastErrorChunkIndex: params.chunkIndex,
+        failedRowNumbers,
+        processingLeaseOwner: undefined,
+        processingLeaseUntilMs: undefined,
+        updatedAtIso: new Date().toISOString(),
+      };
+      this.store.importBatches.set(input.batchId, cloneBatch(nextBatch));
+      this.store.auditLogs.unshift({
+        id: `aud-${crypto.randomBytes(6).toString('hex')}`,
+        schoolId: input.schoolId,
+        actorRole: 'school_admin',
+        actorName: input.committedByName,
+        action:
+          nextStatus === 'partially_completed'
+            ? 'Student roster import partially completed'
+            : 'Student roster import failed',
+        entityType: 'student_import',
+        timestampLabel: input.auditTimestampLabel,
+        summary: `Import ${input.batchId} (${input.fileName}): ${nextBatch.importedCount}/${nextBatch.totalRows} row(s) committed through chunk ${nextBatch.lastCommittedChunkIndex}; chunk ${params.chunkIndex} failed (${params.code}: ${params.message}).`,
+      });
+      return {
+        ok: false,
+        code: params.code,
+        statusCode: params.statusCode,
+        message: params.message,
+        details: {
+          batch: cloneBatch(nextBatch),
+          failedChunkIndex: params.chunkIndex,
+          failedRowsCount: params.chunkRows.length,
+          failedRowNumbers,
+        },
+      };
+    };
 
     const provisionedStudents: CommitStudentImportOutput['provisionedStudents'] = [];
-    let linkedParentsCount = 0;
+    let chunksCommitted = 0;
+    let chunksSkipped = 0;
 
-    for (const row of input.rows) {
-      const admission: StoredStudentAdmission = { ...row.admission, userId: row.provisionUserUid };
-      this.store.students.set(admission.studentId, admission);
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      const startOffset = chunkIndex * IMPORT_CHUNK_SIZE;
+      const chunk = input.rows.slice(startOffset, startOffset + IMPORT_CHUNK_SIZE);
 
-      const stuAccount: StoredUserAccount = {
-        uid: row.provisionUserUid,
-        schoolId: input.schoolId,
-        role: 'student',
-        displayName: admission.displayName,
-        firstName: admission.firstName,
-        username: admission.username,
-        passwordHash: { ...row.provisionPasswordHash },
-        isActive: true,
-        tokenVersion: 1,
-        isSyntheticDemo: admission.isSyntheticDemo,
-        studentId: admission.studentId,
-        createdAtIso: input.nowIso,
-        updatedAtIso: input.nowIso,
-      };
-      this.store.users.set(stuAccount.uid, stuAccount);
-
-      this.store.studentCredentialMeta.set(admission.studentId, {
-        studentId: admission.studentId,
-        schoolId: input.schoolId,
-        username: admission.username,
-        passwordHashAlgorithm: 'scrypt',
-        studentCanChangePassword: false,
-        parentManagedOnly: true,
-        resetCount: 0,
-        updatedAtIso: input.nowIso,
-      });
-
-      const existingParent = Array.from(this.store.users.values()).find(
-        (u) =>
-          u.schoolId === input.schoolId &&
-          u.role === 'parent' &&
-          u.mobileBlindIndex === admission.parentMobileBlindIndex
-      );
-      if (existingParent) {
-        const linkId = `${existingParent.uid}_${admission.studentId}`;
-        this.store.parentChildLinks.set(linkId, {
-          id: linkId,
-          schoolId: input.schoolId,
-          parentId: existingParent.uid,
-          parentUid: existingParent.uid,
-          studentId: admission.studentId,
-          relationship: admission.relationship,
-          verificationStatus: 'school_approved',
-          approvedAt: input.nowIso.slice(0, 10),
+      if (process.env.NODE_ENV !== 'production' && input.failBeforeChunkIndex === chunkIndex) {
+        return finalizeFailure({
+          chunkIndex,
+          chunkRows: chunk,
+          code: 'INJECTED_CHUNK_FAILURE',
+          statusCode: 503,
+          message: `Simulated failure before committing chunk ${chunkIndex}.`,
         });
-        linkedParentsCount += 1;
       }
 
-      provisionedStudents.push({
-        studentId: admission.studentId,
-        admissionId: admission.admissionCode,
-        displayName: admission.displayName,
-        username: admission.username,
-        className: admission.className,
-        sectionName: admission.sectionName,
-      });
+      const chunkKey = `${input.schoolId}::${input.batchId}::${chunkIndex}`;
+      if (this.store.importChunks.has(chunkKey)) {
+        chunksSkipped += 1;
+        continue;
+      }
+
+      // Check uniqueness across admission codes and usernames before mutating store
+      for (const row of chunk) {
+        const codeLower = row.admission.admissionCode.toLowerCase();
+        const codeConflict = Array.from(this.store.students.values()).find(
+          (s) => s.schoolId === input.schoolId && s.admissionCode.toLowerCase() === codeLower
+        );
+        if (codeConflict) {
+          return finalizeFailure({
+            chunkIndex,
+            chunkRows: chunk,
+            code: 'DUPLICATE_ADMISSION_EXISTING',
+            statusCode: 409,
+            message: `Admission ID "${row.admission.admissionCode}" already exists in this school.`,
+          });
+        }
+
+        const usernameLower = row.admission.username.toLowerCase();
+        const userConflict = Array.from(this.store.students.values()).find(
+          (s) => s.schoolId === input.schoolId && s.username.toLowerCase() === usernameLower
+        );
+        if (userConflict) {
+          return finalizeFailure({
+            chunkIndex,
+            chunkRows: chunk,
+            code: 'DUPLICATE_USERNAME',
+            statusCode: 409,
+            message: `Student username "${row.admission.username}" is already assigned in this school.`,
+          });
+        }
+      }
+
+      const chunkNowMs = Date.now();
+      const chunkNowIso = new Date(chunkNowMs).toISOString();
+      const chunkRowIds: string[] = [];
+      let chunkLinked = 0;
+
+      for (const row of chunk) {
+        const usernameLower = row.admission.username.toLowerCase();
+        const admissionCodeLower = row.admission.admissionCode.toLowerCase();
+        const admission: StoredStudentAdmission = {
+          ...row.admission,
+          admissionCodeLower,
+          displayNameLower: row.admission.displayName.toLowerCase(),
+          username: usernameLower,
+          userId: row.provisionUserUid,
+        };
+        this.store.students.set(admission.studentId, admission);
+
+        const stuAccount: StoredUserAccount = {
+          uid: row.provisionUserUid,
+          schoolId: input.schoolId,
+          role: 'student',
+          displayName: admission.displayName,
+          firstName: admission.firstName,
+          username: usernameLower,
+          passwordHash: { ...row.provisionPasswordHash },
+          isActive: true,
+          tokenVersion: 1,
+          isSyntheticDemo: admission.isSyntheticDemo,
+          studentId: admission.studentId,
+          createdAtIso: input.nowIso,
+          updatedAtIso: input.nowIso,
+        };
+        this.store.users.set(stuAccount.uid, stuAccount);
+
+        this.store.studentCredentialMeta.set(admission.studentId, {
+          studentId: admission.studentId,
+          schoolId: input.schoolId,
+          username: usernameLower,
+          passwordHashAlgorithm: 'scrypt',
+          studentCanChangePassword: false,
+          parentManagedOnly: true,
+          resetCount: 0,
+          updatedAtIso: input.nowIso,
+        });
+
+        const existingParent = Array.from(this.store.users.values()).find(
+          (u) =>
+            u.schoolId === input.schoolId &&
+            u.role === 'parent' &&
+            u.mobileBlindIndex === admission.parentMobileBlindIndex
+        );
+        if (existingParent) {
+          const linkId = `${existingParent.uid}_${admission.studentId}`;
+          this.store.parentChildLinks.set(linkId, {
+            id: linkId,
+            schoolId: input.schoolId,
+            parentId: existingParent.uid,
+            parentUid: existingParent.uid,
+            studentId: admission.studentId,
+            relationship: admission.relationship,
+            verificationStatus: 'school_approved',
+            approvedAt: input.nowIso.slice(0, 10),
+          });
+          chunkLinked += 1;
+        }
+
+        chunkRowIds.push(row.rowId);
+        provisionedStudents.push({
+          studentId: admission.studentId,
+          admissionId: admission.admissionCode,
+          displayName: admission.displayName,
+          username: usernameLower,
+          className: admission.className,
+          sectionName: admission.sectionName,
+        });
+      }
+
+      const chunkRecord: StoredImportChunk = {
+        batchId: input.batchId,
+        schoolId: input.schoolId,
+        chunkIndex,
+        rowStartIndex: startOffset,
+        rowEndIndex: startOffset + chunk.length - 1,
+        rowCount: chunk.length,
+        rowIds: chunkRowIds,
+        contentFingerprint: fingerprint,
+        linkedParentsCount: chunkLinked,
+        committedAtIso: chunkNowIso,
+      };
+      this.store.importChunks.set(chunkKey, chunkRecord);
+
+      const latest = this.store.importBatches.get(input.batchId) ?? currentBatch;
+      const nextCommittedChunks = Array.from(
+        new Set([...latest.committedChunks, chunkIndex])
+      ).sort((a, b) => a - b);
+      const nextImportedCount = latest.importedCount + chunk.length;
+      const nextLinkedCount = latest.linkedParentsCount + chunkLinked;
+      currentBatch = {
+        ...cloneBatch(latest),
+        importedCount: nextImportedCount,
+        linkedParentsCount: nextLinkedCount,
+        remainingRowsCount: Math.max(0, latest.totalRows - nextImportedCount),
+        committedChunks: nextCommittedChunks,
+        lastCommittedChunkIndex: nextCommittedChunks[nextCommittedChunks.length - 1] ?? -1,
+        currentChunkIndex: chunkIndex + 1,
+        failedRowsCount: 0,
+        processingLeaseOwner: leaseOwner,
+        processingLeaseUntilMs: chunkNowMs + IMPORT_LEASE_TTL_MS,
+        updatedAtIso: chunkNowIso,
+      };
+      this.store.importBatches.set(input.batchId, cloneBatch(currentBatch));
+      chunksCommitted += 1;
     }
 
-    const batch = {
-      batchId: input.batchId,
-      schoolId: input.schoolId,
-      academicYear: input.academicYear,
-      fileName: input.fileName,
-      importedCount: provisionedStudents.length,
-      linkedParentsCount,
-      committedByUid: input.committedByUid,
-      committedByName: input.committedByName,
-      committedAtIso: input.nowIso,
-      auditLogId: input.auditLogId,
+    const completeNowIso = new Date().toISOString();
+    const latest = this.store.importBatches.get(input.batchId) ?? currentBatch;
+    const done: StoredImportBatch = {
+      ...cloneBatch(latest),
+      status: 'completed',
+      failedRowsCount: 0,
+      remainingRowsCount: Math.max(0, latest.totalRows - latest.importedCount),
+      currentChunkIndex: latest.totalChunks,
+      lastErrorCode: undefined,
+      lastErrorMessage: undefined,
+      lastErrorChunkIndex: undefined,
+      failedRowNumbers: undefined,
+      processingLeaseOwner: undefined,
+      processingLeaseUntilMs: undefined,
+      updatedAtIso: completeNowIso,
+      committedAtIso: completeNowIso,
     };
-    this.store.importBatches.set(batch.batchId, batch);
+    this.store.importBatches.set(input.batchId, cloneBatch(done));
 
     this.store.auditLogs.unshift({
       id: input.auditLogId,
@@ -623,10 +926,19 @@ export class InMemoryAuthRepository implements AuthRepository {
       action: 'Imported official student roster',
       entityType: 'student_import',
       timestampLabel: input.auditTimestampLabel,
-      summary: `Batch ${input.batchId} (${input.fileName}): imported ${provisionedStudents.length} student(s) for ${input.academicYear}; auto-linked ${linkedParentsCount} to existing parent accounts.`,
+      summary: `Import ${input.batchId} (${input.fileName}): completed ${done.importedCount}/${done.totalRows} student(s) (${chunksCommitted} chunk(s) committed, ${chunksSkipped} skipped) for ${input.academicYear}; auto-linked ${done.linkedParentsCount} to existing parent accounts.`,
     });
 
-    return { ok: true, value: { batch, linkedParentsCount, chunksCommitted: 1, provisionedStudents } };
+    return {
+      ok: true,
+      value: {
+        batch: cloneBatch(done),
+        linkedParentsCount: done.linkedParentsCount,
+        chunksCommitted,
+        chunksSkipped,
+        provisionedStudents,
+      },
+    };
   }
 
   async createOtpChallenge(challenge: StoredOtpChallenge): Promise<void> {
