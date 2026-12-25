@@ -84,8 +84,11 @@ export interface ParentChildLink {
   parentId: string;
   studentId: string;
   relationship: 'mother' | 'father' | 'guardian';
-  verificationStatus: 'school_approved' | 'pending_review';
+  verificationStatus: 'school_approved' | 'pending_review' | 'revoked';
   approvedAt?: string;
+  revokedAtIso?: string;
+  revokedByUid?: string;
+  revokeReason?: string;
 }
 
 export interface TeacherRecord {
@@ -234,7 +237,13 @@ export interface AuditLogEntry {
     | 'auth'
     | 'student_import'
     | 'credential_reset'
-    | 'account_status';
+    | 'account_status'
+    | 'school_settings'
+    | 'academic_year'
+    | 'class_structure'
+    | 'student_profile'
+    | 'student_lifecycle'
+    | 'teacher_assignment';
   timestampLabel: string;
   summary: string;
 }
@@ -315,11 +324,15 @@ export interface StudentCredentialMeta {
   passwordHashAlgorithm: 'scrypt';
   studentCanChangePassword: false;
   parentManagedOnly: true;
+  /** False until an authenticated approved parent explicitly issues/rotates the one-time password. */
+  initialCredentialIssued?: boolean;
   resetCount: number;
   lastResetAtIso?: string;
   lastResetByUid?: string;
   updatedAtIso: string;
 }
+
+export type StaffAccountStatus = 'active' | 'suspended' | 'deactivated';
 
 export interface StaffAccountSummary {
   uid: string;
@@ -330,8 +343,13 @@ export interface StaffAccountSummary {
   email: string;
   employeeCode?: string;
   department?: string;
+  qualification?: string;
+  contactMasked?: string;
+  accountStatus: StaffAccountStatus;
+  statusReason?: string;
   isActive: boolean;
   createdAtIso: string;
+  updatedAtIso?: string;
   isSyntheticDemo: boolean;
 }
 
@@ -465,3 +483,179 @@ export type AppSectionId =
   | 'motion_lab'
   | 'design_system'
   | 'architecture';
+
+/** Phase 2C — School Administration, Academic Structure & Student Lifecycle Types */
+
+export type AcademicYearStatus = 'draft' | 'active' | 'archived';
+
+export type StudentEnrollmentStatus = 'active' | 'transferred' | 'withdrawn' | 'graduated';
+
+export type StudentHistoryEventType =
+  | 'created'
+  | 'profile_corrected'
+  | 'class_reassigned'
+  | 'transferred'
+  | 'withdrawn'
+  | 'graduated'
+  | 'reactivated'
+  | 'parent_linked'
+  | 'parent_revoked'
+  | 'credential_issued'
+  | 'credential_reset';
+
+export interface SchoolAcademicSettingsDTO {
+  schoolCode?: string;
+  gradingScale?: string;
+  workingDaysPerWeek?: number;
+  defaultClassCapacity?: number;
+}
+
+export interface SchoolProfileDTO {
+  id: string;
+  name: string;
+  shortName: string;
+  academicYear: string;
+  activeAcademicYearId?: string;
+  motto?: string;
+  location?: string;
+  timezone?: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  address?: string;
+  logoUrl?: string;
+  academicSettings?: SchoolAcademicSettingsDTO;
+  isDemoInstance: boolean;
+  updatedAtIso?: string;
+  updatedByUid?: string;
+}
+
+export interface AcademicYearDTO {
+  id: string;
+  schoolId: string;
+  label: string;
+  startDateIso: string;
+  endDateIso: string;
+  status: AcademicYearStatus;
+  isDefault: boolean;
+  createdAtIso: string;
+  updatedAtIso: string;
+  updatedByUid?: string;
+}
+
+export interface ClassSectionDTO {
+  id: string;
+  schoolId: string;
+  academicYearId: string;
+  academicYearLabel: string;
+  gradeName: string;
+  sectionName: string;
+  displayName: string;
+  classTeacherUid?: string;
+  capacity?: number;
+  isActive: boolean;
+  /** Exact active count computed on demand via indexed count() aggregation (never stored on hot doc). */
+  activeStudentCount?: number;
+  createdAtIso: string;
+  updatedAtIso: string;
+  updatedByUid?: string;
+}
+
+export interface SubjectDTO {
+  id: string;
+  schoolId: string;
+  name: string;
+  code: string;
+  department?: string;
+  academicYearId?: string;
+  classIds?: string[];
+  isElective?: boolean;
+  combinationGroup?: string;
+  isActive: boolean;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface TeacherAssignmentDTO {
+  id: string;
+  schoolId: string;
+  teacherUid: string;
+  classId: string;
+  academicYearId: string;
+  sectionName: string;
+  classDisplayName?: string;
+  subjectIds: string[];
+  isClassTeacher: boolean;
+  isActive: boolean;
+  updatedAtIso: string;
+  updatedByUid?: string;
+}
+
+export interface StudentSummaryDTO {
+  studentId: string;
+  schoolId: string;
+  admissionCode: string;
+  username: string;
+  displayName: string;
+  firstName: string;
+  classId: string;
+  className: string;
+  sectionName: string;
+  rollNumber: number;
+  academicYear: string;
+  enrollmentStatus: StudentEnrollmentStatus;
+  parentMobileMasked: string;
+  parentName?: string;
+  relationship: 'mother' | 'father' | 'guardian';
+  admissionDateIso?: string;
+  exitDateIso?: string;
+  transferDestinationSchool?: string;
+  exitReason?: string;
+  lastCorrectionReason?: string;
+  initialCredentialIssued?: boolean;
+  credentialResetCount?: number;
+  isSyntheticDemo: boolean;
+  createdAtIso: string;
+  updatedAtIso?: string;
+}
+
+export interface StudentHistoryEventDTO {
+  id: string;
+  schoolId: string;
+  studentId: string;
+  eventType: StudentHistoryEventType;
+  reason: string;
+  changedFields: string[];
+  before?: Record<string, string | number | boolean | null>;
+  after?: Record<string, string | number | boolean | null>;
+  idempotencyKey?: string;
+  actorUid: string;
+  actorRole: UserRole;
+  actorName: string;
+  createdAtIso: string;
+}
+
+export interface StudentParentLinkDTO extends ParentChildLink {
+  parentUid: string;
+  parentDisplayName?: string;
+  parentMobileMasked?: string;
+  parentIsActive?: boolean;
+}
+
+export interface StudentSelfProfileDTO {
+  studentId: string;
+  schoolId: string;
+  schoolName: string;
+  admissionCode: string;
+  username: string;
+  displayName: string;
+  firstName: string;
+  classId: string;
+  className: string;
+  sectionName: string;
+  rollNumber: number;
+  academicYear: string;
+  enrollmentStatus: StudentEnrollmentStatus;
+  studentCanChangePassword: false;
+  passwordPolicyNotice: string;
+}
+

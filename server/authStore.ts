@@ -34,7 +34,23 @@ export interface StoredSchoolRecord {
   name: string;
   shortName: string;
   academicYear: string;
+  activeAcademicYearId?: string;
+  motto?: string;
+  location?: string;
+  timezone?: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  address?: string;
+  logoUrl?: string;
+  academicSettings?: {
+    schoolCode?: string;
+    gradingScale?: string;
+    workingDaysPerWeek?: number;
+    defaultClassCapacity?: number;
+  };
   isDemoInstance: boolean;
+  updatedAtIso?: string;
+  updatedByUid?: string;
 }
 
 export interface StoredUserAccount {
@@ -49,11 +65,17 @@ export interface StoredUserAccount {
   mobileMasked?: string;
   passwordHash: PasswordHashRecord;
   isActive: boolean;
+  accountStatus?: 'active' | 'suspended' | 'deactivated';
+  statusReason?: string;
+  suspendedAtIso?: string;
+  deactivatedAtIso?: string;
   tokenVersion: number;
   isSyntheticDemo: boolean;
   studentId?: string;
   employeeCode?: string;
   department?: string;
+  qualification?: string;
+  contactMasked?: string;
   createdAtIso: string;
   updatedAtIso: string;
 }
@@ -73,12 +95,20 @@ export interface StoredStudentAdmission {
   sectionName: string;
   rollNumber: number;
   academicYear: string;
+  enrollmentStatus?: 'active' | 'transferred' | 'withdrawn' | 'graduated';
+  admissionDateIso?: string;
+  exitDateIso?: string;
+  transferDestinationSchool?: string;
+  exitReason?: string;
+  lastCorrectionReason?: string;
   parentMobileBlindIndex: string;
   parentMobileMasked: string;
   parentName?: string;
   relationship: 'mother' | 'father' | 'guardian';
   isSyntheticDemo: boolean;
   createdAtIso: string;
+  updatedAtIso?: string;
+  updatedByUid?: string;
 }
 
 export interface StoredOtpChallenge {
@@ -173,8 +203,99 @@ export interface RateLimitBucket {
   windowStartMs: number;
 }
 
+export interface StoredAcademicYear {
+  id: string;
+  schoolId: string;
+  label: string;
+  startDateIso: string;
+  endDateIso: string;
+  status: 'draft' | 'active' | 'archived';
+  isDefault: boolean;
+  createdAtIso: string;
+  updatedAtIso: string;
+  updatedByUid?: string;
+}
+
+export interface StoredClassSection {
+  id: string;
+  schoolId: string;
+  academicYearId: string;
+  academicYearLabel: string;
+  gradeName: string;
+  sectionName: string;
+  displayName: string;
+  classTeacherUid?: string;
+  capacity?: number;
+  isActive: boolean;
+  createdAtIso: string;
+  updatedAtIso: string;
+  updatedByUid?: string;
+}
+
+export interface StoredSubject {
+  id: string;
+  schoolId: string;
+  name: string;
+  code: string;
+  department?: string;
+  academicYearId?: string;
+  classIds?: string[];
+  isElective?: boolean;
+  combinationGroup?: string;
+  isActive: boolean;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface StoredTeacherAssignment {
+  id: string;
+  schoolId: string;
+  teacherUid: string;
+  classId: string;
+  academicYearId: string;
+  sectionName: string;
+  subjectIds: string[];
+  isClassTeacher: boolean;
+  isActive: boolean;
+  updatedAtIso: string;
+  updatedByUid?: string;
+}
+
+export interface StoredStudentHistoryEvent {
+  id: string;
+  schoolId: string;
+  studentId: string;
+  eventType:
+    | 'created'
+    | 'profile_corrected'
+    | 'class_reassigned'
+    | 'transferred'
+    | 'withdrawn'
+    | 'graduated'
+    | 'reactivated'
+    | 'parent_linked'
+    | 'parent_revoked'
+    | 'credential_issued'
+    | 'credential_reset';
+  reason: string;
+  changedFields: string[];
+  before?: Record<string, string | number | boolean | null>;
+  after?: Record<string, string | number | boolean | null>;
+  idempotencyKey?: string;
+  actorUid: string;
+  actorRole: UserRole;
+  actorName: string;
+  createdAtIso: string;
+  createdAtMs: number;
+}
+
 export interface AuthDataStore {
   schools: Map<string, StoredSchoolRecord>;
+  academicYears: Map<string, StoredAcademicYear>;
+  classes: Map<string, StoredClassSection>;
+  subjects: Map<string, StoredSubject>;
+  teacherAssignments: Map<string, StoredTeacherAssignment>;
+  studentHistory: StoredStudentHistoryEvent[];
   users: Map<string, StoredUserAccount>;
   students: Map<string, StoredStudentAdmission>;
   parentChildLinks: Map<string, ParentChildLink & { parentUid: string }>;
@@ -208,6 +329,11 @@ export function createSeededAuthStore(options?: { seedSyntheticDemo?: boolean })
 
   const store: AuthDataStore = {
     schools: new Map(),
+    academicYears: new Map(),
+    classes: new Map(),
+    subjects: new Map(),
+    teacherAssignments: new Map(),
+    studentHistory: [],
     users: new Map(),
     students: new Map(),
     parentChildLinks: new Map(),
@@ -224,11 +350,16 @@ export function createSeededAuthStore(options?: { seedSyntheticDemo?: boolean })
   };
 
   if (seedDemo) {
+    const defaultYearId = 'ay-2026-27';
     store.schools.set(DEMO_SCHOOL.id, {
       id: DEMO_SCHOOL.id,
       name: DEMO_SCHOOL.name,
       shortName: DEMO_SCHOOL.shortName,
       academicYear: '2026-27',
+      activeAcademicYearId: defaultYearId,
+      motto: DEMO_SCHOOL.motto,
+      location: DEMO_SCHOOL.location,
+      timezone: DEMO_SCHOOL.timezone,
       isDemoInstance: true,
     });
 
@@ -237,7 +368,21 @@ export function createSeededAuthStore(options?: { seedSyntheticDemo?: boolean })
       name: 'Northstar Academy (Second Tenant Demo)',
       shortName: 'Northstar Academy',
       academicYear: '2026-27',
+      activeAcademicYearId: defaultYearId,
+      timezone: 'Asia/Kolkata',
       isDemoInstance: true,
+    });
+
+    store.academicYears.set(`${DEMO_SCHOOL.id}:${defaultYearId}`, {
+      id: defaultYearId,
+      schoolId: DEMO_SCHOOL.id,
+      label: '2026-27',
+      startDateIso: '2026-04-01',
+      endDateIso: '2027-03-31',
+      status: 'active',
+      isDefault: true,
+      createdAtIso: nowIso,
+      updatedAtIso: nowIso,
     });
 
     const demoMobile10 = normalizeIndianMobile(DEMO_SYNTHETIC_PARENT_MOBILE)!;
@@ -251,20 +396,36 @@ export function createSeededAuthStore(options?: { seedSyntheticDemo?: boolean })
         schoolId: DEMO_SCHOOL.id,
         userId: undefined, // Provisioned upon parent registration/admin activation
         admissionCode: stu.admissionCode,
-        username: stu.username,
+        admissionCodeLower: stu.admissionCode.toLowerCase(),
+        username: stu.username.toLowerCase(),
         displayName: stu.displayName,
+        displayNameLower: stu.displayName.toLowerCase(),
         firstName: stu.firstName,
         classId: stu.classId,
         className: stu.className,
         sectionName: stu.sectionName,
         rollNumber: stu.rollNumber,
         academicYear: '2026-27',
+        enrollmentStatus: 'active',
         parentMobileBlindIndex: demoMobileHash,
         parentMobileMasked: demoMobileMasked,
         parentName: 'Debashish Sen (Synthetic Demo)',
         relationship: 'father',
         isSyntheticDemo: true,
         createdAtIso: nowIso,
+      });
+
+      store.classes.set(`${DEMO_SCHOOL.id}:${stu.classId}`, {
+        id: stu.classId,
+        schoolId: DEMO_SCHOOL.id,
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        gradeName: stu.className,
+        sectionName: stu.sectionName,
+        displayName: `${stu.className} - ${stu.sectionName}`,
+        isActive: true,
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
       });
     }
 
@@ -277,7 +438,7 @@ export function createSeededAuthStore(options?: { seedSyntheticDemo?: boolean })
       studentId: 'stu-northstar-01',
       schoolId: DEMO_SECONDARY_SCHOOL_ID,
       admissionCode: 'NSA-2026-0011',
-      username: 'riya.das.0011',
+      username: 'vda-x9t427',
       displayName: 'Riya Das (Demo)',
       firstName: 'Riya',
       classId: 'cls-7a',

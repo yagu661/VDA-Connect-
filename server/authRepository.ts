@@ -1,16 +1,25 @@
 import type {
+  AcademicYearStatus,
   AuditLogEntry,
   ParentChildLink,
+  StaffAccountStatus,
   StudentCredentialMeta,
+  StudentEnrollmentStatus,
+  StudentHistoryEventType,
   UserRole,
 } from '../packages/types';
 import type {
+  StoredAcademicYear,
+  StoredClassSection,
   StoredImportBatch,
   StoredOtpChallenge,
   StoredRegistrationToken,
   StoredSchoolRecord,
   StoredSessionRecord,
   StoredStudentAdmission,
+  StoredStudentHistoryEvent,
+  StoredSubject,
+  StoredTeacherAssignment,
   StoredUserAccount,
 } from './authStore';
 
@@ -121,9 +130,14 @@ export interface UpdateStaffAccountInput {
   patch: {
     role?: UserRole;
     isActive?: boolean;
+    accountStatus?: StaffAccountStatus;
+    statusReason?: string;
     displayName?: string;
     firstName?: string;
     department?: string;
+    employeeCode?: string;
+    qualification?: string;
+    contactMasked?: string;
   };
   nowIso: string;
   nowMs: number;
@@ -198,6 +212,7 @@ export interface StudentPageQuery {
   classId?: string;
   sectionName?: string;
   academicYear?: string;
+  enrollmentStatus?: StudentEnrollmentStatus;
   search?: string;
   searchField?: 'name' | 'admissionCode';
   limit?: number;
@@ -208,6 +223,7 @@ export interface StaffPageQuery {
   schoolId: string;
   role?: UserRole;
   isActive?: boolean;
+  accountStatus?: StaffAccountStatus;
   limit?: number;
   cursor?: string;
 }
@@ -230,6 +246,50 @@ export interface LinkParentToStudentInput {
   parentUid: string;
   studentId: string;
   relationship: 'mother' | 'father' | 'guardian';
+  actorUid?: string;
+  actorRole: UserRole;
+  actorName: string;
+  historyEventId?: string;
+  auditLogId: string;
+  auditTimestampLabel: string;
+  nowIso: string;
+  nowMs: number;
+}
+
+export interface RevokeParentLinkInput {
+  schoolId: string;
+  linkId: string;
+  reason: string;
+  actorUid: string;
+  actorRole: UserRole;
+  actorName: string;
+  historyEventId: string;
+  auditLogId: string;
+  auditTimestampLabel: string;
+  nowIso: string;
+  nowMs: number;
+}
+
+export interface UpdateSchoolProfileInput {
+  schoolId: string;
+  patch: Partial<
+    Pick<
+      StoredSchoolRecord,
+      | 'name'
+      | 'shortName'
+      | 'motto'
+      | 'location'
+      | 'timezone'
+      | 'contactEmail'
+      | 'contactPhone'
+      | 'address'
+      | 'logoUrl'
+      | 'academicSettings'
+      | 'academicYear'
+      | 'activeAcademicYearId'
+    >
+  >;
+  actorUid: string;
   actorRole: UserRole;
   actorName: string;
   auditLogId: string;
@@ -237,6 +297,136 @@ export interface LinkParentToStudentInput {
   nowIso: string;
   nowMs: number;
 }
+
+export interface CreateAcademicYearInput {
+  year: StoredAcademicYear;
+  actorRole: UserRole;
+  actorName: string;
+  auditLogId: string;
+  auditTimestampLabel: string;
+  nowMs: number;
+}
+
+export interface UpdateAcademicYearInput {
+  schoolId: string;
+  yearId: string;
+  patch: {
+    label?: string;
+    startDateIso?: string;
+    endDateIso?: string;
+    status?: AcademicYearStatus;
+  };
+  actorUid: string;
+  actorRole: UserRole;
+  actorName: string;
+  auditLogId: string;
+  auditTimestampLabel: string;
+  nowIso: string;
+  nowMs: number;
+}
+
+export interface CreateStudentAtomicInput {
+  admission: StoredStudentAdmission;
+  provisionUserUid: string;
+  provisionPasswordHash: StoredUserAccount['passwordHash'];
+  actorUid: string;
+  actorRole: UserRole;
+  actorName: string;
+  historyEventId: string;
+  auditLogId: string;
+  auditTimestampLabel: string;
+  nowIso: string;
+  nowMs: number;
+}
+
+export interface UpdateStudentOfficialInput {
+  schoolId: string;
+  studentId: string;
+  patch: {
+    admissionCode?: string;
+    displayName?: string;
+    firstName?: string;
+    classId?: string;
+    className?: string;
+    sectionName?: string;
+    rollNumber?: number;
+    academicYear?: string;
+    parentMobileBlindIndex?: string;
+    parentMobileMasked?: string;
+    parentName?: string;
+    relationship?: 'mother' | 'father' | 'guardian';
+    admissionDateIso?: string;
+  };
+  correctionReason: string;
+  idempotencyKey?: string;
+  actorUid: string;
+  actorRole: UserRole;
+  actorName: string;
+  historyEventId: string;
+  auditLogId: string;
+  auditTimestampLabel: string;
+  nowIso: string;
+  nowMs: number;
+}
+
+export interface StudentLifecycleTransitionInput {
+  schoolId: string;
+  studentId: string;
+  action: 'transfer' | 'withdraw' | 'graduate' | 'reactivate';
+  effectiveDateIso: string;
+  reason: string;
+  transferDestinationSchool?: string;
+  idempotencyKey?: string;
+  actorUid: string;
+  actorRole: UserRole;
+  actorName: string;
+  historyEventId: string;
+  auditLogId: string;
+  auditTimestampLabel: string;
+  nowIso: string;
+  nowMs: number;
+}
+
+export interface ReassignStudentsClassInput {
+  schoolId: string;
+  studentIds: string[];
+  targetClassId: string;
+  targetClassName: string;
+  targetSectionName: string;
+  targetAcademicYear: string;
+  reason: string;
+  idempotencyKey?: string;
+  actorUid: string;
+  actorRole: UserRole;
+  actorName: string;
+  historyEventIdFactory: (studentId: string) => string;
+  auditLogId: string;
+  auditTimestampLabel: string;
+  nowIso: string;
+  nowMs: number;
+}
+
+export interface StudentHistoryPageQuery {
+  schoolId: string;
+  studentId: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface UpsertTeacherAssignmentsInput {
+  schoolId: string;
+  teacherUid: string;
+  assignments: StoredTeacherAssignment[];
+  actorUid: string;
+  actorRole: UserRole;
+  actorName: string;
+  auditLogId: string;
+  auditTimestampLabel: string;
+  nowIso: string;
+  nowMs: number;
+}
+
+export type StudentHistoryEventTypeAlias = StudentHistoryEventType;
 
 export interface AuthRepository {
   // Schools
@@ -375,6 +565,83 @@ export interface AuthRepository {
   appendAuditLog(entry: AuditLogWithTimestamp): Promise<AuditLogEntry>;
   listAuditLogs(schoolId: string, limit?: number): Promise<AuditLogEntry[]>;
   listAuditLogsPaginated(query: AuditLogPageQuery): Promise<PageResult<AuditLogEntry>>;
+
+  // Phase 2C — School Profile, Academic Years, Classes (hotspot-free counts), Subjects
+  updateSchoolProfileAtomic(
+    input: UpdateSchoolProfileInput
+  ): Promise<AtomicOutcome<StoredSchoolRecord>>;
+  listAcademicYears(schoolId: string): Promise<StoredAcademicYear[]>;
+  getAcademicYear(schoolId: string, yearId: string): Promise<StoredAcademicYear | null>;
+  createAcademicYearAtomic(
+    input: CreateAcademicYearInput
+  ): Promise<AtomicOutcome<StoredAcademicYear>>;
+  updateAcademicYearAtomic(
+    input: UpdateAcademicYearInput
+  ): Promise<AtomicOutcome<StoredAcademicYear>>;
+
+  listClasses(schoolId: string, academicYearId?: string): Promise<StoredClassSection[]>;
+  getClass(schoolId: string, classId: string): Promise<StoredClassSection | null>;
+  saveClassAtomic(
+    schoolId: string,
+    cls: StoredClassSection,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<StoredClassSection>>;
+  countActiveStudentsInClass(params: {
+    schoolId: string;
+    academicYear: string;
+    classId: string;
+    sectionName: string;
+  }): Promise<number>;
+
+  listSubjects(schoolId: string): Promise<StoredSubject[]>;
+  getSubject(schoolId: string, subjectId: string): Promise<StoredSubject | null>;
+  saveSubjectAtomic(
+    schoolId: string,
+    subject: StoredSubject,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<StoredSubject>>;
+
+  // Phase 2C — Teacher Assignments
+  listTeacherAssignments(
+    schoolId: string,
+    teacherUid: string
+  ): Promise<StoredTeacherAssignment[]>;
+  replaceTeacherAssignmentsAtomic(
+    input: UpsertTeacherAssignmentsInput
+  ): Promise<AtomicOutcome<StoredTeacherAssignment[]>>;
+
+  // Phase 2C — Official Student Create, Audited Corrections, Lifecycle, Bulk Reassign & History
+  createStudentAtomic(
+    input: CreateStudentAtomicInput
+  ): Promise<AtomicOutcome<StoredStudentAdmission>>;
+  updateStudentOfficialAtomic(
+    input: UpdateStudentOfficialInput
+  ): Promise<AtomicOutcome<{ student: StoredStudentAdmission; historyEvent: StoredStudentHistoryEvent }>>;
+  transitionStudentLifecycleAtomic(
+    input: StudentLifecycleTransitionInput
+  ): Promise<AtomicOutcome<{ student: StoredStudentAdmission; historyEvent: StoredStudentHistoryEvent }>>;
+  reassignStudentsClassAtomic(
+    input: ReassignStudentsClassInput
+  ): Promise<AtomicOutcome<{ updatedCount: number; skippedAlreadyApplied: number }>>;
+  listStudentHistoryPaginated(
+    query: StudentHistoryPageQuery
+  ): Promise<PageResult<StoredStudentHistoryEvent>>;
+
+  // Phase 2C — Parent Link Management (including revoked history)
+  listAllParentsForStudent(
+    schoolId: string,
+    studentId: string
+  ): Promise<ParentChildLinkRecord[]>;
+  revokeParentLinkAtomic(
+    input: RevokeParentLinkInput
+  ): Promise<AtomicOutcome<ParentChildLinkRecord>>;
+
+  // Phase 2C — Explicit staff session revocation helper
+  revokeStaffSessionsWithAudit(params: {
+    schoolId: string;
+    targetUid: string;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<{ revoked: true }>>;
 
   // Non-production synthetic demo seed helper (idempotent)
   seedSyntheticDemo?(): Promise<void>;

@@ -230,23 +230,44 @@ export const bootstrapAdminSchema = z.object({
 });
 
 export const staffAccountCreateSchema = z.object({
-  schoolId: schoolIdSchema,
+  schoolId: schoolIdSchema.optional(),
   displayName: z.string().trim().min(2, 'Enter staff member full name.').max(80),
   email: emailSchema,
   role: z.enum(SUPER_ADMIN_ASSIGNABLE_ROLES),
   employeeCode: z.string().trim().max(32).optional(),
   department: z.string().trim().max(64).optional(),
+  qualification: z.string().trim().max(80).optional(),
+  contactMobile: indianMobileSchema.optional(),
   initialPassword: passwordCreationSchema,
 });
 
-export const staffAccountUpdateSchema = z.object({
-  role: z.enum(SUPER_ADMIN_ASSIGNABLE_ROLES).optional(),
-  isActive: z.boolean().optional(),
-  displayName: z.string().trim().min(2).max(80).optional(),
-  department: z.string().trim().max(64).optional(),
-}).refine((d) => Object.keys(d).length > 0, {
-  message: 'Provide at least one account field to update.',
-});
+export const staffAccountStatusSchema = z.enum(['active', 'suspended', 'deactivated']);
+
+export const staffAccountUpdateSchema = z
+  .object({
+    role: z.enum(SUPER_ADMIN_ASSIGNABLE_ROLES).optional(),
+    isActive: z.boolean().optional(),
+    accountStatus: staffAccountStatusSchema.optional(),
+    statusReason: z.string().trim().max(300).optional(),
+    displayName: z.string().trim().min(2).max(80).optional(),
+    department: z.string().trim().max(64).optional(),
+    employeeCode: z.string().trim().max(32).optional(),
+    qualification: z.string().trim().max(80).optional(),
+    contactMobile: indianMobileSchema.optional(),
+  })
+  .refine((d) => Object.keys(d).length > 0, {
+    message: 'Provide at least one account field to update.',
+  })
+  .refine(
+    (d) =>
+      d.accountStatus !== 'suspended' && d.accountStatus !== 'deactivated'
+        ? true
+        : Boolean(d.statusReason && d.statusReason.trim().length >= 3),
+    {
+      message: 'Provide a short reason when suspending or deactivating a staff account.',
+      path: ['statusReason'],
+    }
+  );
 
 export const studentImportRowSchema = z.object({
   admissionId: admissionIdSchema,
@@ -264,4 +285,269 @@ export const studentImportRowSchema = z.object({
   parentName: z.string().trim().max(80).optional(),
   relationship: z.enum(['mother', 'father', 'guardian']).optional(),
 });
+
+/** Phase 2C — School Administration, Academics, Student Integrity & Assignment Schemas */
+
+export const studentEnrollmentStatusSchema = z.enum([
+  'active',
+  'transferred',
+  'withdrawn',
+  'graduated',
+]);
+
+export const safeLogoUrlSchema = z
+  .string()
+  .trim()
+  .max(300, 'Logo URL is too long.')
+  .refine(
+    (val) => {
+      if (val === '') return true;
+      if (/[\u0000-\u001F\u007F]/.test(val)) return false;
+      const lower = val.toLowerCase();
+      if (lower.startsWith('javascript:') || lower.startsWith('data:') || lower.startsWith('vbscript:')) {
+        return false;
+      }
+      if (/\.svg(\?|#|$)/i.test(lower)) return false;
+      if (val.startsWith('/') && !val.startsWith('//') && !val.includes('..')) {
+        return true;
+      }
+      try {
+        const parsed = new URL(val);
+        return parsed.protocol === 'https:';
+      } catch {
+        return false;
+      }
+    },
+    'Logo URL must be a safe HTTPS URL or relative path (SVG, data:, and javascript: URLs are not allowed).'
+  );
+
+export const schoolAcademicSettingsSchema = z.object({
+  schoolCode: z
+    .string()
+    .trim()
+    .max(24)
+    .regex(/^[A-Za-z0-9_-]*$/, 'School code may only contain letters, numbers, - and _.')
+    .optional(),
+  gradingScale: z.string().trim().max(48).optional(),
+  workingDaysPerWeek: z.coerce.number().int().min(1).max(7).optional(),
+  defaultClassCapacity: z.coerce.number().int().min(1).max(500).optional(),
+});
+
+export const schoolProfileUpdateSchema = z
+  .object({
+    name: z.string().trim().min(2, 'School name is required.').max(120).optional(),
+    shortName: z.string().trim().min(2).max(40).optional(),
+    motto: z.string().trim().max(160).optional(),
+    location: z.string().trim().max(120).optional(),
+    timezone: z.string().trim().min(2).max(64).optional(),
+    contactEmail: emailSchema.optional(),
+    contactPhone: z
+      .string()
+      .trim()
+      .max(24)
+      .regex(/^[+0-9()\-\s]*$/, 'Enter a valid contact phone number.')
+      .optional(),
+    address: z.string().trim().max(240).optional(),
+    logoUrl: safeLogoUrlSchema.optional(),
+    academicSettings: schoolAcademicSettingsSchema.optional(),
+    academicYear: academicYearSchema.optional(),
+  })
+  .refine((d) => Object.keys(d).length > 0, {
+    message: 'Provide at least one school setting to update.',
+  });
+
+export const academicYearCreateSchema = z
+  .object({
+    label: academicYearSchema,
+    startDateIso: isoCalendarDateSchema,
+    endDateIso: isoCalendarDateSchema,
+  })
+  .refine((d) => d.endDateIso > d.startDateIso, {
+    message: 'End date must be after start date.',
+    path: ['endDateIso'],
+  });
+
+export const academicYearUpdateSchema = z
+  .object({
+    label: academicYearSchema.optional(),
+    startDateIso: isoCalendarDateSchema.optional(),
+    endDateIso: isoCalendarDateSchema.optional(),
+    status: z.enum(['draft', 'active', 'archived']).optional(),
+  })
+  .refine((d) => Object.keys(d).length > 0, {
+    message: 'Provide at least one academic year field to update.',
+  })
+  .refine((d) => (!d.startDateIso || !d.endDateIso ? true : d.endDateIso > d.startDateIso), {
+    message: 'End date must be after start date.',
+    path: ['endDateIso'],
+  });
+
+export const classCreateSchema = z.object({
+  academicYearId: z.string().trim().min(2, 'Select an academic year.').max(80),
+  gradeName: z.string().trim().min(1, 'Grade / Class name is required.').max(32),
+  sectionName: z.string().trim().min(1, 'Section is required.').max(16),
+  classTeacherUid: z.string().trim().max(80).optional(),
+  capacity: z.coerce.number().int().min(1).max(500).optional(),
+});
+
+export const classUpdateSchema = z
+  .object({
+    gradeName: z.string().trim().min(1).max(32).optional(),
+    sectionName: z.string().trim().min(1).max(16).optional(),
+    classTeacherUid: z.string().trim().max(80).nullable().optional(),
+    capacity: z.coerce.number().int().min(1).max(500).nullable().optional(),
+    isActive: z.boolean().optional(),
+  })
+  .refine((d) => Object.keys(d).length > 0, {
+    message: 'Provide at least one class field to update.',
+  });
+
+export const subjectCreateSchema = z.object({
+  name: z.string().trim().min(2, 'Subject name is required.').max(64),
+  code: z
+    .string()
+    .trim()
+    .min(2, 'Subject code is required.')
+    .max(16)
+    .regex(/^[A-Za-z0-9_-]+$/, 'Subject code may only contain letters, numbers, - and _.'),
+  department: z.string().trim().max(64).optional(),
+  academicYearId: z.string().trim().max(80).optional(),
+  classIds: z.array(z.string().trim().min(1).max(80)).max(100).optional(),
+  isElective: z.boolean().optional(),
+  combinationGroup: z.string().trim().max(48).optional(),
+});
+
+export const subjectUpdateSchema = z
+  .object({
+    name: z.string().trim().min(2).max(64).optional(),
+    code: z
+      .string()
+      .trim()
+      .min(2)
+      .max(16)
+      .regex(/^[A-Za-z0-9_-]+$/)
+      .optional(),
+    department: z.string().trim().max(64).optional(),
+    academicYearId: z.string().trim().max(80).nullable().optional(),
+    classIds: z.array(z.string().trim().min(1).max(80)).max(100).optional(),
+    isElective: z.boolean().optional(),
+    combinationGroup: z.string().trim().max(48).nullable().optional(),
+    isActive: z.boolean().optional(),
+  })
+  .refine((d) => Object.keys(d).length > 0, {
+    message: 'Provide at least one subject field to update.',
+  });
+
+export const studentCreateSchema = z.object({
+  admissionCode: admissionIdSchema,
+  displayName: z.string().trim().min(2, 'Student full name is required.').max(100),
+  className: z.string().trim().min(1, 'Class is required.').max(32),
+  sectionName: z.string().trim().min(1, 'Section is required.').max(16),
+  classId: z.string().trim().max(80).optional(),
+  rollNumber: z.coerce.number().int().positive().max(999),
+  academicYear: academicYearSchema,
+  parentMobile: indianMobileSchema,
+  parentName: z.string().trim().max(80).optional(),
+  relationship: z.enum(['mother', 'father', 'guardian']).default('guardian'),
+  admissionDateIso: isoCalendarDateSchema.optional(),
+});
+
+export const studentOfficialUpdateSchema = z
+  .object({
+    admissionCode: admissionIdSchema.optional(),
+    displayName: z.string().trim().min(2).max(100).optional(),
+    classId: z.string().trim().max(80).optional(),
+    className: z.string().trim().min(1).max(32).optional(),
+    sectionName: z.string().trim().min(1).max(16).optional(),
+    rollNumber: z.coerce.number().int().positive().max(999).optional(),
+    academicYear: academicYearSchema.optional(),
+    parentMobile: indianMobileSchema.optional(),
+    parentName: z.string().trim().max(80).optional(),
+    relationship: z.enum(['mother', 'father', 'guardian']).optional(),
+    admissionDateIso: isoCalendarDateSchema.optional(),
+    correctionReason: z
+      .string()
+      .trim()
+      .min(5, 'Enter a clear correction reason (at least 5 characters) for the audit trail.')
+      .max(400),
+    idempotencyKey: z.string().trim().min(6).max(120).optional(),
+  })
+  .refine(
+    (d) =>
+      d.admissionCode !== undefined ||
+      d.displayName !== undefined ||
+      d.classId !== undefined ||
+      d.className !== undefined ||
+      d.sectionName !== undefined ||
+      d.rollNumber !== undefined ||
+      d.academicYear !== undefined ||
+      d.parentMobile !== undefined ||
+      d.parentName !== undefined ||
+      d.relationship !== undefined ||
+      d.admissionDateIso !== undefined,
+    { message: 'Provide at least one official student field to correct.' }
+  );
+
+export const studentLifecycleSchema = z
+  .object({
+    action: z.enum(['transfer', 'withdraw', 'graduate', 'reactivate']),
+    effectiveDateIso: isoCalendarDateSchema,
+    reason: z
+      .string()
+      .trim()
+      .min(5, 'Provide a clear reason (at least 5 characters) for this lifecycle action.')
+      .max(400),
+    transferDestinationSchool: z.string().trim().max(120).optional(),
+    idempotencyKey: z.string().trim().min(6).max(120).optional(),
+  })
+  .refine(
+    (d) =>
+      d.action !== 'transfer' ||
+      Boolean(d.transferDestinationSchool && d.transferDestinationSchool.trim().length >= 2),
+    {
+      message: 'Enter the destination school name when transferring a student.',
+      path: ['transferDestinationSchool'],
+    }
+  );
+
+export const studentClassReassignSchema = z.object({
+  studentIds: z
+    .array(z.string().trim().min(2).max(100))
+    .min(1, 'Select at least one student.')
+    .max(50, 'Bulk reassignment is limited to 50 students per atomic batch.'),
+  targetClassId: z.string().trim().min(2).max(80),
+  targetClassName: z.string().trim().min(1).max(32),
+  targetSectionName: z.string().trim().min(1).max(16),
+  targetAcademicYear: academicYearSchema,
+  reason: z
+    .string()
+    .trim()
+    .min(5, 'Enter a reason (at least 5 characters) for class reassignment.')
+    .max(400),
+  idempotencyKey: z.string().trim().min(6).max(120).optional(),
+});
+
+export const parentLinkRevokeSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(5, 'Enter a reason (at least 5 characters) for revoking this parent link.')
+    .max(300),
+});
+
+export const teacherAssignmentsUpdateSchema = z.object({
+  assignments: z
+    .array(
+      z.object({
+        classId: z.string().trim().min(2).max(80),
+        academicYearId: z.string().trim().min(2).max(80),
+        sectionName: z.string().trim().min(1).max(16),
+        subjectIds: z.array(z.string().trim().min(1).max(80)).max(20),
+        isClassTeacher: z.boolean().default(false),
+        isActive: z.boolean().default(true),
+      })
+    )
+    .max(30),
+});
+
 

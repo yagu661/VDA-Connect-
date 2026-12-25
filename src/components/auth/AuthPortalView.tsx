@@ -24,6 +24,7 @@ import type {
   AuthSessionUser,
   OneTimeStudentCredential,
   ParentRegistrationCompleteResponse,
+  StudentSelfProfileDTO,
 } from '@packages/types';
 import {
   authApi,
@@ -128,6 +129,8 @@ export function AuthPortalView() {
   // Parent linked children & one-time reset modal
   const [linkedChildren, setLinkedChildren] = useState<LinkedChildSummary[]>([]);
   const [childrenBusy, setChildrenBusy] = useState(false);
+  const [studentProfile, setStudentProfile] = useState<StudentSelfProfileDTO | null>(null);
+  const [studentProfileBusy, setStudentProfileBusy] = useState(false);
   const [resetTarget, setResetTarget] = useState<LinkedChildSummary | null>(null);
   const [issuedCredential, setIssuedCredential] = useState<OneTimeStudentCredential | null>(null);
   const [resetBusy, setResetBusy] = useState(false);
@@ -205,6 +208,19 @@ export function AuthPortalView() {
     void loadLinkedChildren();
   }, [loadLinkedChildren]);
 
+  useEffect(() => {
+    if (!accessToken || sessionUser?.role !== 'student') {
+      setStudentProfile(null);
+      return;
+    }
+    setStudentProfileBusy(true);
+    void authApi
+      .getStudentProfile(accessToken)
+      .then((res) => setStudentProfile(res.profile))
+      .catch(() => setStudentProfile(null))
+      .finally(() => setStudentProfileBusy(false));
+  }, [accessToken, sessionUser?.role]);
+
   const handleAuthenticated = (user: AuthSessionUser, token: string) => {
     setSessionUser(user);
     setAccessToken(token);
@@ -216,6 +232,7 @@ export function AuthPortalView() {
     setSessionUser(null);
     setAccessToken(null);
     setLinkedChildren([]);
+    setStudentProfile(null);
     setIssuedCredential(null);
     setResetTarget(null);
   };
@@ -424,13 +441,13 @@ export function AuthPortalView() {
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-1">
           <p className="text-xs font-medium text-ink-muted">
-            Phase 2B · Persistent authentication storage & account management
+            Phase 2C-1 · School administration, student records & dual account portal
           </p>
           <h1 className="font-display text-2xl sm:text-[28px] font-bold tracking-tight text-ink">
-            Accounts & Access
+            Accounts & School Admin
           </h1>
           <p className="text-sm text-ink-secondary max-w-2xl">
-            Verified parent registration, parent-managed student access, staff role controls, and validated CSV/XLSX student imports.
+            Verified parent registration, independent student sign-in with parent-only password issuance/reset, staff role & assignment controls, official student records, and resumable roster imports.
           </p>
         </div>
 
@@ -620,10 +637,10 @@ export function AuthPortalView() {
                         id="login-student-username"
                         label="Student username"
                         autoComplete="username"
-                        placeholder="e.g. aarav.sen.0142"
+                        placeholder="e.g. VDA-R7K293"
                         value={loginIdentifier}
                         onChange={(e) => setLoginIdentifier(e.target.value)}
-                        hint="Issued by school admission records. Ask your parent if you need a password reset."
+                        hint="Permanent VDA-XXXXXX ID issued by school (case-insensitive). Ask your parent if you need a password reset."
                         required
                       />
                     )}
@@ -680,47 +697,88 @@ export function AuthPortalView() {
                 </>
               ) : sessionUser.role === 'parent' ? (
                 <div className="space-y-4">
-                  <div>
-                    <h2 className="font-display text-lg font-semibold text-ink">
-                      Linked Student Accounts
-                    </h2>
-                    <p className="text-xs text-ink-secondary mt-0.5">
-                      Only children linked via school-approved records appear here. You can securely generate a fresh one-time password for any linked child.
-                    </p>
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <h2 className="font-display text-lg font-semibold text-ink">
+                        My Linked Children
+                      </h2>
+                      <p className="text-xs text-ink-secondary mt-0.5">
+                        Only currently verified children appear here. You are the sole authority to generate initial passwords or reset credentials for your linked active children.
+                      </p>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+                      disabled={childrenBusy}
+                      onClick={() => void loadLinkedChildren()}
+                    >
+                      Refresh
+                    </Button>
                   </div>
                   {childrenBusy ? (
                     <p className="text-xs text-ink-muted">Loading linked children…</p>
                   ) : linkedChildren.length === 0 ? (
-                    <p className="text-xs text-ink-muted">No linked students found for this account.</p>
+                    <p className="text-xs text-ink-muted">No currently approved students are linked to this account.</p>
                   ) : (
                     <div className="divide-y divide-line">
-                      {linkedChildren.map((child) => (
-                        <div key={child.studentId} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                          <div className="space-y-0.5 min-w-0">
-                            <p className="text-sm font-semibold text-ink">{child.displayName}</p>
-                            <p className="text-xs text-ink-secondary">
-                              {child.className}, {child.sectionName} · ID{' '}
-                              <span className="font-mono">{child.admissionCode}</span>
-                            </p>
-                            <p className="text-xs text-ink-muted">
-                              Username: <span className="font-mono text-ink">{child.username}</span>
-                              {child.resetCount > 0 && ` · Reset ${child.resetCount}×`}
-                            </p>
+                      {linkedChildren.map((child) => {
+                        const status = child.enrollmentStatus ?? 'active';
+                        const isInactive = status === 'transferred' || status === 'withdrawn';
+                        const isFirstIssue = !child.initialCredentialIssued && child.resetCount === 0;
+                        return (
+                          <div key={child.studentId} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="space-y-0.5 min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <p className="text-sm font-semibold text-ink">{child.displayName}</p>
+                                <span
+                                  className={`text-[10px] font-medium px-2 py-0.5 rounded-md capitalize ${
+                                    isInactive
+                                      ? 'bg-danger-soft text-danger'
+                                      : status === 'graduated'
+                                      ? 'bg-primary-soft text-primary-soft-ink'
+                                      : 'bg-success-soft text-success'
+                                  }`}
+                                >
+                                  {status}
+                                </span>
+                              </div>
+                              <p className="text-xs text-ink-secondary">
+                                {child.className}, {child.sectionName}
+                                {child.rollNumber ? ` · Roll ${child.rollNumber}` : ''}
+                                {child.academicYear ? ` · ${child.academicYear}` : ''} · ID{' '}
+                                <span className="font-mono">{child.admissionCode}</span>
+                              </p>
+                              <p className="text-xs text-ink-muted">
+                                Username: <span className="font-mono text-ink">{child.username}</span> ·{' '}
+                                {isFirstIssue ? (
+                                  <span className="text-warning font-medium">Awaiting initial password issuance</span>
+                                ) : (
+                                  <span>Active — managed by parent{child.resetCount > 0 ? ` (${child.resetCount}×)` : ''}</span>
+                                )}
+                              </p>
+                              {isInactive && (
+                                <p className="text-[11px] text-danger">
+                                  Credential issuance disabled while student is {status}. Contact school administration.
+                                </p>
+                              )}
+                            </div>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={isInactive}
+                              leftIcon={<KeyRound className="h-3.5 w-3.5" />}
+                              onClick={() => {
+                                setIssuedCredential(null);
+                                setResetError('');
+                                setResetTarget(child);
+                              }}
+                            >
+                              {isFirstIssue ? 'Generate Initial Password' : 'Reset Student Password'}
+                            </Button>
                           </div>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            leftIcon={<KeyRound className="h-3.5 w-3.5" />}
-                            onClick={() => {
-                              setIssuedCredential(null);
-                              setResetError('');
-                              setResetTarget(child);
-                            }}
-                          >
-                            Reset student password
-                          </Button>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -732,17 +790,42 @@ export function AuthPortalView() {
                     </div>
                     <div>
                       <h2 className="font-display text-lg font-semibold text-ink">
-                        Student Account Security
+                        {studentProfile?.displayName || sessionUser.displayName}
                       </h2>
-                      <p className="text-sm text-ink-secondary mt-1">
-                        Your username is <span className="font-mono font-medium text-ink">{sessionUser.username}</span>.
+                      <p className="text-xs text-ink-secondary mt-0.5">
+                        {studentProfile
+                          ? `${studentProfile.schoolName} · ${studentProfile.className}, ${studentProfile.sectionName} · Roll ${studentProfile.rollNumber}`
+                          : `Username: ${sessionUser.username}`}
                       </p>
                     </div>
                   </div>
+                  {studentProfileBusy ? (
+                    <p className="text-xs text-ink-muted">Loading official student profile…</p>
+                  ) : studentProfile ? (
+                    <div className="grid grid-cols-2 gap-3 rounded-xl border border-line bg-surface-subtle/60 p-4 text-xs">
+                      <div>
+                        <p className="text-ink-muted">Admission ID</p>
+                        <p className="font-mono font-medium text-ink mt-0.5">{studentProfile.admissionCode}</p>
+                      </div>
+                      <div>
+                        <p className="text-ink-muted">Student Username</p>
+                        <p className="font-mono font-medium text-ink mt-0.5">{studentProfile.username}</p>
+                      </div>
+                      <div>
+                        <p className="text-ink-muted">Academic Session</p>
+                        <p className="font-mono font-medium text-ink mt-0.5">{studentProfile.academicYear}</p>
+                      </div>
+                      <div>
+                        <p className="text-ink-muted">Enrollment Status</p>
+                        <p className="font-medium text-success capitalize mt-0.5">{studentProfile.enrollmentStatus}</p>
+                      </div>
+                    </div>
+                  ) : null}
                   <div className="rounded-xl bg-surface-subtle p-4 text-xs text-ink-secondary flex items-start gap-2.5">
                     <Lock className="h-4 w-4 text-ink-muted shrink-0 mt-0.5" aria-hidden="true" />
                     <p className="leading-relaxed">
-                      Student accounts are managed by your verified parent. Students cannot change or reset their own passwords directly. Ask your parent to generate a new password from their signed-in VDA Connect account if needed.
+                      {studentProfile?.passwordPolicyNotice ||
+                        'Password changes and resets can only be performed by your verified parent or guardian from their signed-in VDA Connect account.'}
                     </p>
                   </div>
                 </div>
@@ -1137,14 +1220,22 @@ export function AuthPortalView() {
           setIssuedCredential(null);
           setResetError('');
         }}
-        title={issuedCredential ? 'One-Time Student Credentials' : 'Reset Student Password'}
+        title={
+          issuedCredential
+            ? 'One-Time Student Credentials'
+            : resetTarget && !resetTarget.initialCredentialIssued && resetTarget.resetCount === 0
+            ? 'Generate Initial Student Password'
+            : 'Reset Student Password'
+        }
       >
         {!issuedCredential && resetTarget && (
           <div className="space-y-4">
             <p className="text-sm text-ink-secondary">
-              Generate a brand-new random password for{' '}
+              {!resetTarget.initialCredentialIssued && resetTarget.resetCount === 0
+                ? 'Generate the first one-time password for '
+                : 'Generate a brand-new random password for '}
               <strong className="text-ink">{resetTarget.displayName}</strong> (
-              <span className="font-mono">{resetTarget.username}</span>)? Any active student sessions will be signed out immediately.
+              <span className="font-mono">{resetTarget.username}</span>)? Any previously issued password and active student sessions will be invalidated immediately.
             </p>
             {resetError && (
               <div role="alert" className="rounded-xl bg-danger-soft text-danger text-xs px-3.5 py-2.5">
@@ -1156,7 +1247,11 @@ export function AuthPortalView() {
                 Cancel
               </Button>
               <Button onClick={() => void handleConfirmStudentReset()} disabled={resetBusy}>
-                {resetBusy ? 'Generating…' : 'Generate new password'}
+                {resetBusy
+                  ? 'Generating…'
+                  : !resetTarget.initialCredentialIssued && resetTarget.resetCount === 0
+                  ? 'Issue initial password'
+                  : 'Generate new password'}
               </Button>
             </div>
           </div>

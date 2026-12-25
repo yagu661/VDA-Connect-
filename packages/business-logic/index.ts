@@ -28,7 +28,7 @@ export type PermissionAction =
   | 'manage_fees'
   | 'view_audit_logs';
 
-const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[]> = {
+export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[]> = {
   super_admin: [
     'manage_school_settings',
     'assign_roles',
@@ -36,9 +36,11 @@ const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[]> = {
     'manage_parents',
     'approve_parent_links',
     'publish_verified_exam_dates',
+    'manage_fees',
     'view_audit_logs',
   ],
   school_admin: [
+    'manage_school_settings',
     'manage_students',
     'manage_parents',
     'approve_parent_links',
@@ -54,6 +56,17 @@ const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[]> = {
 
 export function hasRolePermission(role: UserRole, action: PermissionAction): boolean {
   return ROLE_PERMISSION_MATRIX[role].includes(action);
+}
+
+export function getRolePermissionMatrix(): Record<UserRole, PermissionAction[]> {
+  return {
+    super_admin: [...ROLE_PERMISSION_MATRIX.super_admin],
+    school_admin: [...ROLE_PERMISSION_MATRIX.school_admin],
+    teacher: [...ROLE_PERMISSION_MATRIX.teacher],
+    parent: [...ROLE_PERMISSION_MATRIX.parent],
+    student: [...ROLE_PERMISSION_MATRIX.student],
+    accountant: [...ROLE_PERMISSION_MATRIX.accountant],
+  };
 }
 
 /** Ensures a user can never self-assign privileged roles during account setup. */
@@ -365,9 +378,25 @@ export function maskIndianMobile(raw: string): string {
   return `+91 ••••• •${normalized.slice(-4)}`;
 }
 
+export const VDA_STUDENT_USERNAME_REGEX = /^VDA-[A-HJ-NP-Z2-9]{6}$/;
+
+/** Validates the permanent CSPRNG student username format (VDA-XXXXXX, excluding I, O, 0, 1). */
+export function isValidVdaStudentUsername(username: string): boolean {
+  return VDA_STUDENT_USERNAME_REGEX.test(username.trim().toUpperCase());
+}
+
+/** Formats VDA-XXXXXX usernames in uppercase for consistent UI/API display while keeping lock keys lowercased. */
+export function formatStudentUsernameForDisplay(username: string): string {
+  const trimmed = (username || '').trim();
+  if (/^vda-[a-hj-np-z2-9]{6}$/i.test(trimmed)) {
+    return trimmed.toUpperCase();
+  }
+  return trimmed;
+}
+
 /**
- * Derives a deterministic, URL-safe student username from official school identity.
- * Collision resolution appends a short numeric suffix when needed.
+ * Legacy helper retained for backward compatibility with Phase 2A unit tests.
+ * New student provisioning uses CSPRNG `generateVdaStudentUsername()` (`VDA-XXXXXX`) server-side.
  */
 export function generateStudentUsername(params: {
   fullName: string;

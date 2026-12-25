@@ -95,6 +95,13 @@ async function seedDatabase() {
       classId: 'cls-7c',
       displayName: 'Rohan Demo',
     });
+    await setDoc(doc(db, `schools/${SCHOOL_A}/students/stu-1/studentHistory/hst-1`), {
+      schoolId: SCHOOL_A,
+      studentId: 'stu-1',
+      eventType: 'created',
+      reason: 'Seeded for emulator test',
+      createdAtMs: Date.now(),
+    });
 
     // Student in SCHOOL_B
     await setDoc(doc(db, `schools/${SCHOOL_B}/students/stu-b1`), {
@@ -696,5 +703,33 @@ describe('VDA Connect — Live Firebase Emulator Security Rules Suite', () => {
       await assertFails(getDoc(doc(studentDb, docPath)));
       await assertFails(setDoc(doc(studentDb, docPath), { schoolId: SCHOOL_A }));
     }
+  });
+
+  it('locks Phase 2C schools, academicYears, classes, subjects, students, and studentHistory writes to server-only', async () => {
+    const adminDb = ctxFor('admin-a', 'school_admin', SCHOOL_A).firestore();
+    const superDb = ctxFor('super-a', 'super_admin', SCHOOL_A).firestore();
+    const parentDb = ctxFor('parent-a', 'parent', SCHOOL_A).firestore();
+    const stuDb = ctxFor('stu-uid-1', 'student', SCHOOL_A).firestore();
+
+    const writeDeniedPaths = [
+      `schools/${SCHOOL_A}`,
+      `schools/${SCHOOL_A}/academicYears/ay-2026-27`,
+      `schools/${SCHOOL_A}/classes/cls-8a`,
+      `schools/${SCHOOL_A}/subjects/sub-math`,
+      `schools/${SCHOOL_A}/students/stu-1`,
+      `schools/${SCHOOL_A}/students/stu-1/studentHistory/hst-1`,
+    ];
+
+    for (const p of writeDeniedPaths) {
+      await assertFails(setDoc(doc(adminDb, p), { schoolId: SCHOOL_A, updated: true }));
+      await assertFails(setDoc(doc(superDb, p), { schoolId: SCHOOL_A, updated: true }));
+      await assertFails(setDoc(doc(parentDb, p), { schoolId: SCHOOL_A, updated: true }));
+      await assertFails(setDoc(doc(stuDb, p), { schoolId: SCHOOL_A, updated: true }));
+    }
+
+    // studentHistory reads allowed only to school admin
+    await assertSucceeds(getDoc(doc(adminDb, `schools/${SCHOOL_A}/students/stu-1/studentHistory/hst-1`)));
+    await assertFails(getDoc(doc(parentDb, `schools/${SCHOOL_A}/students/stu-1/studentHistory/hst-1`)));
+    await assertFails(getDoc(doc(stuDb, `schools/${SCHOOL_A}/students/stu-1/studentHistory/hst-1`)));
   });
 });

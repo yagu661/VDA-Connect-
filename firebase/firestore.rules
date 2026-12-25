@@ -100,8 +100,8 @@ service cloud.firestore {
 
     match /schools/{schoolId} {
       allow read: if belongsToSchool(schoolId);
-      // Only super_admin manages school tenant records
-      allow write: if isSuperAdmin();
+      // School profile & settings are managed strictly via server-verified Admin SDK routes
+      allow write: if false;
 
       // Users cannot escalate their own role or schoolId; school_admin cannot grant/edit super_admin
       match /users/{userId} {
@@ -172,8 +172,24 @@ service cloud.firestore {
         allow write: if false;
       }
 
+      // Academic structure (managed strictly via backend / Admin SDK)
+      match /academicYears/{yearId} {
+        allow read: if belongsToSchool(schoolId);
+        allow write: if false;
+      }
+
+      match /classes/{classId} {
+        allow read: if belongsToSchool(schoolId);
+        allow write: if false;
+      }
+
+      match /subjects/{subjectId} {
+        allow read: if belongsToSchool(schoolId);
+        allow write: if false;
+      }
+
       // Students: read by self, school-approved parent, assigned class teacher, or admin.
-      // Students and parents may NEVER mutate official student records.
+      // All official student mutations go through audited backend Admin SDK transactions.
       match /students/{studentId} {
         allow read: if belongsToSchool(schoolId) && (
           isAdmin(schoolId)
@@ -181,8 +197,13 @@ service cloud.firestore {
           || isApprovedParentOf(schoolId, studentId)
           || resource.data.userId == request.auth.uid
         );
-        allow create, update: if isAdmin(schoolId) && hasMatchingSchoolId(schoolId);
-        allow delete: if false;
+        allow write: if false;
+
+        // Append-only student audit & lifecycle history (admin read-only, server write-only)
+        match /studentHistory/{eventId} {
+          allow read: if isAdmin(schoolId);
+          allow write: if false;
+        }
       }
 
       // Parent-child links must be created/approved strictly via backend or school admin SDK

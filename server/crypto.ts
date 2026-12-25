@@ -170,9 +170,23 @@ const LOWER_CHARS = 'abcdefghijkmnopqrstuvwxyz'; // Excludes l
 const DIGIT_CHARS = '23456789'; // Excludes 0, 1
 const SYMBOL_CHARS = '@#$%&*';
 const ALL_SAFE_CHARS = UPPER_CHARS + LOWER_CHARS + DIGIT_CHARS + SYMBOL_CHARS;
+const VDA_USERNAME_ALPHABET = UPPER_CHARS + DIGIT_CHARS; // 32 safe uppercase alphanumeric chars
 
 function pickChar(alphabet: string): string {
   return alphabet[crypto.randomInt(0, alphabet.length)];
+}
+
+/**
+ * Generates a non-sequential, non-predictable permanent VDA student username
+ * in the format `VDA-XXXXXX` using CSPRNG (32^6 > 1.07 billion combinations).
+ * Excludes visually ambiguous characters (I, O, 0, 1).
+ */
+export function generateVdaStudentUsername(): string {
+  let suffix = '';
+  for (let i = 0; i < 6; i += 1) {
+    suffix += pickChar(VDA_USERNAME_ALPHABET);
+  }
+  return `VDA-${suffix}`;
 }
 
 /**

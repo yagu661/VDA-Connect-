@@ -9,11 +9,11 @@ import type { AuthStorageBackend } from './firebaseAdmin';
 import { MAX_IMPORT_BYTES, parseStudentImportFile } from './importParser';
 
 /**
- * VDA Connect — Phase 2B Express API Factory
+ * VDA Connect — Phase 2C Express API Factory
  * Mounts /api/auth/*, /api/parent/*, /api/student/*, and /api/admin/*
  * with async persistent repository backing, HttpOnly; Secure; SameSite=None; Partitioned
  * session cookies + CSRF validation (Origin / X-Requested-With), Bearer token support,
- * strict tenant isolation, and security headers.
+ * strict server-derived tenant isolation, and security headers.
  */
 
 export const SESSION_COOKIE_NAME = 'vda_session';
@@ -300,6 +300,14 @@ export function createApiRouter(options?: CreateAppOptions) {
       });
     };
 
+  // Student read-only official self profile
+  router.get(
+    '/student/profile',
+    withAuth(async (req, res) => {
+      res.json({ profile: await service.getStudentSelfProfile(req.authUser!) });
+    })
+  );
+
   // Student self-password-change is strictly blocked by policy
   router.post(
     '/student/password/change',
@@ -327,21 +335,177 @@ export function createApiRouter(options?: CreateAppOptions) {
     })
   );
 
+  // Helper: read optional schoolId hint for super_admin cross-school ops; never trusted for non-super_admin
+  const requestedSchoolFromQuery = (req: Request): string | undefined =>
+    typeof req.query.schoolId === 'string' && req.query.schoolId.trim()
+      ? req.query.schoolId.trim()
+      : undefined;
+  const requestedSchoolFromBody = (req: Request): string | undefined =>
+    typeof req.body?.schoolId === 'string' && req.body.schoolId.trim()
+      ? req.body.schoolId.trim()
+      : undefined;
+
+  // Phase 2C: School profile & settings
+  router.get(
+    '/admin/school',
+    withAuth(async (req, res) => {
+      const school = await service.getSchoolProfile(req.authUser!, requestedSchoolFromQuery(req));
+      res.json({ school });
+    })
+  );
+
+  router.patch(
+    '/admin/school',
+    withAuth(async (req, res) => {
+      const school = await service.updateSchoolProfile(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        req.body
+      );
+      res.json({ school });
+    })
+  );
+
+  // Phase 2C: Academic years
+  router.get(
+    '/admin/academic-years',
+    withAuth(async (req, res) => {
+      const academicYears = await service.listAcademicYears(
+        req.authUser!,
+        requestedSchoolFromQuery(req)
+      );
+      res.json({ academicYears });
+    })
+  );
+
+  router.post(
+    '/admin/academic-years',
+    withAuth(async (req, res) => {
+      const academicYear = await service.createAcademicYear(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        req.body
+      );
+      res.status(201).json({ academicYear });
+    })
+  );
+
+  router.patch(
+    '/admin/academic-years/:yearId',
+    withAuth(async (req, res) => {
+      const academicYear = await service.updateAcademicYear(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.yearId),
+        req.body
+      );
+      res.json({ academicYear });
+    })
+  );
+
+  // Phase 2C: Classes & sections (hotspot-free active student counts)
+  router.get(
+    '/admin/classes',
+    withAuth(async (req, res) => {
+      const academicYearId =
+        typeof req.query.academicYearId === 'string' && req.query.academicYearId.trim()
+          ? req.query.academicYearId.trim()
+          : undefined;
+      const classes = await service.listClasses(
+        req.authUser!,
+        requestedSchoolFromQuery(req),
+        academicYearId
+      );
+      res.json({ classes });
+    })
+  );
+
+  router.post(
+    '/admin/classes',
+    withAuth(async (req, res) => {
+      const classSection = await service.createClass(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        req.body
+      );
+      res.status(201).json({ classSection });
+    })
+  );
+
+  router.patch(
+    '/admin/classes/:classId',
+    withAuth(async (req, res) => {
+      const classSection = await service.updateClass(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.classId),
+        req.body
+      );
+      res.json({ classSection });
+    })
+  );
+
+  // Phase 2C: Subjects catalog
+  router.get(
+    '/admin/subjects',
+    withAuth(async (req, res) => {
+      const subjects = await service.listSubjects(req.authUser!, requestedSchoolFromQuery(req));
+      res.json({ subjects });
+    })
+  );
+
+  router.post(
+    '/admin/subjects',
+    withAuth(async (req, res) => {
+      const subject = await service.createSubject(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        req.body
+      );
+      res.status(201).json({ subject });
+    })
+  );
+
+  router.patch(
+    '/admin/subjects/:subjectId',
+    withAuth(async (req, res) => {
+      const subject = await service.updateSubject(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.subjectId),
+        req.body
+      );
+      res.json({ subject });
+    })
+  );
+
+  // Phase 2C: Read-only RBAC permission matrix
+  router.get(
+    '/admin/roles/permissions',
+    withAuth((req, res) => {
+      res.json(service.getRolePermissionsMatrix(req.authUser!));
+    })
+  );
+
   // Admin staff account management (strictly schoolId-scoped, cursor-paginated)
   router.get(
     '/admin/staff',
     withAuth(async (req, res) => {
-      const schoolId =
-        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const schoolId = requestedSchoolFromQuery(req) ?? req.authUser!.schoolId;
       const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
       const cursor = typeof req.query.cursor === 'string' && req.query.cursor.trim() ? req.query.cursor.trim() : undefined;
       const roleParam = typeof req.query.role === 'string' && req.query.role.trim() ? req.query.role.trim() : undefined;
+      const accountStatusParam =
+        typeof req.query.accountStatus === 'string' && req.query.accountStatus.trim()
+          ? req.query.accountStatus.trim()
+          : undefined;
       const isActiveParam =
         req.query.isActive === 'true' ? true : req.query.isActive === 'false' ? false : undefined;
 
       const page = await service.listStaffAccountsPaginated(req.authUser!, {
         schoolId,
         role: roleParam as Parameters<typeof service.listStaffAccountsPaginated>[1]['role'],
+        accountStatus: accountStatusParam as Parameters<typeof service.listStaffAccountsPaginated>[1]['accountStatus'],
         isActive: isActiveParam,
         limit: Number.isFinite(limitRaw) ? limitRaw : undefined,
         cursor,
@@ -354,13 +518,16 @@ export function createApiRouter(options?: CreateAppOptions) {
   router.get(
     '/admin/students',
     withAuth(async (req, res) => {
-      const schoolId =
-        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const schoolId = requestedSchoolFromQuery(req) ?? req.authUser!.schoolId;
       const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
       const cursor = typeof req.query.cursor === 'string' && req.query.cursor.trim() ? req.query.cursor.trim() : undefined;
       const classId = typeof req.query.classId === 'string' && req.query.classId.trim() ? req.query.classId.trim() : undefined;
       const sectionName = typeof req.query.sectionName === 'string' && req.query.sectionName.trim() ? req.query.sectionName.trim() : undefined;
       const academicYear = typeof req.query.academicYear === 'string' && req.query.academicYear.trim() ? req.query.academicYear.trim() : undefined;
+      const enrollmentStatus =
+        typeof req.query.enrollmentStatus === 'string' && req.query.enrollmentStatus.trim()
+          ? (req.query.enrollmentStatus.trim() as Parameters<typeof service.listStudentsPaginated>[1]['enrollmentStatus'])
+          : undefined;
       const search = typeof req.query.search === 'string' && req.query.search.trim() ? req.query.search.trim() : undefined;
       const searchField = req.query.searchField === 'admissionCode' ? 'admissionCode' : 'name';
 
@@ -369,6 +536,7 @@ export function createApiRouter(options?: CreateAppOptions) {
         classId,
         sectionName,
         academicYear,
+        enrollmentStatus,
         search,
         searchField,
         limit: Number.isFinite(limitRaw) ? limitRaw : undefined,
@@ -378,59 +546,20 @@ export function createApiRouter(options?: CreateAppOptions) {
     })
   );
 
-  // Admin multi-parent link management (supports multiple verified parents per student)
-  router.get(
-    '/admin/students/:studentId/parents',
-    withAuth(async (req, res) => {
-      const schoolId =
-        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
-      const parents = await service.listApprovedParentsForStudent(
-        req.authUser!,
-        schoolId,
-        String(req.params.studentId)
-      );
-      res.json({ parents });
-    })
-  );
-
+  // Phase 2C: Bulk student class reassignment (must be registered before /:studentId routes)
   router.post(
-    '/admin/parent-links',
+    '/admin/students/reassign-class',
     withAuth(async (req, res) => {
-      const schoolId =
-        typeof req.body?.schoolId === 'string' && req.body.schoolId.trim()
-          ? req.body.schoolId.trim()
-          : req.authUser!.schoolId;
-      const link = await service.linkApprovedParentToStudent(req.authUser!, {
-        schoolId,
-        parentUid: typeof req.body?.parentUid === 'string' ? req.body.parentUid : '',
-        studentId: typeof req.body?.studentId === 'string' ? req.body.studentId : '',
-        relationship: req.body?.relationship,
-      });
-      res.status(201).json({ link });
-    })
-  );
-
-  router.post(
-    '/admin/staff',
-    withAuth(async (req, res) => {
-      const created = await service.createStaffAccount(req.authUser!, req.body);
-      res.status(201).json({ staff: created });
-    })
-  );
-
-  router.patch(
-    '/admin/staff/:uid',
-    withAuth(async (req, res) => {
-      const updated = await service.updateStaffAccount(
+      const result = await service.reassignStudentsClass(
         req.authUser!,
-        String(req.params.uid),
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
         req.body
       );
-      res.json({ staff: updated });
+      res.status(200).json(result);
     })
   );
 
-  // Admin CSV/XLSX import dry-run validation, commit, inspect & resume
+  // Admin CSV/XLSX import dry-run validation, commit, inspect & resume (registered before /:studentId)
   const handleImport = async (
     req: AuthedRequest,
     res: Response,
@@ -439,10 +568,7 @@ export function createApiRouter(options?: CreateAppOptions) {
     const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : '';
     const fileBase64 = typeof req.body?.fileBase64 === 'string' ? req.body.fileBase64 : '';
     const academicYear = typeof req.body?.academicYear === 'string' ? req.body.academicYear : '';
-    const schoolId =
-      typeof req.body?.schoolId === 'string' && req.body.schoolId.trim()
-        ? req.body.schoolId.trim()
-        : req.authUser!.schoolId;
+    const schoolId = requestedSchoolFromBody(req) ?? req.authUser!.schoolId;
     const paramImportId =
       mode === 'resume' && typeof req.params.importId === 'string'
         ? req.params.importId.trim()
@@ -527,8 +653,7 @@ export function createApiRouter(options?: CreateAppOptions) {
   router.get(
     '/admin/students/imports',
     withAuth(async (req, res) => {
-      const schoolId =
-        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const schoolId = requestedSchoolFromQuery(req) ?? req.authUser!.schoolId;
       const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
       const imports = await service.listImportJobs(
         req.authUser!,
@@ -542,8 +667,7 @@ export function createApiRouter(options?: CreateAppOptions) {
   router.get(
     '/admin/students/imports/:importId',
     withAuth(async (req, res) => {
-      const schoolId =
-        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const schoolId = requestedSchoolFromQuery(req) ?? req.authUser!.schoolId;
       const importJob = await service.getImportJob(
         req.authUser!,
         schoolId,
@@ -573,6 +697,176 @@ export function createApiRouter(options?: CreateAppOptions) {
       await handleImport(req, res, 'resume');
     })
   );
+
+  // Phase 2C: Official student create, detail, audited correction, lifecycle & history
+  router.post(
+    '/admin/students',
+    withAuth(async (req, res) => {
+      const student = await service.createStudent(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        req.body
+      );
+      res.status(201).json({ student });
+    })
+  );
+
+  router.get(
+    '/admin/students/:studentId',
+    withAuth(async (req, res) => {
+      const student = await service.getStudentDetail(
+        req.authUser!,
+        requestedSchoolFromQuery(req),
+        String(req.params.studentId)
+      );
+      res.json({ student });
+    })
+  );
+
+  router.patch(
+    '/admin/students/:studentId',
+    withAuth(async (req, res) => {
+      const result = await service.updateStudentOfficial(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.studentId),
+        req.body
+      );
+      res.json(result);
+    })
+  );
+
+  router.post(
+    '/admin/students/:studentId/lifecycle',
+    withAuth(async (req, res) => {
+      const result = await service.transitionStudentLifecycle(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.studentId),
+        req.body
+      );
+      res.json(result);
+    })
+  );
+
+  router.get(
+    '/admin/students/:studentId/history',
+    withAuth(async (req, res) => {
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const cursor = typeof req.query.cursor === 'string' && req.query.cursor.trim() ? req.query.cursor.trim() : undefined;
+      const page = await service.listStudentHistoryPaginated(
+        req.authUser!,
+        requestedSchoolFromQuery(req),
+        String(req.params.studentId),
+        Number.isFinite(limitRaw) ? limitRaw : undefined,
+        cursor
+      );
+      res.json({ events: page.items, nextCursor: page.nextCursor, hasMore: page.hasMore });
+    })
+  );
+
+  // Admin multi-parent link management (supports multiple verified parents per student + revocation)
+  router.get(
+    '/admin/students/:studentId/parents',
+    withAuth(async (req, res) => {
+      const schoolId = requestedSchoolFromQuery(req) ?? req.authUser!.schoolId;
+      const parents = await service.listApprovedParentsForStudent(
+        req.authUser!,
+        schoolId,
+        String(req.params.studentId)
+      );
+      res.json({ parents });
+    })
+  );
+
+  router.post(
+    '/admin/parent-links',
+    withAuth(async (req, res) => {
+      const schoolId = requestedSchoolFromBody(req) ?? req.authUser!.schoolId;
+      const link = await service.linkApprovedParentToStudent(req.authUser!, {
+        schoolId,
+        parentUid: typeof req.body?.parentUid === 'string' ? req.body.parentUid : '',
+        studentId: typeof req.body?.studentId === 'string' ? req.body.studentId : '',
+        relationship: req.body?.relationship,
+      });
+      res.status(201).json({ link });
+    })
+  );
+
+  router.patch(
+    '/admin/parent-links/:linkId/revoke',
+    withAuth(async (req, res) => {
+      const schoolId = requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req) ?? req.authUser!.schoolId;
+      const link = await service.revokeParentLink(
+        req.authUser!,
+        schoolId,
+        String(req.params.linkId),
+        req.body
+      );
+      res.json({ link });
+    })
+  );
+
+  router.post(
+    '/admin/staff',
+    withAuth(async (req, res) => {
+      const created = await service.createStaffAccount(req.authUser!, req.body);
+      res.status(201).json({ staff: created });
+    })
+  );
+
+  router.patch(
+    '/admin/staff/:uid',
+    withAuth(async (req, res) => {
+      const updated = await service.updateStaffAccount(
+        req.authUser!,
+        String(req.params.uid),
+        req.body
+      );
+      res.json({ staff: updated });
+    })
+  );
+
+  router.post(
+    '/admin/staff/:uid/revoke-sessions',
+    withAuth(async (req, res) => {
+      const schoolId = requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req) ?? req.authUser!.schoolId;
+      const result = await service.revokeStaffSessions(
+        req.authUser!,
+        schoolId,
+        String(req.params.uid)
+      );
+      res.json(result);
+    })
+  );
+
+  // Phase 2C: Teacher class/subject assignments
+  router.get(
+    '/admin/teachers/:uid/assignments',
+    withAuth(async (req, res) => {
+      const assignments = await service.listTeacherAssignments(
+        req.authUser!,
+        requestedSchoolFromQuery(req),
+        String(req.params.uid)
+      );
+      res.json({ assignments });
+    })
+  );
+
+  router.put(
+    '/admin/teachers/:uid/assignments',
+    withAuth(async (req, res) => {
+      const assignments = await service.replaceTeacherAssignments(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.uid),
+        req.body
+      );
+      res.json({ assignments });
+    })
+  );
+
+
 
   router.get(
     '/admin/audit-logs',

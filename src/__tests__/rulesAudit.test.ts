@@ -53,4 +53,12 @@ describe('Draft Firebase security rules contract audit', () => {
     expect(storageRules).toContain('20 * 1024 * 1024');
     expect(storageRules).toContain('5 * 1024 * 1024');
   });
+
+  it('locks Phase 2C school, academic structure, student, and studentHistory writes strictly to backend Admin SDK', () => {
+    expect(firestoreRules).toContain('match /academicYears/{yearId}');
+    expect(firestoreRules).toContain('match /classes/{classId}');
+    expect(firestoreRules).toContain('match /subjects/{subjectId}');
+    expect(firestoreRules).toContain('match /studentHistory/{eventId}');
+    expect(firestoreRules).not.toContain('allow create, update: if isAdmin(schoolId) && hasMatchingSchoolId(schoolId);\n        allow delete: if false;\n      }\n\n      // Parent-child links');
+  });
 });

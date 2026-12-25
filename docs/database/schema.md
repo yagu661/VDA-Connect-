@@ -13,9 +13,9 @@ Client SDK access is explicitly denied (`allow read, write: if false;`) on all o
 6. `/authUserDirectory/{uid}` — Lightweight pointer (`schoolId`, `role`, `updatedAtMs`) enabling O(1) school-scoped user lookups by `uid`.
 
 ## School-Scoped Subcollections (`/schools/{schoolId}/...`)
-1. `schools/{schoolId}` — School metadata, academic years, timezone, branding asset paths.
-2. `users/{uid}` — Account records and roles (`super_admin`, `school_admin`, `teacher`, `student`, `parent`, `accountant`), salted `scrypt` `passwordHash`, `isActive`, `tokenVersion`, `mobileBlindIndex` (parents), `username` (students), `email` (staff).
-3. `students/{studentId}` — School-issued admission code (`admissionCode`, `admissionCodeLower`), generated username, normalized search field (`displayNameLower`), class/section (`classId`, `sectionName`, `rollNumber`, `academicYear`), `parentMobileBlindIndex`, masked mobile, and linkage to `userId`.
+1. `schools/{schoolId}` — School metadata, academic years, timezone, validated `logoUrl` (HTTPS or safe relative non-SVG path), and `academicSettings` (`schoolCode`, `gradingScale`, `workingDaysPerWeek`, `defaultClassCapacity`).
+2. `users/{uid}` — Account records and roles (`super_admin`, `school_admin`, `teacher`, `student`, `parent`, `accountant`), salted `scrypt` `passwordHash`, `isActive`, `tokenVersion`, `mobileBlindIndex` (parents), permanent lowercased `username` key for `VDA-XXXXXX` login (students), `email` (staff).
+3. `students/{studentId}` — School-issued admission code (`admissionCode`, `admissionCodeLower`), permanent CSPRNG `VDA-XXXXXX` username (stored lowercase for unique lock & case-insensitive login, displayed uppercase), normalized search field (`displayNameLower`), class/section (`classId`, `sectionName`, `rollNumber`, `academicYear`), `parentMobileBlindIndex`, masked mobile, and linkage to `userId`.
 4. `admissionMobileIndex/{mobileBlindIndex}` *(server-only)* — Maps school-scoped blind mobile index to eligible `studentIds[]` for O(1) transactional eligibility lookups.
 5. `parentMobileLocks/{mobileBlindIndex}` *(server-only)* — Atomic uniqueness lock preventing concurrent duplicate parent registrations per `(schoolId, mobileBlindIndex)`.
 6. `staffEmailLocks/{sha256(emailLower)}` *(server-only)* — Atomic uniqueness lock preventing duplicate staff emails per school.
@@ -23,18 +23,22 @@ Client SDK access is explicitly denied (`allow read, write: if false;`) on all o
 8. `studentUsernameLocks/{sha256(usernameLower)}` *(server-only)* — Atomic uniqueness lock preventing duplicate student usernames and enabling O(1) student login lookups.
 9. `bootstrapLock/initial` *(server-only)* — Atomic one-time lock sealing initial `school_admin` setup per school.
 10. `studentCredentialMeta/{studentId}` *(server-only)* — Non-secret password policy metadata (`resetCount`, `lastResetAtIso`, `parentManagedOnly: true`).
-11. `parentChildLinks/{parentUid}_{studentId}` — School-approved **many-to-many** parent-to-student relationship documents supporting both multiple children per parent and multiple verified parents (e.g., mother + father with distinct mobiles) per student (`verificationStatus: 'school_approved' | 'pending_review'`). Server-write only.
-12. `importBatches/{batchId}` — Persistent, school-scoped resumable import job metadata (`contentFingerprint`, `status`, `totalRows`, `totalChunks`, `importedCount`, `failedRowsCount`, `remainingRowsCount`, `committedChunks`, `lastCommittedChunkIndex`, `currentChunkIndex`, processing lease, timestamps, and error metadata — no student PII; admin read, server write). Nested `importBatches/{batchId}/chunks/{chunkIndex}` *(server-only)* stores atomic per-chunk completion checkpoints (`rowStartIndex`, `rowEndIndex`, `rowCount`, deterministic `rowIds`, `contentFingerprint`, `committedAtIso`).
-13. `teachers` & `teacherAssignments` — Active teacher-to-class assignments (`/schools/{schoolId}/teacherAssignments/{teacherUid}_{classId}`), managed exclusively by backend/Admin SDK.
-14. `classes`, `sections`, `subjects`, `academicYears`, `timetables` *(Phase 3+).*
-15. `attendance` — Daily roll-call documents with immutable identity fields, no deletes, required `correctionReason` on updates, and assigned-teacher write scoping *(Phase 3+).*
-16. `homework`, `exams`, `results`, `fees`, `payments`, `receipts`, `notices`, `notifications` *(Phase 3+).*
-17. `auditLogs/{logId}` — Append-only audit trail indexed by `(createdAtMs DESC)` and `(entityType ASC, createdAtMs DESC)` for auth events, bootstrap claims, credential resets, imports, multi-parent links, and role changes.
+11. `parentChildLinks/{parentUid}_{studentId}` — School-approved **many-to-many** parent-to-student relationship documents supporting multiple children per parent and multiple verified parents per student (`verificationStatus: 'school_approved' | 'pending_review' | 'revoked'`, `revokedAtIso`, `revokedByUid`, `revokeReason`). Server-write only.
+12. `importBatches/{batchId}` — Persistent, school-scoped resumable import job metadata (`contentFingerprint`, `status`, `totalRows`, `totalChunks`, `importedCount`, `failedRowsCount`, `remainingRowsCount`, `committedChunks`, `lastCommittedChunkIndex`, `currentChunkIndex`, processing lease, timestamps, and error metadata — no student PII; admin read, server write). Nested `importBatches/{batchId}/chunks/{chunkIndex}` *(server-only)* stores atomic per-chunk completion checkpoints.
+13. `teachers` & `teacherAssignments` — Active teacher-to-class/subject assignments (`/schools/{schoolId}/teacherAssignments/{teacherUid}_{classId}`), managed exclusively by backend/Admin SDK *(Phase 2C).*
+14. `academicYears`, `classes`, `subjects` *(Phase 2C / 2C-1 — server-write only, read by school members).* Archived academic years are strictly immutable (including metadata, linked classes, and year-scoped subjects). `classes` omits mutable `studentCount` fields; active counts use indexed `.count().get()` aggregations. `subjects` supports optional `academicYearId`, `classIds[]`, `isElective`, and `combinationGroup`.
+15. `students/{studentId}/studentHistory/{eventId}` *(Phase 2C — admin read, server write-only)* — Append-only audit & lifecycle event history (`created`, `profile_corrected`, `class_reassigned`, `transferred`, `withdrawn`, `graduated`, `reactivated`, `parent_linked`, `parent_revoked`, `credential_issued`, `credential_reset`) with `reason`, `changedFields`, `before`/`after` snapshots, and optional `idempotencyKey`.
+16. `attendance`, `timetables`, `homework`, `exams`, `results`, `fees`, `payments`, `receipts`, `notices`, `notifications` *(Phase 3+).*
+17. `auditLogs/{logId}` — Append-only audit trail indexed by `(createdAtMs DESC)` and `(entityType ASC, createdAtMs DESC)` for school settings, academic years, classes/subjects, student corrections/lifecycle, parent links, staff status/roles, credential resets, and imports.
 
 ## Composite Indexes (`firebase/firestore.indexes.json`)
-- **`students`**: `(classId, sectionName, rollNumber)`, `(academicYear, classId, rollNumber)`, `(academicYear, classId, sectionName, rollNumber)`, `(classId, displayNameLower)`, `(academicYear, displayNameLower)`, `(academicYear, classId, displayNameLower)`, `(academicYear, admissionCodeLower)`.
-- **`users`**: `(role, createdAtIso DESC)`, `(role, isActive, createdAtIso DESC)`, `(role, email)`, `(role, username)`.
-- **`parentChildLinks`**: `(parentUid, verificationStatus, approvedAt DESC)`, `(studentId, verificationStatus)`.
+- **`students`**: `(classId, sectionName, rollNumber)`, `(academicYear, classId, rollNumber)`, `(academicYear, classId, sectionName, rollNumber)`, `(classId, displayNameLower)`, `(academicYear, displayNameLower)`, `(academicYear, classId, displayNameLower)`, `(academicYear, admissionCodeLower)`, `(academicYear, enrollmentStatus, classId, sectionName)`, `(enrollmentStatus, displayNameLower)`, `(enrollmentStatus, admissionCodeLower)`, `(academicYear, enrollmentStatus, classId, sectionName, rollNumber)`, `(academicYear, enrollmentStatus, displayNameLower)`.
+- **`studentHistory`**: `(createdAtMs DESC)`.
+- **`classes`**: `(academicYearId, isActive, displayName)`.
+- **`subjects`**: `(academicYearId, isActive, name)`.
+- **`users`**: `(role, createdAtIso DESC)`, `(role, isActive, createdAtIso DESC)`, `(role, accountStatus, createdAtIso DESC)`, `(role, email)`, `(role, username)`.
+- **`parentChildLinks`**: `(parentUid, verificationStatus, approvedAt DESC)`, `(studentId, verificationStatus)`, `(studentId, linkedAtIso DESC)`.
+- **`teacherAssignments`**: `(teacherUid, isActive)`, `(academicYearId, classId, isActive)`.
 - **`authSessions`**: `(uid, schoolId, expiresAtMs)`.
 - **`auditLogs`**: `(entityType, createdAtMs DESC)`.
-- **Phase 3+ reserved indexes**: `notifications`, `homework`, `exams`, `attendance`, `teacherAssignments`, `results`.
+- **Phase 3+ reserved indexes**: `notifications`, `homework`, `exams`, `attendance`, `results`.

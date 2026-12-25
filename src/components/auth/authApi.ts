@@ -1,18 +1,32 @@
 import type {
+  AcademicYearDTO,
+  AcademicYearStatus,
   AuditLogEntry,
   AuthSessionUser,
+  ClassSectionDTO,
   OneTimeStudentCredential,
   OtpVerifyResponse,
+  ParentChildLink,
   ParentRegistrationCompleteResponse,
   ParentRegistrationInitResponse,
+  SchoolProfileDTO,
+  StaffAccountStatus,
   StaffAccountSummary,
+  StudentEnrollmentStatus,
+  StudentHistoryEventDTO,
   StudentImportCommitResult,
+  StudentImportJobSummary,
   StudentImportValidationReport,
+  StudentParentLinkDTO,
+  StudentSelfProfileDTO,
+  StudentSummaryDTO,
+  SubjectDTO,
+  TeacherAssignmentDTO,
   UserRole,
 } from '@packages/types';
 
 /**
- * VDA Connect — Client Auth API Wrapper
+ * VDA Connect — Client Auth & School Administration API Wrapper (Phase 2C)
  * Session bearer tokens are kept strictly in React memory (never localStorage/sessionStorage).
  */
 
@@ -40,11 +54,28 @@ export interface LinkedChildSummary {
   displayName: string;
   className: string;
   sectionName: string;
+  rollNumber?: number;
+  academicYear?: string;
+  enrollmentStatus?: StudentEnrollmentStatus;
   username: string;
   relationship: 'mother' | 'father' | 'guardian';
+  initialCredentialIssued?: boolean;
   resetCount: number;
   lastResetAtIso?: string;
   studentCanChangePassword: false;
+}
+
+export interface RolePermissionsMatrixResponse {
+  matrix: Record<UserRole, readonly string[]>;
+  accessPolicy: {
+    parentAccess: string;
+    studentAccess: string;
+  };
+}
+
+export interface PaginatedResponse {
+  nextCursor: string | null;
+  hasMore: boolean;
 }
 
 export class ApiClientError extends Error {
@@ -92,7 +123,8 @@ async function apiRequest<T>(
   }
 
   if (!res.ok) {
-    const errObj = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
+    const errObj =
+      payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
     throw new ApiClientError(
       res.status,
       typeof errObj.code === 'string' ? errObj.code : 'REQUEST_FAILED',
@@ -103,6 +135,17 @@ async function apiRequest<T>(
   }
 
   return payload as T;
+}
+
+function buildQuery(params: Record<string, string | number | boolean | undefined | null>): string {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') {
+      qs.set(k, String(v));
+    }
+  }
+  const str = qs.toString();
+  return str ? `?${str}` : '';
 }
 
 export function arrayBufferToBase64(buffer: ArrayBuffer): string {
@@ -117,7 +160,7 @@ export function arrayBufferToBase64(buffer: ArrayBuffer): string {
 
 export const authApi = {
   getStatus: (schoolId: string) =>
-    apiRequest<AuthPublicStatus>(`/api/auth/status?schoolId=${encodeURIComponent(schoolId)}`),
+    apiRequest<AuthPublicStatus>(`/api/auth/status${buildQuery({ schoolId })}`),
 
   bootstrapAdmin: (body: {
     schoolId: string;
@@ -175,6 +218,11 @@ export const authApi = {
   logout: (token: string | null) =>
     apiRequest<{ signedOut: true }>('/api/auth/logout', { method: 'POST', token }),
 
+  // Student read-only profile
+  getStudentProfile: (token: string) =>
+    apiRequest<{ profile: StudentSelfProfileDTO }>('/api/student/profile', { token }),
+
+  // Parent linked children & parent-only student password issuance/reset
   listLinkedChildren: (token: string) =>
     apiRequest<{ children: LinkedChildSummary[] }>('/api/parent/children', { token }),
 
@@ -184,21 +232,182 @@ export const authApi = {
       { method: 'POST', token }
     ),
 
-  listStaff: (token: string, schoolId: string) =>
-    apiRequest<{ staff: StaffAccountSummary[] }>(
-      `/api/admin/staff?schoolId=${encodeURIComponent(schoolId)}`,
+  // Phase 2C: School profile & settings
+  getSchoolProfile: (token: string, schoolId?: string) =>
+    apiRequest<{ school: SchoolProfileDTO }>(`/api/admin/school${buildQuery({ schoolId })}`, {
+      token,
+    }),
+
+  updateSchoolProfile: (
+    token: string,
+    body: {
+      schoolId?: string;
+      name?: string;
+      shortName?: string;
+      motto?: string;
+      location?: string;
+      timezone?: string;
+      contactEmail?: string;
+      contactPhone?: string;
+      address?: string;
+      logoUrl?: string;
+      academicSettings?: {
+        schoolCode?: string;
+        gradingScale?: string;
+        workingDaysPerWeek?: number;
+        defaultClassCapacity?: number;
+      };
+    }
+  ) =>
+    apiRequest<{ school: SchoolProfileDTO }>('/api/admin/school', {
+      method: 'PATCH',
+      token,
+      body,
+    }),
+
+  // Phase 2C: Academic years
+  listAcademicYears: (token: string, schoolId?: string) =>
+    apiRequest<{ academicYears: AcademicYearDTO[] }>(
+      `/api/admin/academic-years${buildQuery({ schoolId })}`,
+      { token }
+    ),
+
+  createAcademicYear: (
+    token: string,
+    body: { schoolId?: string; label: string; startDateIso: string; endDateIso: string }
+  ) =>
+    apiRequest<{ academicYear: AcademicYearDTO }>('/api/admin/academic-years', {
+      token,
+      body,
+    }),
+
+  updateAcademicYear: (
+    token: string,
+    yearId: string,
+    body: {
+      schoolId?: string;
+      status?: AcademicYearStatus;
+      isDefault?: boolean;
+      startDateIso?: string;
+      endDateIso?: string;
+    }
+  ) =>
+    apiRequest<{ academicYear: AcademicYearDTO }>(
+      `/api/admin/academic-years/${encodeURIComponent(yearId)}`,
+      { method: 'PATCH', token, body }
+    ),
+
+  // Phase 2C: Classes & sections (hotspot-free active counts)
+  listClasses: (token: string, params: { schoolId?: string; academicYearId?: string } = {}) =>
+    apiRequest<{ classes: ClassSectionDTO[] }>(
+      `/api/admin/classes${buildQuery(params)}`,
+      { token }
+    ),
+
+  createClass: (
+    token: string,
+    body: {
+      schoolId?: string;
+      academicYearId: string;
+      gradeName: string;
+      sectionName: string;
+      classTeacherUid?: string;
+      capacity?: number;
+    }
+  ) =>
+    apiRequest<{ classSection: ClassSectionDTO }>('/api/admin/classes', {
+      token,
+      body,
+    }),
+
+  updateClass: (
+    token: string,
+    classId: string,
+    body: {
+      schoolId?: string;
+      gradeName?: string;
+      sectionName?: string;
+      classTeacherUid?: string | null;
+      capacity?: number | null;
+      isActive?: boolean;
+    }
+  ) =>
+    apiRequest<{ classSection: ClassSectionDTO }>(
+      `/api/admin/classes/${encodeURIComponent(classId)}`,
+      { method: 'PATCH', token, body }
+    ),
+
+  // Phase 2C: Subjects catalog
+  listSubjects: (token: string, schoolId?: string) =>
+    apiRequest<{ subjects: SubjectDTO[] }>(`/api/admin/subjects${buildQuery({ schoolId })}`, {
+      token,
+    }),
+
+  createSubject: (
+    token: string,
+    body: {
+      schoolId?: string;
+      name: string;
+      code: string;
+      department?: string;
+      academicYearId?: string;
+      classIds?: string[];
+      isElective?: boolean;
+      combinationGroup?: string;
+    }
+  ) =>
+    apiRequest<{ subject: SubjectDTO }>('/api/admin/subjects', { token, body }),
+
+  updateSubject: (
+    token: string,
+    subjectId: string,
+    body: {
+      schoolId?: string;
+      name?: string;
+      code?: string;
+      department?: string;
+      academicYearId?: string | null;
+      classIds?: string[];
+      isElective?: boolean;
+      combinationGroup?: string | null;
+      isActive?: boolean;
+    }
+  ) =>
+    apiRequest<{ subject: SubjectDTO }>(
+      `/api/admin/subjects/${encodeURIComponent(subjectId)}`,
+      { method: 'PATCH', token, body }
+    ),
+
+  getRolePermissions: (token: string) =>
+    apiRequest<RolePermissionsMatrixResponse>('/api/admin/roles/permissions', { token }),
+
+  // Staff accounts & lifecycle
+  listStaff: (
+    token: string,
+    schoolId: string,
+    params: {
+      role?: UserRole;
+      accountStatus?: StaffAccountStatus;
+      limit?: number;
+      cursor?: string;
+    } = {}
+  ) =>
+    apiRequest<{ staff: StaffAccountSummary[] } & PaginatedResponse>(
+      `/api/admin/staff${buildQuery({ schoolId, ...params })}`,
       { token }
     ),
 
   createStaff: (
     token: string,
     body: {
-      schoolId: string;
+      schoolId?: string;
       displayName: string;
       email: string;
       role: UserRole;
       employeeCode?: string;
       department?: string;
+      qualification?: string;
+      contactMobile?: string;
       initialPassword: string;
     }
   ) => apiRequest<{ staff: StaffAccountSummary }>('/api/admin/staff', { token, body }),
@@ -206,13 +415,210 @@ export const authApi = {
   updateStaff: (
     token: string,
     uid: string,
-    body: { role?: UserRole; isActive?: boolean; department?: string }
+    body: {
+      role?: UserRole;
+      isActive?: boolean;
+      accountStatus?: StaffAccountStatus;
+      statusReason?: string;
+      displayName?: string;
+      department?: string;
+      employeeCode?: string;
+      qualification?: string;
+      contactMobile?: string;
+    }
   ) =>
     apiRequest<{ staff: StaffAccountSummary }>(`/api/admin/staff/${encodeURIComponent(uid)}`, {
       method: 'PATCH',
       token,
       body,
     }),
+
+  revokeStaffSessions: (token: string, uid: string, schoolId?: string) =>
+    apiRequest<{ revoked: true }>(
+      `/api/admin/staff/${encodeURIComponent(uid)}/revoke-sessions`,
+      { method: 'POST', token, body: { schoolId } }
+    ),
+
+  // Teacher assignments
+  listTeacherAssignments: (token: string, teacherUid: string, schoolId?: string) =>
+    apiRequest<{ assignments: TeacherAssignmentDTO[] }>(
+      `/api/admin/teachers/${encodeURIComponent(teacherUid)}/assignments${buildQuery({ schoolId })}`,
+      { token }
+    ),
+
+  replaceTeacherAssignments: (
+    token: string,
+    teacherUid: string,
+    body: {
+      schoolId?: string;
+      assignments: Array<{
+        classId: string;
+        academicYearId: string;
+        sectionName: string;
+        subjectIds: string[];
+        isClassTeacher: boolean;
+        isActive: boolean;
+      }>;
+    }
+  ) =>
+    apiRequest<{ assignments: TeacherAssignmentDTO[] }>(
+      `/api/admin/teachers/${encodeURIComponent(teacherUid)}/assignments`,
+      { method: 'PUT', token, body }
+    ),
+
+  // Official Student Directory, Profile, Corrections, Lifecycle, History & Reassign
+  listStudents: (
+    token: string,
+    params: {
+      schoolId?: string;
+      academicYear?: string;
+      classId?: string;
+      sectionName?: string;
+      enrollmentStatus?: StudentEnrollmentStatus;
+      search?: string;
+      searchField?: 'name' | 'admissionCode';
+      limit?: number;
+      cursor?: string;
+    }
+  ) =>
+    apiRequest<{ students: StudentSummaryDTO[] } & PaginatedResponse>(
+      `/api/admin/students${buildQuery(params)}`,
+      { token }
+    ),
+
+  createStudent: (
+    token: string,
+    body: {
+      schoolId?: string;
+      admissionCode: string;
+      displayName: string;
+      classId?: string;
+      className: string;
+      sectionName: string;
+      rollNumber: number;
+      academicYear: string;
+      parentMobile: string;
+      parentName?: string;
+      relationship?: 'mother' | 'father' | 'guardian';
+      admissionDateIso?: string;
+    }
+  ) => apiRequest<{ student: StudentSummaryDTO }>('/api/admin/students', { token, body }),
+
+  getStudentDetail: (token: string, studentId: string, schoolId?: string) =>
+    apiRequest<{ student: StudentSummaryDTO }>(
+      `/api/admin/students/${encodeURIComponent(studentId)}${buildQuery({ schoolId })}`,
+      { token }
+    ),
+
+  updateStudentOfficial: (
+    token: string,
+    studentId: string,
+    body: {
+      schoolId?: string;
+      admissionCode?: string;
+      displayName?: string;
+      classId?: string;
+      className?: string;
+      sectionName?: string;
+      rollNumber?: number;
+      academicYear?: string;
+      parentMobile?: string;
+      parentName?: string;
+      relationship?: 'mother' | 'father' | 'guardian';
+      admissionDateIso?: string;
+      correctionReason: string;
+      idempotencyKey?: string;
+    }
+  ) =>
+    apiRequest<{ student: StudentSummaryDTO; historyEvent: StudentHistoryEventDTO }>(
+      `/api/admin/students/${encodeURIComponent(studentId)}`,
+      { method: 'PATCH', token, body }
+    ),
+
+  transitionStudentLifecycle: (
+    token: string,
+    studentId: string,
+    body: {
+      schoolId?: string;
+      action: 'transfer' | 'withdraw' | 'graduate' | 'reactivate';
+      effectiveDateIso: string;
+      reason: string;
+      transferDestinationSchool?: string;
+      idempotencyKey?: string;
+    }
+  ) =>
+    apiRequest<{ student: StudentSummaryDTO; historyEvent: StudentHistoryEventDTO }>(
+      `/api/admin/students/${encodeURIComponent(studentId)}/lifecycle`,
+      { method: 'POST', token, body }
+    ),
+
+  reassignStudentsClass: (
+    token: string,
+    body: {
+      schoolId?: string;
+      studentIds: string[];
+      targetClassId: string;
+      targetClassName: string;
+      targetSectionName: string;
+      targetAcademicYear: string;
+      reason: string;
+      idempotencyKey?: string;
+    }
+  ) =>
+    apiRequest<{ updatedCount: number; skippedAlreadyApplied: number }>(
+      '/api/admin/students/reassign-class',
+      { method: 'POST', token, body }
+    ),
+
+  listStudentHistory: (
+    token: string,
+    studentId: string,
+    params: { schoolId?: string; limit?: number; cursor?: string } = {}
+  ) =>
+    apiRequest<{ events: StudentHistoryEventDTO[] } & PaginatedResponse>(
+      `/api/admin/students/${encodeURIComponent(studentId)}/history${buildQuery(params)}`,
+      { token }
+    ),
+
+  // Multi-parent link management (with live revocation)
+  listStudentParents: (token: string, studentId: string, schoolId?: string) =>
+    apiRequest<{ parents: StudentParentLinkDTO[] }>(
+      `/api/admin/students/${encodeURIComponent(studentId)}/parents${buildQuery({ schoolId })}`,
+      { token }
+    ),
+
+  linkParentToStudent: (
+    token: string,
+    body: {
+      schoolId?: string;
+      parentUid: string;
+      studentId: string;
+      relationship?: 'mother' | 'father' | 'guardian';
+    }
+  ) => apiRequest<{ link: ParentChildLink }>('/api/admin/parent-links', { token, body }),
+
+  revokeParentLink: (
+    token: string,
+    linkId: string,
+    body: { schoolId?: string; reason: string }
+  ) =>
+    apiRequest<{ link: ParentChildLink }>(
+      `/api/admin/parent-links/${encodeURIComponent(linkId)}/revoke`,
+      { method: 'PATCH', token, body }
+    ),
+
+  // Resumable CSV/XLSX roster imports
+  listImportJobs: (token: string, schoolId?: string, limit = 25) =>
+    apiRequest<{ imports: StudentImportJobSummary[] }>(
+      `/api/admin/students/imports${buildQuery({ schoolId, limit })}`,
+      { token }
+    ),
+
+  getImportJob: (token: string, importId: string, schoolId?: string) =>
+    apiRequest<{ importJob: StudentImportJobSummary }>(
+      `/api/admin/students/imports/${encodeURIComponent(importId)}${buildQuery({ schoolId })}`,
+      { token }
+    ),
 
   validateStudentImport: (
     token: string,
@@ -225,16 +631,37 @@ export const authApi = {
 
   commitStudentImport: (
     token: string,
-    body: { schoolId: string; academicYear: string; fileName: string; fileBase64: string }
+    body: {
+      schoolId: string;
+      academicYear: string;
+      fileName: string;
+      fileBase64: string;
+      importId?: string;
+    }
   ) =>
     apiRequest<StudentImportCommitResult>('/api/admin/students/import/commit', {
       token,
       body,
     }),
 
-  listAuditLogs: (token: string, schoolId: string) =>
-    apiRequest<{ logs: AuditLogEntry[] }>(
-      `/api/admin/audit-logs?schoolId=${encodeURIComponent(schoolId)}`,
+  resumeStudentImport: (
+    token: string,
+    importId: string,
+    body: { schoolId: string; academicYear: string; fileName: string; fileBase64: string }
+  ) =>
+    apiRequest<StudentImportCommitResult>(
+      `/api/admin/students/import/${encodeURIComponent(importId)}/resume`,
+      { token, body }
+    ),
+
+  // Audit logs (paginated + filterable)
+  listAuditLogs: (
+    token: string,
+    schoolId: string,
+    params: { entityType?: AuditLogEntry['entityType']; limit?: number; cursor?: string } = {}
+  ) =>
+    apiRequest<{ logs: AuditLogEntry[] } & PaginatedResponse>(
+      `/api/admin/audit-logs${buildQuery({ schoolId, ...params })}`,
       { token }
     ),
 };

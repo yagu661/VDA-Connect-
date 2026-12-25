@@ -29,22 +29,34 @@ import {
   type CompleteParentRegistrationInput,
   type CompleteParentRegistrationOutput,
   type CompletePasswordResetInput,
+  type CreateAcademicYearInput,
   type CreateStaffAccountInput,
+  type CreateStudentAtomicInput,
   type ExistingAdmissionLockSummary,
   type FailedLoginRecord,
   type ImportJobFailureDetails,
   type LinkParentToStudentInput,
   type PageResult,
   type ParentChildLinkRecord,
+  type ReassignStudentsClassInput,
   type ResetStudentPasswordInput,
   type ResetStudentPasswordOutput,
+  type RevokeParentLinkInput,
   type StaffPageQuery,
+  type StudentHistoryPageQuery,
+  type StudentLifecycleTransitionInput,
   type StudentPageQuery,
+  type UpdateAcademicYearInput,
+  type UpdateSchoolProfileInput,
   type UpdateStaffAccountInput,
+  type UpdateStudentOfficialInput,
+  type UpsertTeacherAssignmentsInput,
 } from './authRepository';
 import {
   DEMO_SECONDARY_SCHOOL_ID,
   DEMO_SYNTHETIC_PARENT_MOBILE,
+  type StoredAcademicYear,
+  type StoredClassSection,
   type StoredImportBatch,
   type StoredImportChunk,
   type StoredOtpChallenge,
@@ -52,6 +64,9 @@ import {
   type StoredSchoolRecord,
   type StoredSessionRecord,
   type StoredStudentAdmission,
+  type StoredStudentHistoryEvent,
+  type StoredSubject,
+  type StoredTeacherAssignment,
   type StoredUserAccount,
 } from './authStore';
 
@@ -156,6 +171,28 @@ export class FirestoreAuthRepository implements AuthRepository {
 
   private bootstrapLockRef(schoolId: string) {
     return this.schoolRef(schoolId).collection('bootstrapLock').doc('initial');
+  }
+
+  private academicYearRef(schoolId: string, yearId: string) {
+    return this.schoolRef(schoolId).collection('academicYears').doc(yearId);
+  }
+
+  private classRef(schoolId: string, classId: string) {
+    return this.schoolRef(schoolId).collection('classes').doc(classId);
+  }
+
+  private subjectRef(schoolId: string, subjectId: string) {
+    return this.schoolRef(schoolId).collection('subjects').doc(subjectId);
+  }
+
+  private teacherAssignmentRef(schoolId: string, teacherUid: string, classId: string) {
+    return this.schoolRef(schoolId)
+      .collection('teacherAssignments')
+      .doc(`${teacherUid}_${classId}`);
+  }
+
+  private studentHistoryRef(schoolId: string, eventId: string) {
+    return this.schoolRef(schoolId).collection('studentHistory').doc(eventId);
   }
 
   private auditLogRef(schoolId: string, logId: string) {
@@ -414,6 +451,9 @@ export class FirestoreAuthRepository implements AuthRepository {
     if (query.isActive !== undefined) {
       ref = ref.where('isActive', '==', query.isActive);
     }
+    if (query.accountStatus) {
+      ref = ref.where('accountStatus', '==', query.accountStatus);
+    }
     ref = ref.orderBy('createdAtIso', 'desc');
 
     if (query.cursor) {
@@ -554,17 +594,38 @@ export class FirestoreAuthRepository implements AuthRepository {
 
       const prevRole = target.role;
       const prevActive = target.isActive;
+      const prevStatus = target.accountStatus ?? (prevActive ? 'active' : 'deactivated');
       const updated: StoredUserAccount = { ...target };
 
       if (input.patch.role !== undefined) updated.role = input.patch.role;
-      if (input.patch.isActive !== undefined) updated.isActive = input.patch.isActive;
+      if (input.patch.accountStatus !== undefined) {
+        updated.accountStatus = input.patch.accountStatus;
+        updated.isActive = input.patch.accountStatus === 'active';
+        if (input.patch.statusReason !== undefined) updated.statusReason = input.patch.statusReason;
+        if (input.patch.accountStatus === 'suspended') {
+          updated.suspendedAtIso = input.nowIso;
+        } else if (input.patch.accountStatus === 'deactivated') {
+          updated.deactivatedAtIso = input.nowIso;
+        } else {
+          updated.statusReason = undefined;
+        }
+      } else if (input.patch.isActive !== undefined) {
+        updated.isActive = input.patch.isActive;
+        updated.accountStatus = input.patch.isActive ? 'active' : 'deactivated';
+        if (input.patch.statusReason !== undefined) updated.statusReason = input.patch.statusReason;
+      }
       if (input.patch.displayName !== undefined) {
         updated.displayName = input.patch.displayName;
         updated.firstName = input.patch.firstName ?? deriveFirstName(input.patch.displayName);
       }
       if (input.patch.department !== undefined) updated.department = input.patch.department;
+      if (input.patch.employeeCode !== undefined) updated.employeeCode = input.patch.employeeCode;
+      if (input.patch.qualification !== undefined) updated.qualification = input.patch.qualification;
+      if (input.patch.contactMasked !== undefined) updated.contactMasked = input.patch.contactMasked;
 
-      const shouldRevoke = prevRole !== updated.role || prevActive !== updated.isActive;
+      const nextStatus = updated.accountStatus ?? (updated.isActive ? 'active' : 'deactivated');
+      const shouldRevoke =
+        prevRole !== updated.role || prevActive !== updated.isActive || prevStatus !== nextStatus;
       if (shouldRevoke) {
         updated.tokenVersion += 1;
       }
@@ -584,14 +645,14 @@ export class FirestoreAuthRepository implements AuthRepository {
           actorRole: input.actorRole,
           actorName: input.actorName,
           action:
-            prevActive && !updated.isActive
-              ? 'Deactivated staff account'
+            prevStatus !== nextStatus
+              ? `Changed staff status to ${nextStatus}`
               : prevRole !== updated.role
               ? 'Updated staff role'
               : 'Updated staff account',
-          entityType: prevActive !== updated.isActive ? 'account_status' : 'role',
+          entityType: prevStatus !== nextStatus ? 'account_status' : 'role',
           timestampLabel: input.auditTimestampLabel,
-          summary: `${updated.displayName} (${updated.email || updated.uid}): role ${prevRole} → ${updated.role}, active ${prevActive} → ${updated.isActive}.`,
+          summary: `${updated.displayName} (${updated.email || updated.uid}): role ${prevRole} → ${updated.role}, status ${prevStatus} → ${nextStatus}${input.patch.statusReason ? ` (reason: ${input.patch.statusReason})` : ''}.`,
           createdAtMs: input.nowMs,
         })
       );
@@ -643,6 +704,9 @@ export class FirestoreAuthRepository implements AuthRepository {
 
     if (query.academicYear) {
       ref = ref.where('academicYear', '==', query.academicYear);
+    }
+    if (query.enrollmentStatus) {
+      ref = ref.where('enrollmentStatus', '==', query.enrollmentStatus);
     }
     if (query.classId) {
       ref = ref.where('classId', '==', query.classId);
@@ -834,6 +898,29 @@ export class FirestoreAuthRepository implements AuthRepository {
         approvedAt: input.nowIso.slice(0, 10),
       };
       tx.set(this.parentChildLinkRef(input.schoolId, input.parentUid, input.studentId), record);
+      if (input.historyEventId) {
+        tx.set(
+          this.studentHistoryRef(input.schoolId, input.historyEventId),
+          stripUndefined({
+            id: input.historyEventId,
+            schoolId: input.schoolId,
+            studentId: student.studentId,
+            eventType: 'parent_linked',
+            reason: `Verified parent linked (${input.relationship})`,
+            changedFields: ['parentChildLinks'],
+            after: {
+              parentUid: input.parentUid,
+              relationship: input.relationship,
+              verificationStatus: 'school_approved',
+            },
+            actorUid: input.actorUid ?? 'admin',
+            actorRole: input.actorRole,
+            actorName: input.actorName,
+            createdAtIso: input.nowIso,
+            createdAtMs: input.nowMs,
+          })
+        );
+      }
       tx.set(
         this.auditLogRef(input.schoolId, input.auditLogId),
         stripUndefined({
@@ -1925,6 +2012,16 @@ export class FirestoreAuthRepository implements AuthRepository {
         };
       }
 
+      const enrollmentStatus = student.enrollmentStatus ?? 'active';
+      if (enrollmentStatus === 'transferred' || enrollmentStatus === 'withdrawn') {
+        return {
+          ok: false as const,
+          code: 'STUDENT_INACTIVE',
+          statusCode: 409,
+          message: `Credentials cannot be issued or reset while student status is "${enrollmentStatus}". Contact the school office.`,
+        };
+      }
+
       const existingUserSnap = student.userId
         ? await tx.get(this.userRef(student.schoolId, student.userId))
         : null;
@@ -1996,6 +2093,7 @@ export class FirestoreAuthRepository implements AuthRepository {
       });
 
       const prevMeta = metaSnap.exists ? (metaSnap.data() as StudentCredentialMeta) : null;
+      const isFirstIssuance = !prevMeta?.initialCredentialIssued && (prevMeta?.resetCount ?? 0) === 0;
       const meta: StudentCredentialMeta = {
         studentId: student.studentId,
         schoolId: student.schoolId,
@@ -2003,6 +2101,7 @@ export class FirestoreAuthRepository implements AuthRepository {
         passwordHashAlgorithm: 'scrypt',
         studentCanChangePassword: false,
         parentManagedOnly: true,
+        initialCredentialIssued: true,
         resetCount: (prevMeta?.resetCount ?? 0) + 1,
         lastResetAtIso: input.nowIso,
         lastResetByUid: input.actorUid,
@@ -2011,13 +2110,34 @@ export class FirestoreAuthRepository implements AuthRepository {
       tx.set(metaRef, stripUndefined({ ...meta }));
 
       tx.set(
+        this.studentHistoryRef(input.actorSchoolId, `hst-${input.auditLogId}`),
+        stripUndefined({
+          id: `hst-${input.auditLogId}`,
+          schoolId: input.actorSchoolId,
+          studentId: student.studentId,
+          eventType: isFirstIssuance ? 'credential_issued' : 'credential_reset',
+          reason: isFirstIssuance
+            ? 'Initial one-time student password issued by verified parent'
+            : 'Student password reset by verified parent; prior sessions revoked',
+          changedFields: ['credentialMeta'],
+          actorUid: input.actorUid,
+          actorRole: input.actorRole,
+          actorName: input.actorName,
+          createdAtIso: input.nowIso,
+          createdAtMs: input.nowMs,
+        })
+      );
+
+      tx.set(
         this.auditLogRef(input.actorSchoolId, input.auditLogId),
         stripUndefined({
           id: input.auditLogId,
           schoolId: input.actorSchoolId,
           actorRole: input.actorRole,
           actorName: input.actorName,
-          action: 'Reset linked student password',
+          action: isFirstIssuance
+            ? 'Issued initial student password'
+            : 'Reset linked student password',
           entityType: 'credential_reset',
           timestampLabel: input.auditTimestampLabel,
           summary: `Generated a new one-time password for student ${student.admissionCode} (${student.username}); prior sessions revoked.`,
@@ -2312,6 +2432,7 @@ export class FirestoreAuthRepository implements AuthRepository {
           sectionName: stu.sectionName,
           rollNumber: stu.rollNumber,
           academicYear: '2026-27',
+          enrollmentStatus: 'active',
           parentMobileBlindIndex: demoMobileHash,
           parentMobileMasked: demoMobileMasked,
           parentName: 'Debashish Sen (Synthetic Demo)',
@@ -2371,7 +2492,7 @@ export class FirestoreAuthRepository implements AuthRepository {
         schoolId: DEMO_SECONDARY_SCHOOL_ID,
         admissionCode: 'NSA-2026-0011',
         admissionCodeLower: 'nsa-2026-0011',
-        username: 'riya.das.0011',
+        username: 'vda-x9t427',
         displayName: 'Riya Das (Demo)',
         displayNameLower: 'riya das (demo)',
         firstName: 'Riya',
@@ -2447,5 +2568,1137 @@ export class FirestoreAuthRepository implements AuthRepository {
         },
       });
     }
+  }
+
+  // --- Phase 2C: School Profile, Academic Years, Classes (hotspot-free count()), Subjects ---
+
+  async updateSchoolProfileAtomic(
+    input: UpdateSchoolProfileInput
+  ): Promise<AtomicOutcome<StoredSchoolRecord>> {
+    return this.db.runTransaction(async (tx) => {
+      const ref = this.schoolRef(input.schoolId);
+      const snap = await tx.get(ref);
+      if (!snap.exists) {
+        return {
+          ok: false,
+          code: 'SCHOOL_NOT_FOUND',
+          statusCode: 404,
+          message: 'School record was not found.',
+        };
+      }
+      const updated: StoredSchoolRecord = {
+        ...(snap.data() as StoredSchoolRecord),
+        ...input.patch,
+        updatedAtIso: input.nowIso,
+        updatedByUid: input.actorUid,
+      };
+      tx.set(ref, stripUndefined({ ...updated }));
+      tx.set(
+        this.auditLogRef(input.schoolId, input.auditLogId),
+        stripUndefined({
+          id: input.auditLogId,
+          schoolId: input.schoolId,
+          actorRole: input.actorRole,
+          actorName: input.actorName,
+          action: 'Updated school profile & settings',
+          entityType: 'school_settings',
+          timestampLabel: input.auditTimestampLabel,
+          summary: `Updated school settings fields: ${Object.keys(input.patch).join(', ')}.`,
+          createdAtMs: input.nowMs,
+        })
+      );
+      return { ok: true, value: updated };
+    });
+  }
+
+  async listAcademicYears(schoolId: string): Promise<StoredAcademicYear[]> {
+    const snap = await this.schoolRef(schoolId)
+      .collection('academicYears')
+      .orderBy('label', 'desc')
+      .limit(50)
+      .get();
+    return snap.docs.map((d) => d.data() as StoredAcademicYear);
+  }
+
+  async getAcademicYear(schoolId: string, yearId: string): Promise<StoredAcademicYear | null> {
+    const snap = await this.academicYearRef(schoolId, yearId).get();
+    return snap.exists ? (snap.data() as StoredAcademicYear) : null;
+  }
+
+  async createAcademicYearAtomic(
+    input: CreateAcademicYearInput
+  ): Promise<AtomicOutcome<StoredAcademicYear>> {
+    return this.db.runTransaction(async (tx) => {
+      const dupSnap = await tx.get(
+        this.schoolRef(input.year.schoolId)
+          .collection('academicYears')
+          .where('label', '==', input.year.label)
+          .limit(1)
+      );
+      if (!dupSnap.empty) {
+        return {
+          ok: false,
+          code: 'DUPLICATE_ACADEMIC_YEAR',
+          statusCode: 409,
+          message: `Academic year ${input.year.label} already exists for this school.`,
+        };
+      }
+      tx.set(
+        this.academicYearRef(input.year.schoolId, input.year.id),
+        stripUndefined({ ...input.year })
+      );
+      tx.set(
+        this.auditLogRef(input.year.schoolId, input.auditLogId),
+        stripUndefined({
+          id: input.auditLogId,
+          schoolId: input.year.schoolId,
+          actorRole: input.actorRole,
+          actorName: input.actorName,
+          action: 'Created academic year',
+          entityType: 'academic_year',
+          timestampLabel: input.auditTimestampLabel,
+          summary: `Created academic year ${input.year.label} (${input.year.startDateIso} to ${input.year.endDateIso}).`,
+          createdAtMs: input.nowMs,
+        })
+      );
+      return { ok: true, value: input.year };
+    });
+  }
+
+  async updateAcademicYearAtomic(
+    input: UpdateAcademicYearInput
+  ): Promise<AtomicOutcome<StoredAcademicYear>> {
+    return this.db.runTransaction(async (tx) => {
+      const ref = this.academicYearRef(input.schoolId, input.yearId);
+      const [snap, activeSnap, schoolSnap] = await Promise.all([
+        tx.get(ref),
+        input.patch.status === 'active'
+          ? tx.get(
+              this.schoolRef(input.schoolId)
+                .collection('academicYears')
+                .where('status', '==', 'active')
+                .limit(10)
+            )
+          : Promise.resolve(null),
+        input.patch.status === 'active' ? tx.get(this.schoolRef(input.schoolId)) : Promise.resolve(null),
+      ]);
+      if (!snap.exists) {
+        return {
+          ok: false,
+          code: 'ACADEMIC_YEAR_NOT_FOUND',
+          statusCode: 404,
+          message: 'Academic year was not found.',
+        };
+      }
+      const existing = snap.data() as StoredAcademicYear;
+      if (existing.status === 'archived') {
+        return {
+          ok: false,
+          code: 'ACADEMIC_YEAR_ARCHIVED',
+          statusCode: 409,
+          message: 'Archived academic years are read-only and cannot be modified.',
+        };
+      }
+      const next: StoredAcademicYear = {
+        ...existing,
+        ...input.patch,
+        isDefault:
+          input.patch.status === 'active'
+            ? true
+            : input.patch.status === 'archived'
+            ? false
+            : existing.isDefault,
+        updatedAtIso: input.nowIso,
+        updatedByUid: input.actorUid,
+      };
+      if (activeSnap) {
+        for (const doc of activeSnap.docs) {
+          if (doc.id !== input.yearId) {
+            const yr = doc.data() as StoredAcademicYear;
+            tx.set(
+              doc.ref,
+              stripUndefined({
+                ...yr,
+                status: 'archived',
+                isDefault: false,
+                updatedAtIso: input.nowIso,
+                updatedByUid: input.actorUid,
+              })
+            );
+          }
+        }
+      }
+      if (schoolSnap && schoolSnap.exists) {
+        const s = schoolSnap.data() as StoredSchoolRecord;
+        tx.set(
+          this.schoolRef(input.schoolId),
+          stripUndefined({
+            ...s,
+            academicYear: next.label,
+            activeAcademicYearId: next.id,
+            updatedAtIso: input.nowIso,
+            updatedByUid: input.actorUid,
+          })
+        );
+      }
+      tx.set(ref, stripUndefined({ ...next }));
+      tx.set(
+        this.auditLogRef(input.schoolId, input.auditLogId),
+        stripUndefined({
+          id: input.auditLogId,
+          schoolId: input.schoolId,
+          actorRole: input.actorRole,
+          actorName: input.actorName,
+          action:
+            input.patch.status === 'active'
+              ? `Activated academic year ${next.label}`
+              : input.patch.status === 'archived'
+              ? `Archived academic year ${next.label}`
+              : `Updated academic year ${next.label}`,
+          entityType: 'academic_year',
+          timestampLabel: input.auditTimestampLabel,
+          summary: `Academic year ${next.label} status is now ${next.status}.`,
+          createdAtMs: input.nowMs,
+        })
+      );
+      return { ok: true, value: next };
+    });
+  }
+
+  async listClasses(schoolId: string, academicYearId?: string): Promise<StoredClassSection[]> {
+    let q: FirebaseFirestore.Query = this.schoolRef(schoolId).collection('classes');
+    if (academicYearId) {
+      q = q.where('academicYearId', '==', academicYearId);
+    }
+    const snap = await q.limit(200).get();
+    return snap.docs
+      .map((d) => d.data() as StoredClassSection)
+      .sort((a, b) => a.displayName.localeCompare(b.displayName));
+  }
+
+  async getClass(schoolId: string, classId: string): Promise<StoredClassSection | null> {
+    const snap = await this.classRef(schoolId, classId).get();
+    return snap.exists ? (snap.data() as StoredClassSection) : null;
+  }
+
+  async saveClassAtomic(
+    schoolId: string,
+    cls: StoredClassSection,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<StoredClassSection>> {
+    await this.db.runTransaction(async (tx) => {
+      tx.set(this.classRef(schoolId, cls.id), stripUndefined({ ...cls }));
+      tx.set(
+        this.auditLogRef(schoolId, audit.id),
+        stripUndefined({ ...audit, createdAtMs: audit.createdAtMs ?? Date.now() })
+      );
+    });
+    return { ok: true, value: cls };
+  }
+
+  /**
+   * Hotspot-free exact active headcount via Firestore server-side count() aggregation
+   * backed by composite index (academicYear, enrollmentStatus, classId, sectionName).
+   */
+  async countActiveStudentsInClass(params: {
+    schoolId: string;
+    academicYear: string;
+    classId: string;
+    sectionName: string;
+  }): Promise<number> {
+    const agg = await this.schoolRef(params.schoolId)
+      .collection('students')
+      .where('academicYear', '==', params.academicYear)
+      .where('enrollmentStatus', '==', 'active')
+      .where('classId', '==', params.classId)
+      .where('sectionName', '==', params.sectionName)
+      .count()
+      .get();
+    return agg.data().count;
+  }
+
+  async listSubjects(schoolId: string): Promise<StoredSubject[]> {
+    const snap = await this.schoolRef(schoolId).collection('subjects').limit(200).get();
+    return snap.docs
+      .map((d) => d.data() as StoredSubject)
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async getSubject(schoolId: string, subjectId: string): Promise<StoredSubject | null> {
+    const snap = await this.subjectRef(schoolId, subjectId).get();
+    return snap.exists ? (snap.data() as StoredSubject) : null;
+  }
+
+  async saveSubjectAtomic(
+    schoolId: string,
+    subject: StoredSubject,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<StoredSubject>> {
+    return this.db.runTransaction(async (tx) => {
+      const dupSnap = await tx.get(
+        this.schoolRef(schoolId)
+          .collection('subjects')
+          .where('code', '==', subject.code)
+          .limit(2)
+      );
+      if (dupSnap.docs.some((d) => d.id !== subject.id)) {
+        return {
+          ok: false,
+          code: 'DUPLICATE_SUBJECT_CODE',
+          statusCode: 409,
+          message: `Subject code "${subject.code}" already exists in this school.`,
+        };
+      }
+      tx.set(this.subjectRef(schoolId, subject.id), stripUndefined({ ...subject }));
+      tx.set(
+        this.auditLogRef(schoolId, audit.id),
+        stripUndefined({ ...audit, createdAtMs: audit.createdAtMs ?? Date.now() })
+      );
+      return { ok: true, value: subject };
+    });
+  }
+
+  // --- Phase 2C: Teacher Assignments ---
+
+  async listTeacherAssignments(
+    schoolId: string,
+    teacherUid: string
+  ): Promise<StoredTeacherAssignment[]> {
+    const snap = await this.schoolRef(schoolId)
+      .collection('teacherAssignments')
+      .where('teacherUid', '==', teacherUid)
+      .limit(50)
+      .get();
+    return snap.docs
+      .map((d) => d.data() as StoredTeacherAssignment)
+      .sort((a, b) => a.classId.localeCompare(b.classId));
+  }
+
+  async replaceTeacherAssignmentsAtomic(
+    input: UpsertTeacherAssignmentsInput
+  ): Promise<AtomicOutcome<StoredTeacherAssignment[]>> {
+    return this.db.runTransaction(async (tx) => {
+      const [teacherSnap, existingSnap] = await Promise.all([
+        tx.get(this.userRef(input.schoolId, input.teacherUid)),
+        tx.get(
+          this.schoolRef(input.schoolId)
+            .collection('teacherAssignments')
+            .where('teacherUid', '==', input.teacherUid)
+            .limit(50)
+        ),
+      ]);
+      if (!teacherSnap.exists) {
+        return {
+          ok: false,
+          code: 'TEACHER_NOT_FOUND',
+          statusCode: 404,
+          message: 'Active teacher account not found in this school.',
+        };
+      }
+      const teacher = teacherSnap.data() as StoredUserAccount;
+      if (teacher.schoolId !== input.schoolId || teacher.role !== 'teacher') {
+        return {
+          ok: false,
+          code: 'TEACHER_NOT_FOUND',
+          statusCode: 404,
+          message: 'Active teacher account not found in this school.',
+        };
+      }
+
+      const incomingIds = new Set(input.assignments.map((a) => `${input.teacherUid}_${a.classId}`));
+      for (const doc of existingSnap.docs) {
+        if (!incomingIds.has(doc.id)) {
+          const prev = doc.data() as StoredTeacherAssignment;
+          tx.set(
+            doc.ref,
+            stripUndefined({
+              ...prev,
+              isActive: false,
+              updatedAtIso: input.nowIso,
+              updatedByUid: input.actorUid,
+            })
+          );
+        }
+      }
+
+      const saved: StoredTeacherAssignment[] = [];
+      for (const a of input.assignments) {
+        const id = `${input.teacherUid}_${a.classId}`;
+        const record: StoredTeacherAssignment = {
+          ...a,
+          id,
+          schoolId: input.schoolId,
+          teacherUid: input.teacherUid,
+          subjectIds: [...a.subjectIds],
+          updatedAtIso: input.nowIso,
+          updatedByUid: input.actorUid,
+        };
+        tx.set(
+          this.teacherAssignmentRef(input.schoolId, input.teacherUid, a.classId),
+          stripUndefined({ ...record })
+        );
+        saved.push(record);
+      }
+
+      tx.set(
+        this.auditLogRef(input.schoolId, input.auditLogId),
+        stripUndefined({
+          id: input.auditLogId,
+          schoolId: input.schoolId,
+          actorRole: input.actorRole,
+          actorName: input.actorName,
+          action: 'Updated teacher class assignments',
+          entityType: 'teacher_assignment',
+          timestampLabel: input.auditTimestampLabel,
+          summary: `Updated ${saved.filter((x) => x.isActive).length} active assignment(s) for ${teacher.displayName}.`,
+          createdAtMs: input.nowMs,
+        })
+      );
+      return { ok: true, value: saved };
+    });
+  }
+
+  // --- Phase 2C: Official Student Create, Audited Corrections (with atomic lock swaps), Lifecycle ---
+
+  async createStudentAtomic(
+    input: CreateStudentAtomicInput
+  ): Promise<AtomicOutcome<StoredStudentAdmission>> {
+    const schoolId = input.admission.schoolId;
+    const codeLower = input.admission.admissionCode.toLowerCase();
+    const userLower = input.admission.username.toLowerCase();
+
+    return this.db.runTransaction(async (tx) => {
+      const codeLockRef = this.admissionCodeLockRef(schoolId, codeLower);
+      const userLockRef = this.studentUsernameLockRef(schoolId, userLower);
+      const mobileIdxRef = this.admissionMobileIndexRef(
+        schoolId,
+        input.admission.parentMobileBlindIndex
+      );
+
+      const [codeLockSnap, userLockSnap, mobileIdxSnap] = await Promise.all([
+        tx.get(codeLockRef),
+        tx.get(userLockRef),
+        tx.get(mobileIdxRef),
+      ]);
+
+      if (codeLockSnap.exists) {
+        return {
+          ok: false,
+          code: 'DUPLICATE_ADMISSION_CODE',
+          statusCode: 409,
+          message: `Admission code "${input.admission.admissionCode}" already exists in this school.`,
+        };
+      }
+      if (userLockSnap.exists) {
+        return {
+          ok: false,
+          code: 'DUPLICATE_USERNAME',
+          statusCode: 409,
+          message: `Student username "${input.admission.username}" is already assigned in this school.`,
+        };
+      }
+
+      const studentUser: StoredUserAccount = {
+        uid: input.provisionUserUid,
+        schoolId,
+        role: 'student',
+        displayName: input.admission.displayName,
+        firstName: input.admission.firstName,
+        username: userLower,
+        passwordHash: input.provisionPasswordHash,
+        isActive: true,
+        tokenVersion: 1,
+        isSyntheticDemo: input.admission.isSyntheticDemo,
+        studentId: input.admission.studentId,
+        createdAtIso: input.nowIso,
+        updatedAtIso: input.nowIso,
+      };
+      const admissionRecord: StoredStudentAdmission = {
+        ...input.admission,
+        userId: studentUser.uid,
+        admissionCodeLower: codeLower,
+        displayNameLower: input.admission.displayName.toLowerCase(),
+        username: userLower,
+        enrollmentStatus: 'active',
+        updatedAtIso: input.nowIso,
+        updatedByUid: input.actorUid,
+      };
+
+      const existingIds = mobileIdxSnap.exists
+        ? Array.isArray((mobileIdxSnap.data() as { studentIds?: string[] }).studentIds)
+          ? [...(mobileIdxSnap.data() as { studentIds: string[] }).studentIds]
+          : []
+        : [];
+      if (!existingIds.includes(admissionRecord.studentId)) {
+        existingIds.push(admissionRecord.studentId);
+      }
+
+      tx.set(codeLockRef, {
+        schoolId,
+        studentId: admissionRecord.studentId,
+        parentMobileBlindIndex: admissionRecord.parentMobileBlindIndex,
+        createdAtIso: input.nowIso,
+      });
+      tx.set(userLockRef, {
+        schoolId,
+        studentId: admissionRecord.studentId,
+        userId: studentUser.uid,
+        createdAtIso: input.nowIso,
+      });
+      tx.set(mobileIdxRef, {
+        schoolId,
+        mobileBlindIndex: admissionRecord.parentMobileBlindIndex,
+        studentIds: existingIds,
+        updatedAtIso: input.nowIso,
+      });
+      tx.set(this.userRef(schoolId, studentUser.uid), stripUndefined({ ...studentUser }));
+      tx.set(this.userDirectoryRef(studentUser.uid), {
+        schoolId,
+        role: 'student',
+        updatedAtMs: input.nowMs,
+      });
+      tx.set(
+        this.studentRef(schoolId, admissionRecord.studentId),
+        stripUndefined({ ...admissionRecord })
+      );
+      tx.set(
+        this.studentMetaRef(schoolId, admissionRecord.studentId),
+        stripUndefined({
+          studentId: admissionRecord.studentId,
+          schoolId,
+          username: userLower,
+          passwordHashAlgorithm: 'scrypt',
+          studentCanChangePassword: false,
+          parentManagedOnly: true,
+          initialCredentialIssued: false,
+          resetCount: 0,
+          updatedAtIso: input.nowIso,
+        })
+      );
+      tx.set(
+        this.studentHistoryRef(schoolId, input.historyEventId),
+        stripUndefined({
+          id: input.historyEventId,
+          schoolId,
+          studentId: admissionRecord.studentId,
+          eventType: 'created',
+          reason: 'Created official student admission record',
+          changedFields: [
+            'admissionCode',
+            'displayName',
+            'classId',
+            'sectionName',
+            'rollNumber',
+            'academicYear',
+          ],
+          after: {
+            admissionCode: admissionRecord.admissionCode,
+            displayName: admissionRecord.displayName,
+            className: admissionRecord.className,
+            sectionName: admissionRecord.sectionName,
+            rollNumber: admissionRecord.rollNumber,
+            academicYear: admissionRecord.academicYear,
+            enrollmentStatus: 'active',
+          },
+          actorUid: input.actorUid,
+          actorRole: input.actorRole,
+          actorName: input.actorName,
+          createdAtIso: input.nowIso,
+          createdAtMs: input.nowMs,
+        })
+      );
+      tx.set(
+        this.auditLogRef(schoolId, input.auditLogId),
+        stripUndefined({
+          id: input.auditLogId,
+          schoolId,
+          actorRole: input.actorRole,
+          actorName: input.actorName,
+          action: 'Created official student record',
+          entityType: 'student_profile',
+          timestampLabel: input.auditTimestampLabel,
+          summary: `Created student ${admissionRecord.displayName} (${admissionRecord.admissionCode}) in ${admissionRecord.className} - ${admissionRecord.sectionName}.`,
+          createdAtMs: input.nowMs,
+        })
+      );
+
+      return { ok: true, value: admissionRecord };
+    });
+  }
+
+  async updateStudentOfficialAtomic(
+    input: UpdateStudentOfficialInput
+  ): Promise<AtomicOutcome<{ student: StoredStudentAdmission; historyEvent: StoredStudentHistoryEvent }>> {
+    return this.db.runTransaction(async (tx) => {
+      const studentRef = this.studentRef(input.schoolId, input.studentId);
+      const [studentSnap, idemSnap] = await Promise.all([
+        tx.get(studentRef),
+        input.idempotencyKey
+          ? tx.get(
+              this.schoolRef(input.schoolId)
+                .collection('studentHistory')
+                .where('studentId', '==', input.studentId)
+                .where('idempotencyKey', '==', input.idempotencyKey)
+                .limit(1)
+            )
+          : Promise.resolve(null),
+      ]);
+
+      if (!studentSnap.exists) {
+        return {
+          ok: false,
+          code: 'STUDENT_NOT_FOUND',
+          statusCode: 404,
+          message: 'Student record was not found in this school.',
+        };
+      }
+      const student = studentSnap.data() as StoredStudentAdmission;
+      if (idemSnap && !idemSnap.empty) {
+        return {
+          ok: true,
+          value: { student, historyEvent: idemSnap.docs[0].data() as StoredStudentHistoryEvent },
+        };
+      }
+
+      const oldCodeLower = (student.admissionCodeLower ?? student.admissionCode.toLowerCase());
+      const nextCodeLower = input.patch.admissionCode
+        ? input.patch.admissionCode.toLowerCase()
+        : oldCodeLower;
+      const codeChanging = nextCodeLower !== oldCodeLower;
+
+      const oldMobileIdx = student.parentMobileBlindIndex;
+      const nextMobileIdx = input.patch.parentMobileBlindIndex ?? oldMobileIdx;
+      const mobileChanging = nextMobileIdx !== oldMobileIdx;
+
+      // Read all locks, mobile index docs, and user doc BEFORE any write
+      const [
+        newCodeLockSnap,
+        oldMobileSnap,
+        newMobileSnap,
+        stuUserSnap,
+      ] = await Promise.all([
+        codeChanging
+          ? tx.get(this.admissionCodeLockRef(input.schoolId, nextCodeLower))
+          : Promise.resolve(null),
+        mobileChanging
+          ? tx.get(this.admissionMobileIndexRef(input.schoolId, oldMobileIdx))
+          : Promise.resolve(null),
+        mobileChanging
+          ? tx.get(this.admissionMobileIndexRef(input.schoolId, nextMobileIdx))
+          : Promise.resolve(null),
+        student.userId ? tx.get(this.userRef(input.schoolId, student.userId)) : Promise.resolve(null),
+      ]);
+
+      if (newCodeLockSnap?.exists) {
+        const d = newCodeLockSnap.data() as { studentId?: string };
+        if (d.studentId && d.studentId !== student.studentId) {
+          return {
+            ok: false,
+            code: 'DUPLICATE_ADMISSION_CODE',
+            statusCode: 409,
+            message: `Admission code "${input.patch.admissionCode}" is already assigned to another student.`,
+          };
+        }
+      }
+
+      const before: Record<string, string | number | boolean | null> = {};
+      const after: Record<string, string | number | boolean | null> = {};
+      const changedFields: string[] = [];
+      const safeKeys: Array<keyof typeof input.patch> = [
+        'admissionCode',
+        'displayName',
+        'classId',
+        'className',
+        'sectionName',
+        'rollNumber',
+        'academicYear',
+        'parentMobileMasked',
+        'parentName',
+        'relationship',
+        'admissionDateIso',
+      ];
+      for (const k of safeKeys) {
+        const nextVal = input.patch[k];
+        if (nextVal === undefined) continue;
+        const prevVal = (student as unknown as Record<string, unknown>)[k];
+        if (prevVal !== nextVal) {
+          changedFields.push(k);
+          before[k] = (prevVal ?? null) as string | number | boolean | null;
+          after[k] = nextVal as string | number | boolean | null;
+        }
+      }
+
+      const updated: StoredStudentAdmission = {
+        ...student,
+        ...input.patch,
+        admissionCodeLower: nextCodeLower,
+        displayNameLower: (input.patch.displayName ?? student.displayName).toLowerCase(),
+        // Student usernames (VDA-XXXXXX) are permanent and never modified after provisioning.
+        username: student.username.toLowerCase(),
+        lastCorrectionReason: input.correctionReason,
+        updatedAtIso: input.nowIso,
+        updatedByUid: input.actorUid,
+      };
+
+      // Execute atomic lock swaps and updates
+      if (codeChanging) {
+        tx.delete(this.admissionCodeLockRef(input.schoolId, oldCodeLower));
+        tx.set(this.admissionCodeLockRef(input.schoolId, nextCodeLower), {
+          schoolId: input.schoolId,
+          studentId: student.studentId,
+          parentMobileBlindIndex: nextMobileIdx,
+          createdAtIso: input.nowIso,
+        });
+      } else if (mobileChanging) {
+        tx.set(this.admissionCodeLockRef(input.schoolId, oldCodeLower), {
+          schoolId: input.schoolId,
+          studentId: student.studentId,
+          parentMobileBlindIndex: nextMobileIdx,
+          createdAtIso: input.nowIso,
+        });
+      }
+
+      if (mobileChanging) {
+        if (oldMobileSnap?.exists) {
+          const prevList = Array.isArray((oldMobileSnap.data() as { studentIds?: string[] }).studentIds)
+            ? (oldMobileSnap.data() as { studentIds: string[] }).studentIds.filter(
+                (id) => id !== student.studentId
+              )
+            : [];
+          if (prevList.length === 0) {
+            tx.delete(this.admissionMobileIndexRef(input.schoolId, oldMobileIdx));
+          } else {
+            tx.set(this.admissionMobileIndexRef(input.schoolId, oldMobileIdx), {
+              schoolId: input.schoolId,
+              mobileBlindIndex: oldMobileIdx,
+              studentIds: prevList,
+              updatedAtIso: input.nowIso,
+            });
+          }
+        }
+        const nextList = newMobileSnap?.exists &&
+          Array.isArray((newMobileSnap.data() as { studentIds?: string[] }).studentIds)
+          ? [...(newMobileSnap.data() as { studentIds: string[] }).studentIds]
+          : [];
+        if (!nextList.includes(student.studentId)) nextList.push(student.studentId);
+        tx.set(this.admissionMobileIndexRef(input.schoolId, nextMobileIdx), {
+          schoolId: input.schoolId,
+          mobileBlindIndex: nextMobileIdx,
+          studentIds: nextList,
+          updatedAtIso: input.nowIso,
+        });
+      }
+
+      tx.set(studentRef, stripUndefined({ ...updated }));
+
+      if (stuUserSnap?.exists && student.userId) {
+        const stuUser = stuUserSnap.data() as StoredUserAccount;
+        tx.set(
+          this.userRef(input.schoolId, student.userId),
+          stripUndefined({
+            ...stuUser,
+            displayName: updated.displayName,
+            firstName: updated.firstName,
+            updatedAtIso: input.nowIso,
+          })
+        );
+      }
+
+      const historyEvent: StoredStudentHistoryEvent = {
+        id: input.historyEventId,
+        schoolId: input.schoolId,
+        studentId: updated.studentId,
+        eventType: 'profile_corrected',
+        reason: input.correctionReason,
+        changedFields,
+        before,
+        after,
+        idempotencyKey: input.idempotencyKey,
+        actorUid: input.actorUid,
+        actorRole: input.actorRole,
+        actorName: input.actorName,
+        createdAtIso: input.nowIso,
+        createdAtMs: input.nowMs,
+      };
+      tx.set(this.studentHistoryRef(input.schoolId, historyEvent.id), stripUndefined({ ...historyEvent }));
+      tx.set(
+        this.auditLogRef(input.schoolId, input.auditLogId),
+        stripUndefined({
+          id: input.auditLogId,
+          schoolId: input.schoolId,
+          actorRole: input.actorRole,
+          actorName: input.actorName,
+          action: 'Corrected official student record',
+          entityType: 'student_profile',
+          timestampLabel: input.auditTimestampLabel,
+          summary: `${updated.admissionCode}: updated [${changedFields.join(', ') || 'no changes'}] — reason: ${input.correctionReason}`,
+          createdAtMs: input.nowMs,
+        })
+      );
+
+      return { ok: true, value: { student: updated, historyEvent } };
+    });
+  }
+
+  async transitionStudentLifecycleAtomic(
+    input: StudentLifecycleTransitionInput
+  ): Promise<AtomicOutcome<{ student: StoredStudentAdmission; historyEvent: StoredStudentHistoryEvent }>> {
+    const outcome = await this.db.runTransaction(async (tx) => {
+      const studentRef = this.studentRef(input.schoolId, input.studentId);
+      const [studentSnap, idemSnap] = await Promise.all([
+        tx.get(studentRef),
+        input.idempotencyKey
+          ? tx.get(
+              this.schoolRef(input.schoolId)
+                .collection('studentHistory')
+                .where('studentId', '==', input.studentId)
+                .where('idempotencyKey', '==', input.idempotencyKey)
+                .limit(1)
+            )
+          : Promise.resolve(null),
+      ]);
+
+      if (!studentSnap.exists) {
+        return {
+          ok: false as const,
+          code: 'STUDENT_NOT_FOUND',
+          statusCode: 404,
+          message: 'Student record was not found in this school.',
+        };
+      }
+      const student = studentSnap.data() as StoredStudentAdmission;
+      if (idemSnap && !idemSnap.empty) {
+        return {
+          ok: true as const,
+          value: { student, historyEvent: idemSnap.docs[0].data() as StoredStudentHistoryEvent },
+          revokeUid: null as string | null,
+        };
+      }
+
+      const stuUserSnap = student.userId
+        ? await tx.get(this.userRef(input.schoolId, student.userId))
+        : null;
+
+      const prevStatus = student.enrollmentStatus ?? 'active';
+      const nextStatus =
+        input.action === 'transfer'
+          ? 'transferred'
+          : input.action === 'withdraw'
+          ? 'withdrawn'
+          : input.action === 'graduate'
+          ? 'graduated'
+          : 'active';
+
+      const updated: StoredStudentAdmission = {
+        ...student,
+        enrollmentStatus: nextStatus,
+        exitDateIso: nextStatus === 'active' ? undefined : input.effectiveDateIso,
+        transferDestinationSchool:
+          nextStatus === 'transferred' ? input.transferDestinationSchool : undefined,
+        exitReason: nextStatus === 'active' ? undefined : input.reason,
+        lastCorrectionReason: input.reason,
+        updatedAtIso: input.nowIso,
+        updatedByUid: input.actorUid,
+      };
+      tx.set(studentRef, stripUndefined({ ...updated }));
+
+      let revokeUid: string | null = null;
+      if (stuUserSnap?.exists && student.userId) {
+        const stuUser = stuUserSnap.data() as StoredUserAccount;
+        if (nextStatus === 'transferred' || nextStatus === 'withdrawn') {
+          tx.set(
+            this.userRef(input.schoolId, student.userId),
+            stripUndefined({
+              ...stuUser,
+              isActive: false,
+              tokenVersion: stuUser.tokenVersion + 1,
+              updatedAtIso: input.nowIso,
+            })
+          );
+          revokeUid = student.userId;
+        } else if (nextStatus === 'active') {
+          tx.set(
+            this.userRef(input.schoolId, student.userId),
+            stripUndefined({ ...stuUser, isActive: true, updatedAtIso: input.nowIso })
+          );
+        }
+      }
+
+      const eventType =
+        input.action === 'transfer'
+          ? 'transferred'
+          : input.action === 'withdraw'
+          ? 'withdrawn'
+          : input.action === 'graduate'
+          ? 'graduated'
+          : 'reactivated';
+
+      const historyEvent: StoredStudentHistoryEvent = {
+        id: input.historyEventId,
+        schoolId: input.schoolId,
+        studentId: updated.studentId,
+        eventType,
+        reason: input.reason,
+        changedFields: ['enrollmentStatus'],
+        before: { enrollmentStatus: prevStatus },
+        after: {
+          enrollmentStatus: nextStatus,
+          effectiveDateIso: input.effectiveDateIso,
+          transferDestinationSchool: updated.transferDestinationSchool ?? null,
+        },
+        idempotencyKey: input.idempotencyKey,
+        actorUid: input.actorUid,
+        actorRole: input.actorRole,
+        actorName: input.actorName,
+        createdAtIso: input.nowIso,
+        createdAtMs: input.nowMs,
+      };
+      tx.set(this.studentHistoryRef(input.schoolId, historyEvent.id), stripUndefined({ ...historyEvent }));
+      tx.set(
+        this.auditLogRef(input.schoolId, input.auditLogId),
+        stripUndefined({
+          id: input.auditLogId,
+          schoolId: input.schoolId,
+          actorRole: input.actorRole,
+          actorName: input.actorName,
+          action: `Student status: ${prevStatus} → ${nextStatus}`,
+          entityType: 'student_lifecycle',
+          timestampLabel: input.auditTimestampLabel,
+          summary: `${updated.admissionCode} (${updated.displayName}) transitioned to ${nextStatus} effective ${input.effectiveDateIso}. Reason: ${input.reason}`,
+          createdAtMs: input.nowMs,
+        })
+      );
+      return { ok: true as const, value: { student: updated, historyEvent }, revokeUid };
+    });
+
+    if (outcome.ok && outcome.revokeUid) {
+      await this.deleteSessionsForUser(outcome.revokeUid, input.schoolId);
+    }
+    if (!outcome.ok) return outcome;
+    return { ok: true, value: outcome.value };
+  }
+
+  async reassignStudentsClassAtomic(
+    input: ReassignStudentsClassInput
+  ): Promise<AtomicOutcome<{ updatedCount: number; skippedAlreadyApplied: number }>> {
+    const uniqueIds = Array.from(new Set(input.studentIds));
+    return this.db.runTransaction(async (tx) => {
+      const snaps = await Promise.all(
+        uniqueIds.map((id) => tx.get(this.studentRef(input.schoolId, id)))
+      );
+      for (let i = 0; i < uniqueIds.length; i += 1) {
+        if (!snaps[i].exists) {
+          return {
+            ok: false,
+            code: 'STUDENT_NOT_FOUND',
+            statusCode: 404,
+            message: `Student record "${uniqueIds[i]}" was not found in this school.`,
+          };
+        }
+      }
+
+      let appliedSet = new Set<string>();
+      if (input.idempotencyKey) {
+        const idemSnap = await tx.get(
+          this.schoolRef(input.schoolId)
+            .collection('studentHistory')
+            .where('idempotencyKey', '==', input.idempotencyKey)
+            .limit(60)
+        );
+        appliedSet = new Set(
+          idemSnap.docs.map((d) => (d.data() as StoredStudentHistoryEvent).studentId)
+        );
+      }
+
+      let updatedCount = 0;
+      let skippedAlreadyApplied = 0;
+      for (let i = 0; i < uniqueIds.length; i += 1) {
+        const student = snaps[i].data() as StoredStudentAdmission;
+        if (appliedSet.has(student.studentId)) {
+          skippedAlreadyApplied += 1;
+          continue;
+        }
+        const before = {
+          classId: student.classId,
+          className: student.className,
+          sectionName: student.sectionName,
+          academicYear: student.academicYear,
+        };
+        const updated: StoredStudentAdmission = {
+          ...student,
+          classId: input.targetClassId,
+          className: input.targetClassName,
+          sectionName: input.targetSectionName,
+          academicYear: input.targetAcademicYear,
+          lastCorrectionReason: input.reason,
+          updatedAtIso: input.nowIso,
+          updatedByUid: input.actorUid,
+        };
+        tx.set(this.studentRef(input.schoolId, student.studentId), stripUndefined({ ...updated }));
+        const eventId = input.historyEventIdFactory(student.studentId);
+        tx.set(
+          this.studentHistoryRef(input.schoolId, eventId),
+          stripUndefined({
+            id: eventId,
+            schoolId: input.schoolId,
+            studentId: student.studentId,
+            eventType: 'class_reassigned',
+            reason: input.reason,
+            changedFields: ['classId', 'className', 'sectionName', 'academicYear'],
+            before,
+            after: {
+              classId: input.targetClassId,
+              className: input.targetClassName,
+              sectionName: input.targetSectionName,
+              academicYear: input.targetAcademicYear,
+            },
+            idempotencyKey: input.idempotencyKey,
+            actorUid: input.actorUid,
+            actorRole: input.actorRole,
+            actorName: input.actorName,
+            createdAtIso: input.nowIso,
+            createdAtMs: input.nowMs,
+          })
+        );
+        updatedCount += 1;
+      }
+
+      tx.set(
+        this.auditLogRef(input.schoolId, input.auditLogId),
+        stripUndefined({
+          id: input.auditLogId,
+          schoolId: input.schoolId,
+          actorRole: input.actorRole,
+          actorName: input.actorName,
+          action: 'Bulk reassigned student class',
+          entityType: 'student_lifecycle',
+          timestampLabel: input.auditTimestampLabel,
+          summary: `Moved ${updatedCount} student(s) to ${input.targetClassName} - ${input.targetSectionName} (${input.targetAcademicYear}); skipped ${skippedAlreadyApplied}.`,
+          createdAtMs: input.nowMs,
+        })
+      );
+      return { ok: true, value: { updatedCount, skippedAlreadyApplied } };
+    });
+  }
+
+  async listStudentHistoryPaginated(
+    query: StudentHistoryPageQuery
+  ): Promise<PageResult<StoredStudentHistoryEvent>> {
+    const pageSize = Math.min(Math.max(1, query.limit ?? DEFAULT_PAGE_SIZE), MAX_PAGE_SIZE);
+    let ref: FirebaseFirestore.Query = this.schoolRef(query.schoolId)
+      .collection('studentHistory')
+      .where('studentId', '==', query.studentId)
+      .orderBy('createdAtMs', 'desc');
+    if (query.cursor) {
+      const cursorSnap = await this.studentHistoryRef(query.schoolId, query.cursor).get();
+      if (cursorSnap.exists) ref = ref.startAfter(cursorSnap);
+    }
+    const snap = await ref.limit(pageSize + 1).get();
+    const hasMore = snap.docs.length > pageSize;
+    const docs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    return {
+      items: docs.map((d) => d.data() as StoredStudentHistoryEvent),
+      hasMore,
+      nextCursor: hasMore && docs.length > 0 ? docs[docs.length - 1].id : null,
+    };
+  }
+
+  async listAllParentsForStudent(
+    schoolId: string,
+    studentId: string
+  ): Promise<ParentChildLinkRecord[]> {
+    const snap = await this.schoolRef(schoolId)
+      .collection('parentChildLinks')
+      .where('studentId', '==', studentId)
+      .limit(20)
+      .get();
+    return snap.docs.map((d) => d.data() as ParentChildLinkRecord);
+  }
+
+  async revokeParentLinkAtomic(
+    input: RevokeParentLinkInput
+  ): Promise<AtomicOutcome<ParentChildLinkRecord>> {
+    return this.db.runTransaction(async (tx) => {
+      const ref = this.schoolRef(input.schoolId).collection('parentChildLinks').doc(input.linkId);
+      const snap = await tx.get(ref);
+      if (!snap.exists) {
+        return {
+          ok: false,
+          code: 'LINK_NOT_FOUND',
+          statusCode: 404,
+          message: 'Parent-child link was not found in this school.',
+        };
+      }
+      const link = snap.data() as ParentChildLinkRecord;
+      const updated: ParentChildLinkRecord = {
+        ...link,
+        verificationStatus: 'revoked',
+        revokedAtIso: input.nowIso,
+        revokedByUid: input.actorUid,
+        revokeReason: input.reason,
+      };
+      tx.set(ref, stripUndefined({ ...updated }));
+      tx.set(
+        this.studentHistoryRef(input.schoolId, input.historyEventId),
+        stripUndefined({
+          id: input.historyEventId,
+          schoolId: input.schoolId,
+          studentId: updated.studentId,
+          eventType: 'parent_revoked',
+          reason: input.reason,
+          changedFields: ['parentChildLinks'],
+          before: { verificationStatus: link.verificationStatus },
+          after: { verificationStatus: 'revoked', parentUid: updated.parentUid },
+          actorUid: input.actorUid,
+          actorRole: input.actorRole,
+          actorName: input.actorName,
+          createdAtIso: input.nowIso,
+          createdAtMs: input.nowMs,
+        })
+      );
+      tx.set(
+        this.auditLogRef(input.schoolId, input.auditLogId),
+        stripUndefined({
+          id: input.auditLogId,
+          schoolId: input.schoolId,
+          actorRole: input.actorRole,
+          actorName: input.actorName,
+          action: 'Revoked parent-child link',
+          entityType: 'parent_link',
+          timestampLabel: input.auditTimestampLabel,
+          summary: `Revoked link ${updated.id} — reason: ${input.reason}`,
+          createdAtMs: input.nowMs,
+        })
+      );
+      return { ok: true, value: updated };
+    });
+  }
+
+  async revokeStaffSessionsWithAudit(params: {
+    schoolId: string;
+    targetUid: string;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<{ revoked: true }>> {
+    const snap = await this.userRef(params.schoolId, params.targetUid).get();
+    if (!snap.exists) {
+      return {
+        ok: false,
+        code: 'STAFF_NOT_FOUND',
+        statusCode: 404,
+        message: 'Staff account was not found in this school.',
+      };
+    }
+    const target = snap.data() as StoredUserAccount;
+    if (target.role === 'parent' || target.role === 'student') {
+      return {
+        ok: false,
+        code: 'STAFF_NOT_FOUND',
+        statusCode: 404,
+        message: 'Staff account was not found in this school.',
+      };
+    }
+    await this.revokeAllUserSessionsAtomic(target.uid, params.schoolId);
+    await this.appendAuditLog(params.audit);
+    return { ok: true, value: { revoked: true } };
   }
 }

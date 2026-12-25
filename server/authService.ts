@@ -3,40 +3,63 @@ import {
   canAssignRole,
   canInitiateStudentPasswordReset,
   canManageAccount,
-  generateStudentUsername,
+  formatStudentUsernameForDisplay,
+  getRolePermissionMatrix,
   isSameSchoolScope,
   maskIndianMobile,
   normalizeIndianMobile,
   toIndianE164,
 } from '../packages/business-logic';
 import {
+  academicYearCreateSchema,
   academicYearSchema,
+  academicYearUpdateSchema,
   bootstrapAdminSchema,
+  classCreateSchema,
+  classUpdateSchema,
   forgotPasswordRequestSchema,
   forgotPasswordResetSchema,
   otpVerifyRequestSchema,
+  parentLinkRevokeSchema,
   parentLoginSchema,
   parentMobileLookupSchema,
   parentRegistrationCompleteSchema,
+  schoolProfileUpdateSchema,
   staffAccountCreateSchema,
   staffAccountUpdateSchema,
   staffLoginSchema,
+  studentClassReassignSchema,
+  studentCreateSchema,
   studentImportRowSchema,
+  studentLifecycleSchema,
   studentLoginSchema,
+  studentOfficialUpdateSchema,
+  subjectCreateSchema,
+  subjectUpdateSchema,
+  teacherAssignmentsUpdateSchema,
 } from '../packages/validation';
 import type {
+  AcademicYearDTO,
   AuditLogEntry,
   AuthSessionUser,
+  ClassSectionDTO,
   OneTimeStudentCredential,
   OtpChallengePurpose,
   OtpVerifyResponse,
   ParentRegistrationCompleteResponse,
   ParentRegistrationInitResponse,
+  SchoolProfileDTO,
   StaffAccountSummary,
+  StudentHistoryEventDTO,
   StudentImportCommitResult,
   StudentImportIssue,
   StudentImportJobSummary,
   StudentImportValidationReport,
+  StudentParentLinkDTO,
+  StudentSelfProfileDTO,
+  StudentSummaryDTO,
+  SubjectDTO,
+  TeacherAssignmentDTO,
 } from '../packages/types';
 import {
   computeMobileBlindIndex,
@@ -46,6 +69,7 @@ import {
   generateRandomId,
   generateSecureStudentPassword,
   generateSixDigitOtp,
+  generateVdaStudentUsername,
   hashOpaqueToken,
   hashSecret,
   isUsingEphemeralAuthSecrets,
@@ -141,11 +165,14 @@ function hasEnvAdminOverride(): boolean {
   return Boolean(pass && pass.length >= 10);
 }
 
+const CLASS_COUNT_CACHE_TTL_MS = 30 * 1000;
+
 export class AuthService {
   readonly repo: AuthRepository;
   readonly smsProvider: SmsOtpProvider;
   readonly storageBackend: AuthStorageBackend;
   private readonly now: () => number;
+  private readonly classCountCache = new Map<string, { count: number; expiresAtMs: number }>();
 
   constructor(options: AuthServiceOptions) {
     if (options.repository) {
@@ -206,7 +233,7 @@ export class AuthService {
       displayName: account.displayName,
       firstName: account.firstName,
       email: account.email,
-      username: account.username,
+      username: account.username ? formatStudentUsernameForDisplay(account.username) : undefined,
       mobileMasked: account.mobileMasked,
       isActive: account.isActive,
       isSyntheticDemo: account.isSyntheticDemo,
@@ -846,7 +873,7 @@ export class AuthService {
         className: s.className,
         sectionName: s.sectionName,
         admissionCode: s.admissionCode,
-        username: s.username,
+        username: formatStudentUsernameForDisplay(s.username),
       })),
       message:
         'Parent account created and linked to your verified children. Generate student passwords safely from your signed-in account.',
@@ -944,6 +971,19 @@ export class AuthService {
 
     const username = parsed.data.username.toLowerCase();
     const user = await this.repo.findStudentByUsername(parsed.data.schoolId, username);
+    if (user?.studentId) {
+      const stuRecord = await this.repo.getStudent(user.studentId, parsed.data.schoolId);
+      const status = stuRecord?.enrollmentStatus ?? 'active';
+      if (status === 'transferred' || status === 'withdrawn') {
+        await this.repo.recordFailedLoginAtomic(
+          `stu:${parsed.data.schoolId}:${username}`,
+          LOGIN_MAX_FAILED,
+          LOGIN_LOCKOUT_MS,
+          this.now()
+        );
+        throw new AuthServiceError(401, 'INVALID_CREDENTIALS', GENERIC_LOGIN_ERROR);
+      }
+    }
     const verified = await this.verifyPasswordWithLockout(
       `stu:${parsed.data.schoolId}:${username}`,
       user,
@@ -988,7 +1028,7 @@ export class AuthService {
     );
   }
 
-  /** Returns ONLY children linked via a school-approved parentChildLink in the same school. */
+  /** Returns ONLY children currently linked via a school-approved parentChildLink in the same school. */
   async listLinkedChildrenForParent(actor: AuthSessionUser) {
     if (actor.role !== 'parent') {
       throw new AuthServiceError(
@@ -1004,14 +1044,22 @@ export class AuthService {
         const student = await this.repo.getStudent(link.studentId, actor.schoolId);
         if (!student || student.schoolId !== actor.schoolId) return null;
         const meta = await this.repo.getStudentCredentialMeta(student.studentId, actor.schoolId);
+        const enrollmentStatus = student.enrollmentStatus ?? 'active';
+        const initialCredentialIssued = Boolean(
+          meta?.initialCredentialIssued || (meta?.resetCount ?? 0) > 0
+        );
         return {
           studentId: student.studentId,
           admissionCode: student.admissionCode,
           displayName: student.displayName,
           className: student.className,
           sectionName: student.sectionName,
-          username: student.username,
+          rollNumber: student.rollNumber,
+          academicYear: student.academicYear,
+          enrollmentStatus,
+          username: formatStudentUsernameForDisplay(student.username),
           relationship: link.relationship,
+          initialCredentialIssued,
           resetCount: meta?.resetCount ?? 0,
           lastResetAtIso: meta?.lastResetAtIso,
           studentCanChangePassword: false as const,
@@ -1020,6 +1068,42 @@ export class AuthService {
     );
 
     return items.filter((x): x is NonNullable<typeof x> => Boolean(x));
+  }
+
+  /** Read-only official self profile for an authenticated student account. */
+  async getStudentSelfProfile(actor: AuthSessionUser): Promise<StudentSelfProfileDTO> {
+    if (actor.role !== 'student' || !actor.studentId) {
+      throw new AuthServiceError(
+        403,
+        'FORBIDDEN',
+        'Only signed-in student accounts may view their student profile.'
+      );
+    }
+    const [student, school] = await Promise.all([
+      this.repo.getStudent(actor.studentId, actor.schoolId),
+      this.repo.getSchool(actor.schoolId),
+    ]);
+    if (!student || student.schoolId !== actor.schoolId) {
+      throw new AuthServiceError(404, 'STUDENT_NOT_FOUND', 'Student profile was not found.');
+    }
+    return {
+      studentId: student.studentId,
+      schoolId: student.schoolId,
+      schoolName: school?.name || actor.schoolId,
+      admissionCode: student.admissionCode,
+      username: formatStudentUsernameForDisplay(student.username),
+      displayName: student.displayName,
+      firstName: student.firstName,
+      classId: student.classId,
+      className: student.className,
+      sectionName: student.sectionName,
+      rollNumber: student.rollNumber,
+      academicYear: student.academicYear,
+      enrollmentStatus: student.enrollmentStatus ?? 'active',
+      studentCanChangePassword: false,
+      passwordPolicyNotice:
+        'Password changes and resets can only be performed by your verified parent or guardian from their signed-in account.',
+    };
   }
 
   /** Parent-only atomic student password reset revoking prior student sessions. */
@@ -1061,7 +1145,7 @@ export class AuthService {
       studentId: outcome.value.student.studentId,
       studentName: outcome.value.student.displayName,
       admissionCode: outcome.value.student.admissionCode,
-      username: outcome.value.student.username,
+      username: formatStudentUsernameForDisplay(outcome.value.student.username),
       oneTimePassword: newPassword,
       generatedAtIso: nowIso,
       studentCanChangePassword: false,
@@ -1070,21 +1154,37 @@ export class AuthService {
     };
   }
 
-  /** Admin guard enforcing school_admin / super_admin scope. */
-  private assertAdmin(actor: AuthSessionUser, targetSchoolId?: string): void {
-    if (actor.role !== 'school_admin' && actor.role !== 'super_admin') {
-      throw new AuthServiceError(403, 'FORBIDDEN', 'Administrator access is required.');
+  /**
+   * Authoritative tenant scope resolution. Never trusts client-supplied `schoolId`
+   * for non-super_admin sessions.
+   */
+  resolveAuthorizedSchoolId(actor: AuthSessionUser, requestedSchoolId?: string | null): string {
+    const trimmed = requestedSchoolId?.trim();
+    if (actor.role === 'super_admin') {
+      return trimmed || actor.schoolId;
     }
-    if (
-      targetSchoolId &&
-      actor.role !== 'super_admin' &&
-      !isSameSchoolScope(actor.schoolId, targetSchoolId)
-    ) {
+    if (trimmed && !isSameSchoolScope(actor.schoolId, trimmed)) {
       throw new AuthServiceError(
         403,
         'CROSS_SCHOOL_DENIED',
-        'You cannot access another school’s records.'
+        'You cannot access or modify another school’s records.'
       );
+    }
+    return actor.schoolId;
+  }
+
+  /** Admin guard enforcing school_admin / super_admin scope. */
+  private assertAdmin(actor: AuthSessionUser, targetSchoolId?: string): string {
+    if (actor.role !== 'school_admin' && actor.role !== 'super_admin') {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'Administrator access is required.');
+    }
+    return this.resolveAuthorizedSchoolId(actor, targetSchoolId);
+  }
+
+  private invalidateClassCountCache(schoolId: string): void {
+    const prefix = `${schoolId}:`;
+    for (const key of this.classCountCache.keys()) {
+      if (key.startsWith(prefix)) this.classCountCache.delete(key);
     }
   }
 
@@ -1098,9 +1198,49 @@ export class AuthService {
       email: u.email || '',
       employeeCode: u.employeeCode,
       department: u.department,
+      qualification: u.qualification,
+      contactMasked: u.contactMasked,
+      accountStatus: u.accountStatus ?? (u.isActive ? 'active' : 'deactivated'),
+      statusReason: u.statusReason,
       isActive: u.isActive,
       createdAtIso: u.createdAtIso,
+      updatedAtIso: u.updatedAtIso,
       isSyntheticDemo: u.isSyntheticDemo,
+    };
+  }
+
+  private toStudentSummary(
+    s: StoredStudentAdmission,
+    meta?: { initialCredentialIssued?: boolean; resetCount?: number } | null
+  ): StudentSummaryDTO {
+    return {
+      studentId: s.studentId,
+      schoolId: s.schoolId,
+      admissionCode: s.admissionCode,
+      username: formatStudentUsernameForDisplay(s.username),
+      displayName: s.displayName,
+      firstName: s.firstName,
+      classId: s.classId,
+      className: s.className,
+      sectionName: s.sectionName,
+      rollNumber: s.rollNumber,
+      academicYear: s.academicYear,
+      enrollmentStatus: s.enrollmentStatus ?? 'active',
+      parentMobileMasked: s.parentMobileMasked,
+      parentName: s.parentName,
+      relationship: s.relationship,
+      admissionDateIso: s.admissionDateIso,
+      exitDateIso: s.exitDateIso,
+      transferDestinationSchool: s.transferDestinationSchool,
+      exitReason: s.exitReason,
+      lastCorrectionReason: s.lastCorrectionReason,
+      initialCredentialIssued: meta
+        ? Boolean(meta.initialCredentialIssued || (meta.resetCount ?? 0) > 0)
+        : undefined,
+      credentialResetCount: meta?.resetCount,
+      isSyntheticDemo: s.isSyntheticDemo,
+      createdAtIso: s.createdAtIso,
+      updatedAtIso: s.updatedAtIso,
     };
   }
 
@@ -1113,8 +1253,8 @@ export class AuthService {
     actor: AuthSessionUser,
     schoolId: string
   ): Promise<StaffAccountSummary[]> {
-    this.assertAdmin(actor, schoolId);
-    const staff = await this.repo.listStaffAccounts(schoolId);
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const staff = await this.repo.listStaffAccounts(scopedSchoolId);
     return staff.map((u) => this.toStaffSummary(u));
   }
 
@@ -1122,9 +1262,10 @@ export class AuthService {
     actor: AuthSessionUser,
     query: StaffPageQuery
   ): Promise<PageResult<StaffAccountSummary>> {
-    this.assertAdmin(actor, query.schoolId);
+    const scopedSchoolId = this.assertAdmin(actor, query.schoolId);
     const page = await this.repo.listStaffAccountsPaginated({
       ...query,
+      schoolId: scopedSchoolId,
       limit: this.clampPageLimit(query.limit),
     });
     return {
@@ -1137,49 +1278,18 @@ export class AuthService {
   async listStudentsPaginated(
     actor: AuthSessionUser,
     query: StudentPageQuery
-  ): Promise<PageResult<{
-    studentId: string;
-    schoolId: string;
-    admissionCode: string;
-    username: string;
-    displayName: string;
-    firstName: string;
-    classId: string;
-    className: string;
-    sectionName: string;
-    rollNumber: number;
-    academicYear: string;
-    parentMobileMasked: string;
-    relationship: 'mother' | 'father' | 'guardian';
-    isSyntheticDemo: boolean;
-    createdAtIso: string;
-  }>> {
-    this.assertAdmin(actor, query.schoolId);
+  ): Promise<PageResult<StudentSummaryDTO>> {
+    const scopedSchoolId = this.assertAdmin(actor, query.schoolId);
     const searchField = query.searchField === 'admissionCode' ? 'admissionCode' : 'name';
     const page = await this.repo.listStudentsPaginated({
       ...query,
+      schoolId: scopedSchoolId,
       searchField,
       limit: this.clampPageLimit(query.limit),
     });
     // Strip internal blind-index hashes before returning to admin UI/API clients
     return {
-      items: page.items.map((s) => ({
-        studentId: s.studentId,
-        schoolId: s.schoolId,
-        admissionCode: s.admissionCode,
-        username: s.username,
-        displayName: s.displayName,
-        firstName: s.firstName,
-        classId: s.classId,
-        className: s.className,
-        sectionName: s.sectionName,
-        rollNumber: s.rollNumber,
-        academicYear: s.academicYear,
-        parentMobileMasked: s.parentMobileMasked,
-        relationship: s.relationship,
-        isSyntheticDemo: s.isSyntheticDemo,
-        createdAtIso: s.createdAtIso,
-      })),
+      items: page.items.map((s) => this.toStudentSummary(s)),
       nextCursor: page.nextCursor,
       hasMore: page.hasMore,
     };
@@ -1189,9 +1299,21 @@ export class AuthService {
     actor: AuthSessionUser,
     schoolId: string,
     studentId: string
-  ): Promise<ParentChildLinkRecord[]> {
-    this.assertAdmin(actor, schoolId);
-    return this.repo.listApprovedParentsForStudent(schoolId, studentId);
+  ): Promise<StudentParentLinkDTO[]> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const links = await this.repo.listAllParentsForStudent(scopedSchoolId, studentId);
+    const enriched = await Promise.all(
+      links.map(async (link) => {
+        const parent = await this.repo.getUserByUid(link.parentUid, scopedSchoolId);
+        return {
+          ...link,
+          parentDisplayName: parent?.displayName,
+          parentMobileMasked: parent?.mobileMasked,
+          parentIsActive: parent?.isActive,
+        };
+      })
+    );
+    return enriched;
   }
 
   /**
@@ -1229,8 +1351,45 @@ export class AuthService {
       parentUid,
       studentId,
       relationship,
+      actorUid: actor.uid,
       actorRole: actor.role,
       actorName: actor.displayName,
+      historyEventId: generateRandomId('hst'),
+      auditLogId: generateRandomId('aud'),
+      auditTimestampLabel: formatShortTimestamp(nowMs),
+      nowIso: new Date(nowMs).toISOString(),
+      nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return outcome.value;
+  }
+
+  async revokeParentLink(
+    actor: AuthSessionUser,
+    schoolId: string,
+    linkId: string,
+    rawInput: unknown
+  ): Promise<ParentChildLinkRecord> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = parentLinkRevokeSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Provide a reason to revoke this link.'
+      );
+    }
+    const nowMs = this.now();
+    const outcome = await this.repo.revokeParentLinkAtomic({
+      schoolId: scopedSchoolId,
+      linkId: linkId.trim(),
+      reason: parsed.data.reason,
+      actorUid: actor.uid,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      historyEventId: generateRandomId('hst'),
       auditLogId: generateRandomId('aud'),
       auditTimestampLabel: formatShortTimestamp(nowMs),
       nowIso: new Date(nowMs).toISOString(),
@@ -1255,9 +1414,18 @@ export class AuthService {
       );
     }
 
-    const { schoolId, displayName, email, role, employeeCode, department, initialPassword } =
-      parsed.data;
-    this.assertAdmin(actor, schoolId);
+    const {
+      schoolId: requestedSchoolId,
+      displayName,
+      email,
+      role,
+      employeeCode,
+      department,
+      qualification,
+      contactMobile,
+      initialPassword,
+    } = parsed.data;
+    const schoolId = this.assertAdmin(actor, requestedSchoolId);
 
     if (
       !canAssignRole({
@@ -1287,8 +1455,11 @@ export class AuthService {
       email: email.toLowerCase(),
       employeeCode: employeeCode || undefined,
       department: department || undefined,
+      qualification: qualification || undefined,
+      contactMasked: contactMobile ? maskIndianMobile(contactMobile) : undefined,
       passwordHash: hashSecret(initialPassword),
       isActive: true,
+      accountStatus: 'active',
       tokenVersion: 1,
       isSyntheticDemo: Boolean(school?.isDemoInstance),
       createdAtIso: nowIso,
@@ -1314,20 +1485,7 @@ export class AuthService {
       throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
     }
 
-    const saved = outcome.value;
-    return {
-      uid: saved.uid,
-      schoolId: saved.schoolId,
-      role: saved.role,
-      displayName: saved.displayName,
-      firstName: saved.firstName,
-      email: saved.email || '',
-      employeeCode: saved.employeeCode,
-      department: saved.department,
-      isActive: saved.isActive,
-      createdAtIso: saved.createdAtIso,
-      isSyntheticDemo: saved.isSyntheticDemo,
-    };
+    return this.toStaffSummary(outcome.value);
   }
 
   async updateStaffAccount(
@@ -1355,9 +1513,16 @@ export class AuthService {
       patch: {
         role: parsed.data.role,
         isActive: parsed.data.isActive,
+        accountStatus: parsed.data.accountStatus,
+        statusReason: parsed.data.statusReason,
         displayName: parsed.data.displayName,
         firstName: parsed.data.displayName ? deriveFirstName(parsed.data.displayName) : undefined,
         department: parsed.data.department,
+        employeeCode: parsed.data.employeeCode,
+        qualification: parsed.data.qualification,
+        contactMasked: parsed.data.contactMobile
+          ? maskIndianMobile(parsed.data.contactMobile)
+          : undefined,
       },
       nowIso: new Date(nowMs).toISOString(),
       nowMs,
@@ -1385,20 +1550,95 @@ export class AuthService {
       throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
     }
 
-    const updated = outcome.value;
-    return {
-      uid: updated.uid,
-      schoolId: updated.schoolId,
-      role: updated.role,
-      displayName: updated.displayName,
-      firstName: updated.firstName,
-      email: updated.email || '',
-      employeeCode: updated.employeeCode,
-      department: updated.department,
-      isActive: updated.isActive,
-      createdAtIso: updated.createdAtIso,
-      isSyntheticDemo: updated.isSyntheticDemo,
-    };
+    return this.toStaffSummary(outcome.value);
+  }
+
+  async revokeStaffSessions(
+    actor: AuthSessionUser,
+    schoolId: string,
+    targetUid: string
+  ): Promise<{ revoked: true }> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const target = await this.repo.getUserByUid(targetUid, scopedSchoolId);
+    if (!target) {
+      throw new AuthServiceError(404, 'STAFF_NOT_FOUND', 'Staff account was not found.');
+    }
+    if (
+      !canManageAccount({
+        actorUid: actor.uid,
+        actorRole: actor.role,
+        actorSchoolId: actor.schoolId,
+        targetUid: target.uid,
+        targetRole: target.role,
+        targetSchoolId: target.schoolId,
+      })
+    ) {
+      throw new AuthServiceError(
+        403,
+        'ACCOUNT_MANAGEMENT_DENIED',
+        'You are not authorized to revoke sessions for this account.'
+      );
+    }
+    const nowMs = this.now();
+    const outcome = await this.repo.revokeStaffSessionsWithAudit({
+      schoolId: scopedSchoolId,
+      targetUid,
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: scopedSchoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: 'Revoked all staff sessions',
+        entityType: 'account_status',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: `Explicitly invalidated active sessions for ${target.displayName} (${target.email || target.uid}).`,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return outcome.value;
+  }
+
+  /**
+   * Generates `count` unique CSPRNG `VDA-XXXXXX` usernames guaranteed not to collide
+   * with each other or with existing school `studentUsernameLocks` (returns lowercase keys).
+   */
+  private async allocateUniqueVdaUsernames(
+    schoolId: string,
+    count: number,
+    maxRounds = 10
+  ): Promise<string[]> {
+    const allocated: string[] = [];
+    const seen = new Set<string>();
+
+    for (let round = 0; round < maxRounds && allocated.length < count; round += 1) {
+      const needed = count - allocated.length;
+      const candidates: string[] = [];
+      while (candidates.length < needed) {
+        const candidateLower = generateVdaStudentUsername().toLowerCase();
+        if (!seen.has(candidateLower)) {
+          seen.add(candidateLower);
+          candidates.push(candidateLower);
+        }
+      }
+      const existing = await this.repo.lookupExistingStudentUsernames(schoolId, candidates);
+      for (const candidateLower of candidates) {
+        if (!existing.has(candidateLower)) {
+          allocated.push(candidateLower);
+        }
+      }
+    }
+
+    if (allocated.length < count) {
+      throw new AuthServiceError(
+        503,
+        'USERNAME_ALLOCATION_EXHAUSTED',
+        'Unable to allocate a unique student username after multiple retries. Please try again.'
+      );
+    }
+    return allocated;
   }
 
   /** Dry-run validator for CSV/XLSX official student records (zero DB writes). */
@@ -1420,38 +1660,18 @@ export class AuthService {
       );
     }
 
-    // O(batch) deterministic lock lookup — avoids scanning 5,000+ student documents
+    // O(batch) deterministic admission lock lookup — avoids scanning 5,000+ student documents
     const candidateAdmissionCodes: string[] = [];
-    const baseUsernames: string[] = [];
     for (const rec of params.records) {
       const admId = (rec.data.admissionId || '').trim();
-      const fullName = (rec.data.fullName || '').trim();
       if (admId) candidateAdmissionCodes.push(admId.toLowerCase());
-      if (admId && fullName) {
-        baseUsernames.push(
-          generateStudentUsername({ fullName, admissionId: admId }).toLowerCase()
-        );
-      }
     }
 
-    const [existingAdmissions, initialTakenUsernames] = await Promise.all([
+    const [existingAdmissions, previewUsernames] = await Promise.all([
       this.repo.lookupExistingAdmissionsByCodes(params.schoolId, candidateAdmissionCodes),
-      this.repo.lookupExistingStudentUsernames(params.schoolId, baseUsernames),
+      this.allocateUniqueVdaUsernames(params.schoolId, params.records.length),
     ]);
-    const usedUsernames = new Set<string>(initialTakenUsernames);
-    if (initialTakenUsernames.size > 0) {
-      const fallbackCandidates: string[] = [];
-      for (const base of initialTakenUsernames) {
-        for (let suffix = 2; suffix <= 5; suffix += 1) {
-          fallbackCandidates.push(`${base}.${suffix}`);
-        }
-      }
-      const extraTaken = await this.repo.lookupExistingStudentUsernames(
-        params.schoolId,
-        fallbackCandidates
-      );
-      for (const u of extraTaken) usedUsernames.add(u);
-    }
+    let previewUsernameIdx = 0;
 
     const seenAdmissionMobile = new Map<string, { rowNumber: number; mobileHash: string }>();
     const allIssues: StudentImportIssue[] = [];
@@ -1559,12 +1779,9 @@ export class AuthService {
           }
         }
 
-        generatedUsername = generateStudentUsername({
-          fullName: parsed.data.fullName,
-          admissionId: parsed.data.admissionId,
-          existingUsernames: usedUsernames,
-        });
-        usedUsernames.add(generatedUsername.toLowerCase());
+        generatedUsername = formatStudentUsernameForDisplay(
+          previewUsernames[previewUsernameIdx++] ?? generateVdaStudentUsername()
+        );
       }
 
       const hasError = rowIssues.some((i) => i.severity === 'error');
@@ -1856,32 +2073,10 @@ export class AuthService {
 
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
-    const candidateBaseUsernames = params.records
-      .map((rec) =>
-        generateStudentUsername({
-          fullName: rec.data.fullName || '',
-          admissionId: rec.data.admissionId || '',
-        }).toLowerCase()
-      )
-      .filter(Boolean);
-    const [initialTakenUsernames, school] = await Promise.all([
-      this.repo.lookupExistingStudentUsernames(params.schoolId, candidateBaseUsernames),
+    const [allocatedUsernames, school] = await Promise.all([
+      this.allocateUniqueVdaUsernames(params.schoolId, params.records.length),
       this.repo.getSchool(params.schoolId),
     ]);
-    const usedUsernames = new Set<string>(initialTakenUsernames);
-    if (initialTakenUsernames.size > 0) {
-      const fallbackCandidates: string[] = [];
-      for (const base of initialTakenUsernames) {
-        for (let suffix = 2; suffix <= 5; suffix += 1) {
-          fallbackCandidates.push(`${base}.${suffix}`);
-        }
-      }
-      const extraTaken = await this.repo.lookupExistingStudentUsernames(
-        params.schoolId,
-        fallbackCandidates
-      );
-      for (const u of extraTaken) usedUsernames.add(u);
-    }
 
     const rows = params.records.map((rec, rowIndex) => {
       const parsed = studentImportRowSchema.parse({
@@ -1910,12 +2105,7 @@ export class AuthService {
         params.schoolId,
         toIndianE164(parsed.parentMobile)
       );
-      const username = generateStudentUsername({
-        fullName: parsed.fullName,
-        admissionId: parsed.admissionId,
-        existingUsernames: usedUsernames,
-      }).toLowerCase();
-      usedUsernames.add(username);
+      const username = allocatedUsernames[rowIndex];
 
       const admission: StoredStudentAdmission = {
         studentId,
@@ -1931,6 +2121,7 @@ export class AuthService {
         sectionName: parsed.sectionName,
         rollNumber: parsed.rollNumber,
         academicYear: parsed.academicYear,
+        enrollmentStatus: 'active',
         parentMobileBlindIndex: mobileBlindIndex,
         parentMobileMasked: maskIndianMobile(parsed.parentMobile),
         parentName: parsed.parentName,
@@ -1979,6 +2170,7 @@ export class AuthService {
     }
 
     const batch = outcome.value.batch;
+    this.invalidateClassCountCache(params.schoolId);
     return {
       importId: batch.batchId,
       batchId: batch.batchId,
@@ -1997,23 +2189,853 @@ export class AuthService {
       auditLogId: batch.auditLogId,
       chunksCommitted: outcome.value.chunksCommitted,
       chunksSkipped: outcome.value.chunksSkipped,
-      provisionedStudents: outcome.value.provisionedStudents,
+      provisionedStudents: outcome.value.provisionedStudents.map((s) => ({
+        ...s,
+        username: formatStudentUsernameForDisplay(s.username),
+      })),
     };
   }
 
   async listAuditLogs(actor: AuthSessionUser, schoolId: string): Promise<AuditLogEntry[]> {
-    this.assertAdmin(actor, schoolId);
-    return this.repo.listAuditLogs(schoolId, 100);
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    return this.repo.listAuditLogs(scopedSchoolId, 100);
   }
 
   async listAuditLogsPaginated(
     actor: AuthSessionUser,
     query: AuditLogPageQuery
   ): Promise<PageResult<AuditLogEntry>> {
-    this.assertAdmin(actor, query.schoolId);
+    const scopedSchoolId = this.assertAdmin(actor, query.schoolId);
     return this.repo.listAuditLogsPaginated({
       ...query,
+      schoolId: scopedSchoolId,
       limit: this.clampPageLimit(query.limit),
     });
+  }
+
+  // --- Phase 2C: School Profile, Academic Years, Classes (hotspot-free counts), Subjects ---
+
+  async getSchoolProfile(actor: AuthSessionUser, schoolId?: string): Promise<SchoolProfileDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const school = await this.repo.getSchool(scopedSchoolId);
+    if (!school) {
+      throw new AuthServiceError(404, 'SCHOOL_NOT_FOUND', 'School profile was not found.');
+    }
+    return { ...school };
+  }
+
+  async updateSchoolProfile(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    rawInput: unknown
+  ): Promise<SchoolProfileDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = schoolProfileUpdateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid school settings.'
+      );
+    }
+    const nowMs = this.now();
+    const outcome = await this.repo.updateSchoolProfileAtomic({
+      schoolId: scopedSchoolId,
+      patch: parsed.data,
+      actorUid: actor.uid,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      auditLogId: generateRandomId('aud'),
+      auditTimestampLabel: formatShortTimestamp(nowMs),
+      nowIso: new Date(nowMs).toISOString(),
+      nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return { ...outcome.value };
+  }
+
+  private assertAcademicReader(actor: AuthSessionUser, schoolId?: string): string {
+    if (
+      actor.role !== 'school_admin' &&
+      actor.role !== 'super_admin' &&
+      actor.role !== 'teacher'
+    ) {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'Staff authorization is required.');
+    }
+    return this.resolveAuthorizedSchoolId(actor, schoolId);
+  }
+
+  async listAcademicYears(
+    actor: AuthSessionUser,
+    schoolId?: string
+  ): Promise<AcademicYearDTO[]> {
+    const scopedSchoolId = this.assertAcademicReader(actor, schoolId);
+    return this.repo.listAcademicYears(scopedSchoolId);
+  }
+
+  async createAcademicYear(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    rawInput: unknown
+  ): Promise<AcademicYearDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = academicYearCreateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid academic year.'
+      );
+    }
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const slug = parsed.data.label.toLowerCase().replace(/[^a-z0-9]/g, '-');
+    const outcome = await this.repo.createAcademicYearAtomic({
+      year: {
+        id: `ay-${slug}`,
+        schoolId: scopedSchoolId,
+        label: parsed.data.label,
+        startDateIso: parsed.data.startDateIso,
+        endDateIso: parsed.data.endDateIso,
+        status: 'draft',
+        isDefault: false,
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+        updatedByUid: actor.uid,
+      },
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      auditLogId: generateRandomId('aud'),
+      auditTimestampLabel: formatShortTimestamp(nowMs),
+      nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return outcome.value;
+  }
+
+  async updateAcademicYear(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    yearId: string,
+    rawInput: unknown
+  ): Promise<AcademicYearDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = academicYearUpdateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid academic year update.'
+      );
+    }
+    const nowMs = this.now();
+    const outcome = await this.repo.updateAcademicYearAtomic({
+      schoolId: scopedSchoolId,
+      yearId: yearId.trim(),
+      patch: parsed.data,
+      actorUid: actor.uid,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      auditLogId: generateRandomId('aud'),
+      auditTimestampLabel: formatShortTimestamp(nowMs),
+      nowIso: new Date(nowMs).toISOString(),
+      nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateClassCountCache(scopedSchoolId);
+    return outcome.value;
+  }
+
+  async listClasses(
+    actor: AuthSessionUser,
+    schoolId?: string,
+    academicYearId?: string
+  ): Promise<ClassSectionDTO[]> {
+    const scopedSchoolId = this.assertAcademicReader(actor, schoolId);
+    const classes = await this.repo.listClasses(scopedSchoolId, academicYearId);
+    const nowMs = this.now();
+    const enriched = await Promise.all(
+      classes.map(async (cls) => {
+        const cacheKey = `${scopedSchoolId}:${cls.academicYearLabel}:${cls.id}:${cls.sectionName}`;
+        const cached = this.classCountCache.get(cacheKey);
+        if (cached && cached.expiresAtMs > nowMs) {
+          return { ...cls, activeStudentCount: cached.count };
+        }
+        const count = await this.repo.countActiveStudentsInClass({
+          schoolId: scopedSchoolId,
+          academicYear: cls.academicYearLabel,
+          classId: cls.id,
+          sectionName: cls.sectionName,
+        });
+        this.classCountCache.set(cacheKey, {
+          count,
+          expiresAtMs: nowMs + CLASS_COUNT_CACHE_TTL_MS,
+        });
+        return { ...cls, activeStudentCount: count };
+      })
+    );
+    return enriched;
+  }
+
+  async createClass(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    rawInput: unknown
+  ): Promise<ClassSectionDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = classCreateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid class details.'
+      );
+    }
+    const year = await this.repo.getAcademicYear(scopedSchoolId, parsed.data.academicYearId);
+    if (!year) {
+      throw new AuthServiceError(404, 'ACADEMIC_YEAR_NOT_FOUND', 'Academic year was not found.');
+    }
+    if (year.status === 'archived') {
+      throw new AuthServiceError(
+        409,
+        'ACADEMIC_YEAR_ARCHIVED',
+        'Archived academic years are read-only and cannot accept new classes or sections.'
+      );
+    }
+    const classId = deriveClassId(parsed.data.gradeName, parsed.data.sectionName);
+    const existing = await this.repo.getClass(scopedSchoolId, classId);
+    if (existing && existing.academicYearId === year.id) {
+      throw new AuthServiceError(
+        409,
+        'DUPLICATE_CLASS',
+        `${parsed.data.gradeName} - ${parsed.data.sectionName} already exists for ${year.label}.`
+      );
+    }
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const cls = {
+      id: existing ? `${classId}-${year.label.replace(/[^a-z0-9]/gi, '')}` : classId,
+      schoolId: scopedSchoolId,
+      academicYearId: year.id,
+      academicYearLabel: year.label,
+      gradeName: parsed.data.gradeName,
+      sectionName: parsed.data.sectionName,
+      displayName: `${parsed.data.gradeName} - ${parsed.data.sectionName}`,
+      classTeacherUid: parsed.data.classTeacherUid || undefined,
+      capacity: parsed.data.capacity,
+      isActive: true,
+      createdAtIso: nowIso,
+      updatedAtIso: nowIso,
+      updatedByUid: actor.uid,
+    };
+    const outcome = await this.repo.saveClassAtomic(scopedSchoolId, cls, {
+      id: generateRandomId('aud'),
+      schoolId: scopedSchoolId,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      action: 'Created class/section',
+      entityType: 'class_structure',
+      timestampLabel: formatShortTimestamp(nowMs),
+      summary: `Created ${cls.displayName} for academic year ${year.label}.`,
+      createdAtMs: nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return { ...outcome.value, activeStudentCount: 0 };
+  }
+
+  async updateClass(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    classId: string,
+    rawInput: unknown
+  ): Promise<ClassSectionDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = classUpdateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid class update.'
+      );
+    }
+    const existing = await this.repo.getClass(scopedSchoolId, classId);
+    if (!existing) {
+      throw new AuthServiceError(404, 'CLASS_NOT_FOUND', 'Class/section was not found.');
+    }
+    const year = await this.repo.getAcademicYear(scopedSchoolId, existing.academicYearId);
+    if (year?.status === 'archived') {
+      throw new AuthServiceError(
+        409,
+        'ACADEMIC_YEAR_ARCHIVED',
+        'Classes belonging to an archived academic year are read-only.'
+      );
+    }
+    const nowMs = this.now();
+    const gradeName = parsed.data.gradeName ?? existing.gradeName;
+    const sectionName = parsed.data.sectionName ?? existing.sectionName;
+    const next = {
+      ...existing,
+      gradeName,
+      sectionName,
+      displayName: `${gradeName} - ${sectionName}`,
+      classTeacherUid:
+        parsed.data.classTeacherUid === null
+          ? undefined
+          : parsed.data.classTeacherUid ?? existing.classTeacherUid,
+      capacity:
+        parsed.data.capacity === null ? undefined : parsed.data.capacity ?? existing.capacity,
+      isActive: parsed.data.isActive ?? existing.isActive,
+      updatedAtIso: new Date(nowMs).toISOString(),
+      updatedByUid: actor.uid,
+    };
+    const outcome = await this.repo.saveClassAtomic(scopedSchoolId, next, {
+      id: generateRandomId('aud'),
+      schoolId: scopedSchoolId,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      action: 'Updated class/section',
+      entityType: 'class_structure',
+      timestampLabel: formatShortTimestamp(nowMs),
+      summary: `Updated ${next.displayName} (active=${next.isActive}).`,
+      createdAtMs: nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateClassCountCache(scopedSchoolId);
+    return outcome.value;
+  }
+
+  async listSubjects(actor: AuthSessionUser, schoolId?: string): Promise<SubjectDTO[]> {
+    const scopedSchoolId = this.assertAcademicReader(actor, schoolId);
+    return this.repo.listSubjects(scopedSchoolId);
+  }
+
+  async createSubject(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    rawInput: unknown
+  ): Promise<SubjectDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = subjectCreateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid subject details.'
+      );
+    }
+    if (parsed.data.academicYearId) {
+      const year = await this.repo.getAcademicYear(scopedSchoolId, parsed.data.academicYearId);
+      if (!year) {
+        throw new AuthServiceError(404, 'ACADEMIC_YEAR_NOT_FOUND', 'Academic year was not found.');
+      }
+      if (year.status === 'archived') {
+        throw new AuthServiceError(
+          409,
+          'ACADEMIC_YEAR_ARCHIVED',
+          'Subjects cannot be linked to an archived academic year.'
+        );
+      }
+    }
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const subject = {
+      id: `sub-${parsed.data.code.toLowerCase()}`,
+      schoolId: scopedSchoolId,
+      name: parsed.data.name,
+      code: parsed.data.code.toUpperCase(),
+      department: parsed.data.department || undefined,
+      academicYearId: parsed.data.academicYearId || undefined,
+      classIds: parsed.data.classIds ? Array.from(new Set(parsed.data.classIds)) : undefined,
+      isElective: Boolean(parsed.data.isElective),
+      combinationGroup: parsed.data.combinationGroup || undefined,
+      isActive: true,
+      createdAtIso: nowIso,
+      updatedAtIso: nowIso,
+    };
+    const outcome = await this.repo.saveSubjectAtomic(scopedSchoolId, subject, {
+      id: generateRandomId('aud'),
+      schoolId: scopedSchoolId,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      action: 'Created subject',
+      entityType: 'class_structure',
+      timestampLabel: formatShortTimestamp(nowMs),
+      summary: `Created subject ${subject.name} (${subject.code}).`,
+      createdAtMs: nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return outcome.value;
+  }
+
+  async updateSubject(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    subjectId: string,
+    rawInput: unknown
+  ): Promise<SubjectDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = subjectUpdateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid subject update.'
+      );
+    }
+    const existing = await this.repo.getSubject(scopedSchoolId, subjectId);
+    if (!existing) {
+      throw new AuthServiceError(404, 'SUBJECT_NOT_FOUND', 'Subject was not found.');
+    }
+    const targetYearId =
+      parsed.data.academicYearId === null
+        ? undefined
+        : parsed.data.academicYearId ?? existing.academicYearId;
+    if (existing.academicYearId) {
+      const existingYear = await this.repo.getAcademicYear(scopedSchoolId, existing.academicYearId);
+      if (existingYear?.status === 'archived') {
+        throw new AuthServiceError(
+          409,
+          'ACADEMIC_YEAR_ARCHIVED',
+          'Subjects scoped to an archived academic year are read-only.'
+        );
+      }
+    }
+    if (parsed.data.academicYearId && parsed.data.academicYearId !== existing.academicYearId) {
+      const nextYear = await this.repo.getAcademicYear(scopedSchoolId, parsed.data.academicYearId);
+      if (!nextYear) {
+        throw new AuthServiceError(404, 'ACADEMIC_YEAR_NOT_FOUND', 'Academic year was not found.');
+      }
+      if (nextYear.status === 'archived') {
+        throw new AuthServiceError(
+          409,
+          'ACADEMIC_YEAR_ARCHIVED',
+          'Subjects cannot be moved to an archived academic year.'
+        );
+      }
+    }
+    const nowMs = this.now();
+    const next = {
+      ...existing,
+      name: parsed.data.name ?? existing.name,
+      code: parsed.data.code ? parsed.data.code.toUpperCase() : existing.code,
+      department: parsed.data.department ?? existing.department,
+      academicYearId: targetYearId,
+      classIds:
+        parsed.data.classIds !== undefined
+          ? Array.from(new Set(parsed.data.classIds))
+          : existing.classIds,
+      isElective: parsed.data.isElective ?? existing.isElective,
+      combinationGroup:
+        parsed.data.combinationGroup === null
+          ? undefined
+          : parsed.data.combinationGroup ?? existing.combinationGroup,
+      isActive: parsed.data.isActive ?? existing.isActive,
+      updatedAtIso: new Date(nowMs).toISOString(),
+    };
+    const outcome = await this.repo.saveSubjectAtomic(scopedSchoolId, next, {
+      id: generateRandomId('aud'),
+      schoolId: scopedSchoolId,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      action: 'Updated subject',
+      entityType: 'class_structure',
+      timestampLabel: formatShortTimestamp(nowMs),
+      summary: `Updated subject ${next.name} (${next.code}, active=${next.isActive}).`,
+      createdAtMs: nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return outcome.value;
+  }
+
+  getRolePermissionsMatrix(actor: AuthSessionUser) {
+    this.assertAdmin(actor);
+    return {
+      matrix: getRolePermissionMatrix(),
+      accessPolicy: {
+        parentAccess: 'OTP verified against official admission mobile; read-only children + student password issuance/reset.',
+        studentAccess: 'Independent login with system-generated credentials; read-only self profile; cannot self-change password.',
+      },
+    };
+  }
+
+  // --- Phase 2C: Teacher Assignments ---
+
+  async listTeacherAssignments(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    teacherUid: string
+  ): Promise<TeacherAssignmentDTO[]> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const [assignments, classes] = await Promise.all([
+      this.repo.listTeacherAssignments(scopedSchoolId, teacherUid),
+      this.repo.listClasses(scopedSchoolId),
+    ]);
+    const classMap = new Map(classes.map((c) => [c.id, c.displayName]));
+    return assignments.map((a) => ({
+      ...a,
+      classDisplayName: classMap.get(a.classId),
+    }));
+  }
+
+  async replaceTeacherAssignments(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    teacherUid: string,
+    rawInput: unknown
+  ): Promise<TeacherAssignmentDTO[]> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = teacherAssignmentsUpdateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid teacher assignments payload.'
+      );
+    }
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const outcome = await this.repo.replaceTeacherAssignmentsAtomic({
+      schoolId: scopedSchoolId,
+      teacherUid,
+      assignments: parsed.data.assignments.map((a) => ({
+        id: `${teacherUid}_${a.classId}`,
+        schoolId: scopedSchoolId,
+        teacherUid,
+        classId: a.classId,
+        academicYearId: a.academicYearId,
+        sectionName: a.sectionName,
+        subjectIds: a.subjectIds,
+        isClassTeacher: a.isClassTeacher,
+        isActive: a.isActive,
+        updatedAtIso: nowIso,
+        updatedByUid: actor.uid,
+      })),
+      actorUid: actor.uid,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      auditLogId: generateRandomId('aud'),
+      auditTimestampLabel: formatShortTimestamp(nowMs),
+      nowIso,
+      nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return outcome.value;
+  }
+
+  // --- Phase 2C: Official Student Create, Detail, Audited Corrections, Lifecycle & History ---
+
+  async createStudent(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    rawInput: unknown
+  ): Promise<StudentSummaryDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = studentCreateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid student record details.'
+      );
+    }
+
+    const mobile10 = normalizeIndianMobile(parsed.data.parentMobile);
+    if (!mobile10) {
+      throw new AuthServiceError(400, 'INVALID_MOBILE', 'Enter a valid 10-digit Indian mobile number.');
+    }
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const school = await this.repo.getSchool(scopedSchoolId);
+    const admissionCodeLower = parsed.data.admissionCode.toLowerCase();
+    const studentId = generateRandomId('stu');
+    const provisionUserUid = generateRandomId('usr-stu');
+    const provisionPasswordHash = hashSecret(generateSecureStudentPassword(18));
+    const historyEventId = generateRandomId('hst');
+    const auditLogId = generateRandomId('aud');
+    const mobileBlindIndex = computeMobileBlindIndex(scopedSchoolId, toIndianE164(mobile10));
+    const mobileMasked = maskIndianMobile(mobile10);
+
+    let lastOutcome: Awaited<ReturnType<typeof this.repo.createStudentAtomic>> | null = null;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const [username] = await this.allocateUniqueVdaUsernames(scopedSchoolId, 1);
+      const admission: StoredStudentAdmission = {
+        studentId,
+        schoolId: scopedSchoolId,
+        admissionCode: parsed.data.admissionCode,
+        admissionCodeLower,
+        username,
+        displayName: parsed.data.displayName,
+        displayNameLower: parsed.data.displayName.toLowerCase(),
+        firstName: deriveFirstName(parsed.data.displayName),
+        classId: parsed.data.classId || deriveClassId(parsed.data.className, parsed.data.sectionName),
+        className: parsed.data.className,
+        sectionName: parsed.data.sectionName,
+        rollNumber: parsed.data.rollNumber,
+        academicYear: parsed.data.academicYear,
+        enrollmentStatus: 'active',
+        admissionDateIso: parsed.data.admissionDateIso,
+        parentMobileBlindIndex: mobileBlindIndex,
+        parentMobileMasked: mobileMasked,
+        parentName: parsed.data.parentName || undefined,
+        relationship: parsed.data.relationship,
+        isSyntheticDemo: Boolean(school?.isDemoInstance),
+        createdAtIso: nowIso,
+      };
+
+      const outcome = await this.repo.createStudentAtomic({
+        admission,
+        provisionUserUid,
+        // Unusable CSPRNG hash — zero plaintext stored at rest; approved parent issues initial password once
+        provisionPasswordHash,
+        actorUid: actor.uid,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        historyEventId,
+        auditLogId,
+        auditTimestampLabel: formatShortTimestamp(nowMs),
+        nowIso,
+        nowMs,
+      });
+      if (outcome.ok) {
+        this.invalidateClassCountCache(scopedSchoolId);
+        return this.toStudentSummary(outcome.value, { initialCredentialIssued: false, resetCount: 0 });
+      }
+      lastOutcome = outcome;
+      if (outcome.code !== 'DUPLICATE_USERNAME') {
+        throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+      }
+    }
+
+    throw new AuthServiceError(
+      lastOutcome?.statusCode ?? 503,
+      lastOutcome?.code ?? 'USERNAME_ALLOCATION_EXHAUSTED',
+      lastOutcome?.message ?? 'Unable to allocate a unique student username. Please retry.'
+    );
+  }
+
+  async getStudentDetail(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    studentId: string
+  ): Promise<StudentSummaryDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const [student, meta] = await Promise.all([
+      this.repo.getStudent(studentId, scopedSchoolId),
+      this.repo.getStudentCredentialMeta(studentId, scopedSchoolId),
+    ]);
+    if (!student || student.schoolId !== scopedSchoolId) {
+      throw new AuthServiceError(404, 'STUDENT_NOT_FOUND', 'Student record was not found.');
+    }
+    return this.toStudentSummary(student, meta);
+  }
+
+  async updateStudentOfficial(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    studentId: string,
+    rawInput: unknown
+  ): Promise<{ student: StudentSummaryDTO; historyEvent: StudentHistoryEventDTO }> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    if (
+      rawInput &&
+      typeof rawInput === 'object' &&
+      'username' in (rawInput as Record<string, unknown>) &&
+      (rawInput as Record<string, unknown>).username !== undefined
+    ) {
+      throw new AuthServiceError(
+        400,
+        'USERNAME_IMMUTABLE',
+        'Student usernames are permanent and cannot be modified once issued.'
+      );
+    }
+    const parsed = studentOfficialUpdateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid student correction.'
+      );
+    }
+    const { correctionReason, idempotencyKey, parentMobile, ...fields } = parsed.data;
+    const patch: Parameters<typeof this.repo.updateStudentOfficialAtomic>[0]['patch'] = {
+      admissionCode: fields.admissionCode,
+      displayName: fields.displayName,
+      firstName: fields.displayName ? deriveFirstName(fields.displayName) : undefined,
+      classId: fields.classId,
+      className: fields.className,
+      sectionName: fields.sectionName,
+      rollNumber: fields.rollNumber,
+      academicYear: fields.academicYear,
+      parentName: fields.parentName,
+      relationship: fields.relationship,
+      admissionDateIso: fields.admissionDateIso,
+    };
+    if (!patch.classId && (patch.className || patch.sectionName)) {
+      const existing = await this.repo.getStudent(studentId, scopedSchoolId);
+      if (existing) {
+        patch.classId = deriveClassId(
+          patch.className ?? existing.className,
+          patch.sectionName ?? existing.sectionName
+        );
+      }
+    }
+    if (parentMobile) {
+      const mobile10 = normalizeIndianMobile(parentMobile);
+      if (!mobile10) {
+        throw new AuthServiceError(400, 'INVALID_MOBILE', 'Enter a valid 10-digit Indian mobile number.');
+      }
+      patch.parentMobileBlindIndex = computeMobileBlindIndex(scopedSchoolId, toIndianE164(mobile10));
+      patch.parentMobileMasked = maskIndianMobile(mobile10);
+    }
+
+    const nowMs = this.now();
+    const outcome = await this.repo.updateStudentOfficialAtomic({
+      schoolId: scopedSchoolId,
+      studentId,
+      patch,
+      correctionReason,
+      idempotencyKey,
+      actorUid: actor.uid,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      historyEventId: generateRandomId('hst'),
+      auditLogId: generateRandomId('aud'),
+      auditTimestampLabel: formatShortTimestamp(nowMs),
+      nowIso: new Date(nowMs).toISOString(),
+      nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateClassCountCache(scopedSchoolId);
+    const meta = await this.repo.getStudentCredentialMeta(studentId, scopedSchoolId);
+    const { createdAtMs: _ignored, ...historyDto } = outcome.value.historyEvent;
+    return {
+      student: this.toStudentSummary(outcome.value.student, meta),
+      historyEvent: historyDto,
+    };
+  }
+
+  async transitionStudentLifecycle(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    studentId: string,
+    rawInput: unknown
+  ): Promise<{ student: StudentSummaryDTO; historyEvent: StudentHistoryEventDTO }> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = studentLifecycleSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid lifecycle action.'
+      );
+    }
+    const nowMs = this.now();
+    const outcome = await this.repo.transitionStudentLifecycleAtomic({
+      schoolId: scopedSchoolId,
+      studentId,
+      action: parsed.data.action,
+      effectiveDateIso: parsed.data.effectiveDateIso,
+      reason: parsed.data.reason,
+      transferDestinationSchool: parsed.data.transferDestinationSchool,
+      idempotencyKey: parsed.data.idempotencyKey,
+      actorUid: actor.uid,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      historyEventId: generateRandomId('hst'),
+      auditLogId: generateRandomId('aud'),
+      auditTimestampLabel: formatShortTimestamp(nowMs),
+      nowIso: new Date(nowMs).toISOString(),
+      nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateClassCountCache(scopedSchoolId);
+    const meta = await this.repo.getStudentCredentialMeta(studentId, scopedSchoolId);
+    const { createdAtMs: _ignored, ...historyDto } = outcome.value.historyEvent;
+    return {
+      student: this.toStudentSummary(outcome.value.student, meta),
+      historyEvent: historyDto,
+    };
+  }
+
+  async reassignStudentsClass(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    rawInput: unknown
+  ): Promise<{ updatedCount: number; skippedAlreadyApplied: number }> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = studentClassReassignSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid bulk reassignment request.'
+      );
+    }
+    const nowMs = this.now();
+    const outcome = await this.repo.reassignStudentsClassAtomic({
+      schoolId: scopedSchoolId,
+      studentIds: parsed.data.studentIds,
+      targetClassId: parsed.data.targetClassId,
+      targetClassName: parsed.data.targetClassName,
+      targetSectionName: parsed.data.targetSectionName,
+      targetAcademicYear: parsed.data.targetAcademicYear,
+      reason: parsed.data.reason,
+      idempotencyKey: parsed.data.idempotencyKey,
+      actorUid: actor.uid,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      historyEventIdFactory: () => generateRandomId('hst'),
+      auditLogId: generateRandomId('aud'),
+      auditTimestampLabel: formatShortTimestamp(nowMs),
+      nowIso: new Date(nowMs).toISOString(),
+      nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateClassCountCache(scopedSchoolId);
+    return outcome.value;
+  }
+
+  async listStudentHistoryPaginated(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    studentId: string,
+    limit?: number,
+    cursor?: string
+  ): Promise<PageResult<StudentHistoryEventDTO>> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const page = await this.repo.listStudentHistoryPaginated({
+      schoolId: scopedSchoolId,
+      studentId,
+      limit: this.clampPageLimit(limit),
+      cursor,
+    });
+    return {
+      items: page.items.map(({ createdAtMs: _ignored, ...rest }) => rest),
+      nextCursor: page.nextCursor,
+      hasMore: page.hasMore,
+    };
   }
 }
