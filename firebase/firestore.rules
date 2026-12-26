@@ -103,19 +103,12 @@ service cloud.firestore {
       // School profile & settings are managed strictly via server-verified Admin SDK routes
       allow write: if false;
 
-      // Users cannot escalate their own role or schoolId; school_admin cannot grant/edit super_admin
+      // Users: self/admin read only. All creates, updates, and deletes execute strictly via
+      // trusted backend Admin SDK transactions so role, schoolId, accountStatus, isActive,
+      // tokenVersion, passwordHash, staffEmailLocks, and studentUsernameLocks stay atomic.
       match /users/{userId} {
         allow read: if belongsToSchool(schoolId) && (request.auth.uid == userId || isAdmin(schoolId));
-        allow create: if isAdmin(schoolId)
-          && hasMatchingSchoolId(schoolId)
-          && (request.resource.data.role != 'super_admin' || isSuperAdmin());
-        allow update: if isAdmin(schoolId)
-          && hasMatchingSchoolId(schoolId)
-          && request.resource.data.schoolId == resource.data.schoolId
-          && (resource.data.role != 'super_admin' || isSuperAdmin())
-          && (request.resource.data.role != 'super_admin' || isSuperAdmin())
-          && (request.auth.uid != userId || isSuperAdmin() || request.resource.data.role == resource.data.role);
-        allow delete: if false;
+        allow write: if false;
       }
 
       // Phase 2A/2B server-only authentication, blind mobile index, uniqueness locks & bootstrap collections
@@ -198,12 +191,14 @@ service cloud.firestore {
           || resource.data.userId == request.auth.uid
         );
         allow write: if false;
+      }
 
-        // Append-only student audit & lifecycle history (admin read-only, server write-only)
-        match /studentHistory/{eventId} {
-          allow read: if isAdmin(schoolId);
-          allow write: if false;
-        }
+      // Append-only student audit & lifecycle history at canonical school-scoped path
+      // (admin read-only, server write-only). Old nested students/{studentId}/studentHistory
+      // path remains denied by default-deny.
+      match /studentHistory/{eventId} {
+        allow read: if isAdmin(schoolId);
+        allow write: if false;
       }
 
       // Parent-child links must be created/approved strictly via backend or school admin SDK

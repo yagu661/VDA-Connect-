@@ -1655,6 +1655,51 @@ export class InMemoryAuthRepository implements AuthRepository {
     cls: StoredClassSection,
     audit: AuditLogWithTimestamp
   ): Promise<AtomicOutcome<StoredClassSection>> {
+    if (cls.schoolId !== schoolId) {
+      return {
+        ok: false,
+        code: 'CROSS_SCHOOL_DENIED',
+        statusCode: 403,
+        message: 'Class record schoolId does not match target school.',
+      };
+    }
+    const year = this.store.academicYears.get(`${schoolId}:${cls.academicYearId}`);
+    if (!year || year.schoolId !== schoolId) {
+      return {
+        ok: false,
+        code: 'ACADEMIC_YEAR_NOT_FOUND',
+        statusCode: 404,
+        message: 'Academic year was not found in this school.',
+      };
+    }
+    if (year.status === 'archived') {
+      return {
+        ok: false,
+        code: 'ACADEMIC_YEAR_ARCHIVED',
+        statusCode: 409,
+        message: 'Archived academic years are read-only and cannot modify classes.',
+      };
+    }
+    if (cls.classTeacherUid) {
+      const teacher = this.store.users.get(cls.classTeacherUid);
+      const teacherStatus = teacher
+        ? teacher.accountStatus ?? (teacher.isActive ? 'active' : 'deactivated')
+        : null;
+      if (
+        !teacher ||
+        teacher.schoolId !== schoolId ||
+        teacher.role !== 'teacher' ||
+        !teacher.isActive ||
+        teacherStatus !== 'active'
+      ) {
+        return {
+          ok: false,
+          code: 'INVALID_CLASS_TEACHER',
+          statusCode: 400,
+          message: 'Assigned class teacher must be an active teacher in this school.',
+        };
+      }
+    }
     this.store.classes.set(`${schoolId}:${cls.id}`, { ...cls });
     await this.appendAuditLog(audit);
     return { ok: true, value: { ...cls } };
@@ -1698,6 +1743,14 @@ export class InMemoryAuthRepository implements AuthRepository {
     subject: StoredSubject,
     audit: AuditLogWithTimestamp
   ): Promise<AtomicOutcome<StoredSubject>> {
+    if (subject.schoolId !== schoolId) {
+      return {
+        ok: false,
+        code: 'CROSS_SCHOOL_DENIED',
+        statusCode: 403,
+        message: 'Subject record schoolId does not match target school.',
+      };
+    }
     const duplicateCode = Array.from(this.store.subjects.values()).some(
       (s) =>
         s.schoolId === schoolId &&
@@ -1711,6 +1764,65 @@ export class InMemoryAuthRepository implements AuthRepository {
         statusCode: 409,
         message: `Subject code "${subject.code}" already exists in this school.`,
       };
+    }
+    const existing = this.store.subjects.get(`${schoolId}:${subject.id}`);
+    if (existing?.academicYearId) {
+      const prevYear = this.store.academicYears.get(`${schoolId}:${existing.academicYearId}`);
+      if (prevYear?.status === 'archived') {
+        return {
+          ok: false,
+          code: 'ACADEMIC_YEAR_ARCHIVED',
+          statusCode: 409,
+          message: 'Subjects scoped to an archived academic year are read-only.',
+        };
+      }
+    }
+    if (subject.academicYearId) {
+      const targetYear = this.store.academicYears.get(`${schoolId}:${subject.academicYearId}`);
+      if (!targetYear || targetYear.schoolId !== schoolId) {
+        return {
+          ok: false,
+          code: 'ACADEMIC_YEAR_NOT_FOUND',
+          statusCode: 404,
+          message: 'Academic year was not found in this school.',
+        };
+      }
+      if (targetYear.status === 'archived') {
+        return {
+          ok: false,
+          code: 'ACADEMIC_YEAR_ARCHIVED',
+          statusCode: 409,
+          message: 'Subjects cannot be linked to an archived academic year.',
+        };
+      }
+    }
+    for (const cid of Array.from(new Set(subject.classIds ?? []))) {
+      const cls = this.store.classes.get(`${schoolId}:${cid}`);
+      if (!cls || cls.schoolId !== schoolId) {
+        return {
+          ok: false,
+          code: 'INVALID_CLASS_REFERENCE',
+          statusCode: 400,
+          message: `Referenced class "${cid}" does not exist in this school.`,
+        };
+      }
+      if (subject.academicYearId && cls.academicYearId !== subject.academicYearId) {
+        return {
+          ok: false,
+          code: 'CLASS_ACADEMIC_YEAR_MISMATCH',
+          statusCode: 400,
+          message: `Referenced class "${cls.displayName}" does not belong to the selected academic year.`,
+        };
+      }
+      const clsYear = this.store.academicYears.get(`${schoolId}:${cls.academicYearId}`);
+      if (clsYear?.status === 'archived') {
+        return {
+          ok: false,
+          code: 'ACADEMIC_YEAR_ARCHIVED',
+          statusCode: 409,
+          message: `Referenced class "${cls.displayName}" belongs to an archived academic year.`,
+        };
+      }
     }
     this.store.subjects.set(`${schoolId}:${subject.id}`, { ...subject });
     await this.appendAuditLog(audit);

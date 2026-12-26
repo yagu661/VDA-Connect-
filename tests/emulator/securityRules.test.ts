@@ -95,12 +95,29 @@ async function seedDatabase() {
       classId: 'cls-7c',
       displayName: 'Rohan Demo',
     });
-    await setDoc(doc(db, `schools/${SCHOOL_A}/students/stu-1/studentHistory/hst-1`), {
+    // Canonical school-scoped studentHistory path
+    await setDoc(doc(db, `schools/${SCHOOL_A}/studentHistory/hst-1`), {
       schoolId: SCHOOL_A,
       studentId: 'stu-1',
       eventType: 'created',
       reason: 'Seeded for emulator test',
       createdAtMs: Date.now(),
+    });
+    await setDoc(doc(db, `schools/${SCHOOL_A}/academicYears/ay-2026-27`), {
+      schoolId: SCHOOL_A,
+      label: '2026-27',
+      status: 'active',
+    });
+    await setDoc(doc(db, `schools/${SCHOOL_A}/classes/cls-8a`), {
+      schoolId: SCHOOL_A,
+      academicYearId: 'ay-2026-27',
+      displayName: 'Class VIII - Section A',
+    });
+    await setDoc(doc(db, `schools/${SCHOOL_A}/subjects/sub-math`), {
+      schoolId: SCHOOL_A,
+      academicYearId: 'ay-2026-27',
+      code: 'MATH',
+      name: 'Mathematics',
     });
 
     // Student in SCHOOL_B
@@ -428,12 +445,20 @@ describe('VDA Connect — Live Firebase Emulator Security Rules Suite', () => {
     );
   });
 
-  // 7. Role escalation prevention
-  it('blocks self-role escalation and prevents school_admin from granting or editing super_admin', async () => {
+  // 7. Server-only users writes (protects role, schoolId, accountStatus, isActive, tokenVersion, and lock invariants)
+  it('blocks all direct client writes to users documents and preserves self/admin reads only', async () => {
     const stuDb = ctxFor('stu-uid-1', 'student', SCHOOL_A).firestore();
     const adminDb = ctxFor('admin-a', 'school_admin', SCHOOL_A).firestore();
     const superDb = ctxFor('super-a', 'super_admin', SCHOOL_A).firestore();
+    const otherAdminDb = ctxFor('admin-b', 'school_admin', SCHOOL_B).firestore();
 
+    // Reads: self and same-school admin allowed; cross-school denied
+    await assertSucceeds(getDoc(doc(stuDb, `schools/${SCHOOL_A}/users/stu-uid-1`)));
+    await assertSucceeds(getDoc(doc(adminDb, `schools/${SCHOOL_A}/users/stu-uid-1`)));
+    await assertFails(getDoc(doc(stuDb, `schools/${SCHOOL_A}/users/admin-a`)));
+    await assertFails(getDoc(doc(otherAdminDb, `schools/${SCHOOL_A}/users/stu-uid-1`)));
+
+    // All direct client creates, updates, and deletes denied (even school_admin/super_admin)
     await assertFails(
       updateDoc(doc(stuDb, `schools/${SCHOOL_A}/users/stu-uid-1`), { role: 'school_admin' })
     );
@@ -444,17 +469,28 @@ describe('VDA Connect — Live Firebase Emulator Security Rules Suite', () => {
       })
     );
     await assertFails(
-      updateDoc(doc(adminDb, `schools/${SCHOOL_A}/users/super-a`), { role: 'teacher' })
-    );
-    await assertSucceeds(
       setDoc(doc(adminDb, `schools/${SCHOOL_A}/users/new-teacher`), {
         schoolId: SCHOOL_A,
         role: 'teacher',
+        accountStatus: 'active',
+        isActive: true,
+        tokenVersion: 1,
       })
     );
-    await assertSucceeds(
+    await assertFails(
+      updateDoc(doc(adminDb, `schools/${SCHOOL_A}/users/super-a`), { role: 'teacher' })
+    );
+    await assertFails(
+      updateDoc(doc(adminDb, `schools/${SCHOOL_A}/users/stu-uid-1`), {
+        accountStatus: 'suspended',
+        isActive: false,
+        tokenVersion: 99,
+      })
+    );
+    await assertFails(
       updateDoc(doc(superDb, `schools/${SCHOOL_A}/users/super-a`), { displayName: 'Super Updated' })
     );
+    await assertFails(deleteDoc(doc(superDb, `schools/${SCHOOL_A}/users/stu-uid-1`)));
   });
 
   // 8. Unpublished results protection
@@ -708,6 +744,7 @@ describe('VDA Connect — Live Firebase Emulator Security Rules Suite', () => {
   it('locks Phase 2C schools, academicYears, classes, subjects, students, and studentHistory writes to server-only', async () => {
     const adminDb = ctxFor('admin-a', 'school_admin', SCHOOL_A).firestore();
     const superDb = ctxFor('super-a', 'super_admin', SCHOOL_A).firestore();
+    const otherAdminDb = ctxFor('admin-b', 'school_admin', SCHOOL_B).firestore();
     const parentDb = ctxFor('parent-a', 'parent', SCHOOL_A).firestore();
     const stuDb = ctxFor('stu-uid-1', 'student', SCHOOL_A).firestore();
 
@@ -717,6 +754,7 @@ describe('VDA Connect — Live Firebase Emulator Security Rules Suite', () => {
       `schools/${SCHOOL_A}/classes/cls-8a`,
       `schools/${SCHOOL_A}/subjects/sub-math`,
       `schools/${SCHOOL_A}/students/stu-1`,
+      `schools/${SCHOOL_A}/studentHistory/hst-1`,
       `schools/${SCHOOL_A}/students/stu-1/studentHistory/hst-1`,
     ];
 
@@ -727,8 +765,27 @@ describe('VDA Connect — Live Firebase Emulator Security Rules Suite', () => {
       await assertFails(setDoc(doc(stuDb, p), { schoolId: SCHOOL_A, updated: true }));
     }
 
-    // studentHistory reads allowed only to school admin
-    await assertSucceeds(getDoc(doc(adminDb, `schools/${SCHOOL_A}/students/stu-1/studentHistory/hst-1`)));
+    // Same-school reads allowed for academic structure; cross-school reads denied
+    for (const p of [
+      `schools/${SCHOOL_A}/academicYears/ay-2026-27`,
+      `schools/${SCHOOL_A}/classes/cls-8a`,
+      `schools/${SCHOOL_A}/subjects/sub-math`,
+    ]) {
+      await assertSucceeds(getDoc(doc(adminDb, p)));
+      await assertSucceeds(getDoc(doc(parentDb, p)));
+      await assertSucceeds(getDoc(doc(stuDb, p)));
+      await assertFails(getDoc(doc(otherAdminDb, p)));
+    }
+
+    // Canonical studentHistory reads allowed only to same-school admin
+    await assertSucceeds(getDoc(doc(adminDb, `schools/${SCHOOL_A}/studentHistory/hst-1`)));
+    await assertFails(getDoc(doc(otherAdminDb, `schools/${SCHOOL_A}/studentHistory/hst-1`)));
+    await assertFails(getDoc(doc(parentDb, `schools/${SCHOOL_A}/studentHistory/hst-1`)));
+    await assertFails(getDoc(doc(stuDb, `schools/${SCHOOL_A}/studentHistory/hst-1`)));
+
+    // Legacy nested studentHistory path denied to everyone by default-deny
+    await assertFails(getDoc(doc(adminDb, `schools/${SCHOOL_A}/students/stu-1/studentHistory/hst-1`)));
+    await assertFails(getDoc(doc(superDb, `schools/${SCHOOL_A}/students/stu-1/studentHistory/hst-1`)));
     await assertFails(getDoc(doc(parentDb, `schools/${SCHOOL_A}/students/stu-1/studentHistory/hst-1`)));
     await assertFails(getDoc(doc(stuDb, `schools/${SCHOOL_A}/students/stu-1/studentHistory/hst-1`)));
   });

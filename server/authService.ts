@@ -2383,6 +2383,78 @@ export class AuthService {
     return enriched;
   }
 
+  private async validateActiveClassTeacher(
+    scopedSchoolId: string,
+    classTeacherUid: string | undefined
+  ): Promise<void> {
+    if (!classTeacherUid) return;
+    const teacher = await this.repo.getUserByUid(classTeacherUid, scopedSchoolId);
+    if (!teacher || teacher.schoolId !== scopedSchoolId) {
+      throw new AuthServiceError(
+        400,
+        'INVALID_CLASS_TEACHER',
+        'Assigned class teacher was not found in this school.'
+      );
+    }
+    if (teacher.role !== 'teacher') {
+      throw new AuthServiceError(
+        400,
+        'INVALID_CLASS_TEACHER',
+        'Only accounts with the teacher role can be assigned as class teacher.'
+      );
+    }
+    const status = teacher.accountStatus ?? (teacher.isActive ? 'active' : 'deactivated');
+    if (!teacher.isActive || status !== 'active') {
+      throw new AuthServiceError(
+        400,
+        'INVALID_CLASS_TEACHER',
+        'Assigned class teacher account is not active.'
+      );
+    }
+  }
+
+  private async validateSubjectClassReferences(
+    scopedSchoolId: string,
+    academicYearId: string | undefined,
+    classIds: string[] | undefined
+  ): Promise<void> {
+    if (!classIds || classIds.length === 0) return;
+    const yearStatusCache = new Map<string, string | undefined>();
+    const getYearStatus = async (yearId: string) => {
+      if (yearStatusCache.has(yearId)) return yearStatusCache.get(yearId);
+      const yr = await this.repo.getAcademicYear(scopedSchoolId, yearId);
+      const status = yr?.status;
+      yearStatusCache.set(yearId, status);
+      return status;
+    };
+
+    for (const cid of classIds) {
+      const cls = await this.repo.getClass(scopedSchoolId, cid);
+      if (!cls || cls.schoolId !== scopedSchoolId) {
+        throw new AuthServiceError(
+          400,
+          'INVALID_CLASS_REFERENCE',
+          `Referenced class "${cid}" does not exist in this school.`
+        );
+      }
+      if (academicYearId && cls.academicYearId !== academicYearId) {
+        throw new AuthServiceError(
+          400,
+          'CLASS_ACADEMIC_YEAR_MISMATCH',
+          `Referenced class "${cls.displayName}" does not belong to the selected academic year.`
+        );
+      }
+      const clsYearStatus = await getYearStatus(cls.academicYearId);
+      if (clsYearStatus === 'archived') {
+        throw new AuthServiceError(
+          409,
+          'ACADEMIC_YEAR_ARCHIVED',
+          `Referenced class "${cls.displayName}" belongs to an archived academic year.`
+        );
+      }
+    }
+  }
+
   async createClass(
     actor: AuthSessionUser,
     schoolId: string | undefined,
@@ -2398,7 +2470,7 @@ export class AuthService {
       );
     }
     const year = await this.repo.getAcademicYear(scopedSchoolId, parsed.data.academicYearId);
-    if (!year) {
+    if (!year || year.schoolId !== scopedSchoolId) {
       throw new AuthServiceError(404, 'ACADEMIC_YEAR_NOT_FOUND', 'Academic year was not found.');
     }
     if (year.status === 'archived') {
@@ -2408,6 +2480,9 @@ export class AuthService {
         'Archived academic years are read-only and cannot accept new classes or sections.'
       );
     }
+    const normalizedTeacherUid = parsed.data.classTeacherUid || undefined;
+    await this.validateActiveClassTeacher(scopedSchoolId, normalizedTeacherUid);
+
     const classId = deriveClassId(parsed.data.gradeName, parsed.data.sectionName);
     const existing = await this.repo.getClass(scopedSchoolId, classId);
     if (existing && existing.academicYearId === year.id) {
@@ -2417,6 +2492,21 @@ export class AuthService {
         `${parsed.data.gradeName} - ${parsed.data.sectionName} already exists for ${year.label}.`
       );
     }
+    const yearClasses = await this.repo.listClasses(scopedSchoolId, year.id);
+    if (
+      yearClasses.some(
+        (c) =>
+          c.gradeName.toLowerCase() === parsed.data.gradeName.toLowerCase() &&
+          c.sectionName.toLowerCase() === parsed.data.sectionName.toLowerCase()
+      )
+    ) {
+      throw new AuthServiceError(
+        409,
+        'DUPLICATE_CLASS',
+        `${parsed.data.gradeName} - ${parsed.data.sectionName} already exists for ${year.label}.`
+      );
+    }
+
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
     const cls = {
@@ -2427,7 +2517,7 @@ export class AuthService {
       gradeName: parsed.data.gradeName,
       sectionName: parsed.data.sectionName,
       displayName: `${parsed.data.gradeName} - ${parsed.data.sectionName}`,
-      classTeacherUid: parsed.data.classTeacherUid || undefined,
+      classTeacherUid: normalizedTeacherUid,
       capacity: parsed.data.capacity,
       isActive: true,
       createdAtIso: nowIso,
@@ -2467,29 +2557,58 @@ export class AuthService {
       );
     }
     const existing = await this.repo.getClass(scopedSchoolId, classId);
-    if (!existing) {
+    if (!existing || existing.schoolId !== scopedSchoolId) {
       throw new AuthServiceError(404, 'CLASS_NOT_FOUND', 'Class/section was not found.');
     }
     const year = await this.repo.getAcademicYear(scopedSchoolId, existing.academicYearId);
-    if (year?.status === 'archived') {
+    if (!year || year.schoolId !== scopedSchoolId) {
+      throw new AuthServiceError(404, 'ACADEMIC_YEAR_NOT_FOUND', 'Academic year was not found.');
+    }
+    if (year.status === 'archived') {
       throw new AuthServiceError(
         409,
         'ACADEMIC_YEAR_ARCHIVED',
         'Classes belonging to an archived academic year are read-only.'
       );
     }
-    const nowMs = this.now();
+    const nextTeacherUid =
+      parsed.data.classTeacherUid === null
+        ? undefined
+        : parsed.data.classTeacherUid ?? existing.classTeacherUid;
+    if (parsed.data.classTeacherUid && parsed.data.classTeacherUid !== existing.classTeacherUid) {
+      await this.validateActiveClassTeacher(scopedSchoolId, nextTeacherUid);
+    }
+
     const gradeName = parsed.data.gradeName ?? existing.gradeName;
     const sectionName = parsed.data.sectionName ?? existing.sectionName;
+    if (
+      gradeName.toLowerCase() !== existing.gradeName.toLowerCase() ||
+      sectionName.toLowerCase() !== existing.sectionName.toLowerCase()
+    ) {
+      const yearClasses = await this.repo.listClasses(scopedSchoolId, existing.academicYearId);
+      if (
+        yearClasses.some(
+          (c) =>
+            c.id !== existing.id &&
+            c.gradeName.toLowerCase() === gradeName.toLowerCase() &&
+            c.sectionName.toLowerCase() === sectionName.toLowerCase()
+        )
+      ) {
+        throw new AuthServiceError(
+          409,
+          'DUPLICATE_CLASS',
+          `${gradeName} - ${sectionName} already exists for ${year.label}.`
+        );
+      }
+    }
+
+    const nowMs = this.now();
     const next = {
       ...existing,
       gradeName,
       sectionName,
       displayName: `${gradeName} - ${sectionName}`,
-      classTeacherUid:
-        parsed.data.classTeacherUid === null
-          ? undefined
-          : parsed.data.classTeacherUid ?? existing.classTeacherUid,
+      classTeacherUid: nextTeacherUid,
       capacity:
         parsed.data.capacity === null ? undefined : parsed.data.capacity ?? existing.capacity,
       isActive: parsed.data.isActive ?? existing.isActive,
@@ -2533,9 +2652,10 @@ export class AuthService {
         parsed.error.issues[0]?.message || 'Invalid subject details.'
       );
     }
-    if (parsed.data.academicYearId) {
-      const year = await this.repo.getAcademicYear(scopedSchoolId, parsed.data.academicYearId);
-      if (!year) {
+    const normalizedYearId = parsed.data.academicYearId || undefined;
+    if (normalizedYearId) {
+      const year = await this.repo.getAcademicYear(scopedSchoolId, normalizedYearId);
+      if (!year || year.schoolId !== scopedSchoolId) {
         throw new AuthServiceError(404, 'ACADEMIC_YEAR_NOT_FOUND', 'Academic year was not found.');
       }
       if (year.status === 'archived') {
@@ -2546,6 +2666,11 @@ export class AuthService {
         );
       }
     }
+    const normalizedClassIds = parsed.data.classIds
+      ? Array.from(new Set(parsed.data.classIds))
+      : undefined;
+    await this.validateSubjectClassReferences(scopedSchoolId, normalizedYearId, normalizedClassIds);
+
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
     const subject = {
@@ -2554,8 +2679,8 @@ export class AuthService {
       name: parsed.data.name,
       code: parsed.data.code.toUpperCase(),
       department: parsed.data.department || undefined,
-      academicYearId: parsed.data.academicYearId || undefined,
-      classIds: parsed.data.classIds ? Array.from(new Set(parsed.data.classIds)) : undefined,
+      academicYearId: normalizedYearId,
+      classIds: normalizedClassIds,
       isElective: Boolean(parsed.data.isElective),
       combinationGroup: parsed.data.combinationGroup || undefined,
       isActive: true,
@@ -2595,7 +2720,7 @@ export class AuthService {
       );
     }
     const existing = await this.repo.getSubject(scopedSchoolId, subjectId);
-    if (!existing) {
+    if (!existing || existing.schoolId !== scopedSchoolId) {
       throw new AuthServiceError(404, 'SUBJECT_NOT_FOUND', 'Subject was not found.');
     }
     const targetYearId =
@@ -2614,7 +2739,7 @@ export class AuthService {
     }
     if (parsed.data.academicYearId && parsed.data.academicYearId !== existing.academicYearId) {
       const nextYear = await this.repo.getAcademicYear(scopedSchoolId, parsed.data.academicYearId);
-      if (!nextYear) {
+      if (!nextYear || nextYear.schoolId !== scopedSchoolId) {
         throw new AuthServiceError(404, 'ACADEMIC_YEAR_NOT_FOUND', 'Academic year was not found.');
       }
       if (nextYear.status === 'archived') {
@@ -2625,6 +2750,17 @@ export class AuthService {
         );
       }
     }
+    const targetClassIds =
+      parsed.data.classIds !== undefined
+        ? Array.from(new Set(parsed.data.classIds))
+        : existing.classIds;
+    if (
+      parsed.data.classIds !== undefined ||
+      parsed.data.academicYearId !== undefined
+    ) {
+      await this.validateSubjectClassReferences(scopedSchoolId, targetYearId, targetClassIds);
+    }
+
     const nowMs = this.now();
     const next = {
       ...existing,
@@ -2632,10 +2768,7 @@ export class AuthService {
       code: parsed.data.code ? parsed.data.code.toUpperCase() : existing.code,
       department: parsed.data.department ?? existing.department,
       academicYearId: targetYearId,
-      classIds:
-        parsed.data.classIds !== undefined
-          ? Array.from(new Set(parsed.data.classIds))
-          : existing.classIds,
+      classIds: targetClassIds,
       isElective: parsed.data.isElective ?? existing.isElective,
       combinationGroup:
         parsed.data.combinationGroup === null

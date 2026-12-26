@@ -2,11 +2,17 @@ import { describe, it, expect } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 
+interface FirestoreIndexDef {
+  collectionGroup: string;
+  queryScope: string;
+  fields: Array<{ fieldPath: string; order: string }>;
+}
+
 /**
- * Static contract audit for draft Firebase rules (Phase 1).
- * NOTE: Does NOT replace live Firebase Emulator security-rules tests planned for Phase 2/7.
+ * Static contract audit for draft Firebase rules and composite index consistency.
+ * NOTE: Does NOT replace live Firebase Emulator security-rules tests (`npm run test:rules`).
  */
-describe('Draft Firebase security rules contract audit', () => {
+describe('Draft Firebase security rules & index consistency audit', () => {
   const firestoreRules = fs.readFileSync(
     path.resolve(import.meta.dirname, '../../firebase/firestore.rules'),
     'utf8'
@@ -15,6 +21,12 @@ describe('Draft Firebase security rules contract audit', () => {
     path.resolve(import.meta.dirname, '../../firebase/storage.rules'),
     'utf8'
   );
+  const firestoreIndexes = JSON.parse(
+    fs.readFileSync(
+      path.resolve(import.meta.dirname, '../../firebase/firestore.indexes.json'),
+      'utf8'
+    )
+  ) as { indexes: FirestoreIndexDef[] };
 
   it('uses default-deny and enforces teacher class assignment scoping on students and attendance', () => {
     expect(firestoreRules).toContain('match /{document=**}');
@@ -32,9 +44,14 @@ describe('Draft Firebase security rules contract audit', () => {
     expect(firestoreRules).toContain('allow delete: if false;');
   });
 
-  it('prevents school_admin from granting or modifying super_admin user documents', () => {
-    expect(firestoreRules).toContain("request.resource.data.role != 'super_admin' || isSuperAdmin()");
-    expect(firestoreRules).toContain("resource.data.role != 'super_admin' || isSuperAdmin()");
+  it('locks users/{userId} writes strictly to backend Admin SDK while preserving self/admin reads', () => {
+    const usersMatch = firestoreRules.match(/match \/users\/\{userId\} \{[\s\S]*?\}/);
+    expect(usersMatch).not.toBeNull();
+    const block = usersMatch![0];
+    expect(block).toContain('allow read: if belongsToSchool(schoolId) && (request.auth.uid == userId || isAdmin(schoolId));');
+    expect(block).toContain('allow write: if false;');
+    expect(block).not.toContain('allow create:');
+    expect(block).not.toContain('allow update:');
   });
 
   it('gates published results and keeps financial, parent-link, assignment, and audit writes server-only', () => {
@@ -54,11 +71,94 @@ describe('Draft Firebase security rules contract audit', () => {
     expect(storageRules).toContain('5 * 1024 * 1024');
   });
 
-  it('locks Phase 2C school, academic structure, student, and studentHistory writes strictly to backend Admin SDK', () => {
+  it('aligns studentHistory rule to canonical school-scoped path (outside students/{studentId})', () => {
     expect(firestoreRules).toContain('match /academicYears/{yearId}');
     expect(firestoreRules).toContain('match /classes/{classId}');
     expect(firestoreRules).toContain('match /subjects/{subjectId}');
     expect(firestoreRules).toContain('match /studentHistory/{eventId}');
-    expect(firestoreRules).not.toContain('allow create, update: if isAdmin(schoolId) && hasMatchingSchoolId(schoolId);\n        allow delete: if false;\n      }\n\n      // Parent-child links');
+
+    const studentsBlock = firestoreRules.match(/match \/students\/\{studentId\} \{[\s\S]*?\n      \}/);
+    expect(studentsBlock).not.toBeNull();
+    expect(studentsBlock![0]).not.toContain('studentHistory');
+    expect(studentsBlock![0]).toContain('allow write: if false;');
+
+    const historyBlock = firestoreRules.match(/match \/studentHistory\/\{eventId\} \{[\s\S]*?\}/);
+    expect(historyBlock).not.toBeNull();
+    expect(historyBlock![0]).toContain('allow read: if isAdmin(schoolId);');
+    expect(historyBlock![0]).toContain('allow write: if false;');
+  });
+
+  it('contains valid, duplicate-free composite indexes covering studentHistory, staff pagination, and all student pagination queries', () => {
+    const seen = new Set<string>();
+    for (const idx of firestoreIndexes.indexes) {
+      expect(idx.queryScope).toBe('COLLECTION');
+      // Firestore rejects composite index definitions with fewer than 2 fields
+      expect(idx.fields.length).toBeGreaterThanOrEqual(2);
+      const sig = `${idx.collectionGroup}:${idx.fields.map((f) => `${f.fieldPath}:${f.order}`).join(',')}`;
+      expect(seen.has(sig)).toBe(false);
+      seen.add(sig);
+    }
+
+    const hasIndex = (
+      collectionGroup: string,
+      fields: Array<[string, 'ASCENDING' | 'DESCENDING']>
+    ) =>
+      firestoreIndexes.indexes.some(
+        (idx) =>
+          idx.collectionGroup === collectionGroup &&
+          idx.fields.length === fields.length &&
+          fields.every(([fp, order], i) => idx.fields[i].fieldPath === fp && idx.fields[i].order === order)
+      );
+
+    // studentHistory composite indexes matching server/firestoreAuthRepository.ts
+    expect(
+      hasIndex('studentHistory', [
+        ['studentId', 'ASCENDING'],
+        ['createdAtMs', 'DESCENDING'],
+      ])
+    ).toBe(true);
+    expect(
+      hasIndex('studentHistory', [
+        ['studentId', 'ASCENDING'],
+        ['idempotencyKey', 'ASCENDING'],
+      ])
+    ).toBe(true);
+
+    // listStaffAccountsPaginated: all 4 filter combos + orderBy(createdAtIso DESC)
+    const staffCombos: Array<Array<[string, 'ASCENDING' | 'DESCENDING']>> = [
+      [['role', 'ASCENDING'], ['createdAtIso', 'DESCENDING']],
+      [['role', 'ASCENDING'], ['isActive', 'ASCENDING'], ['createdAtIso', 'DESCENDING']],
+      [['role', 'ASCENDING'], ['accountStatus', 'ASCENDING'], ['createdAtIso', 'DESCENDING']],
+      [['role', 'ASCENDING'], ['isActive', 'ASCENDING'], ['accountStatus', 'ASCENDING'], ['createdAtIso', 'DESCENDING']],
+    ];
+    for (const combo of staffCombos) {
+      expect(hasIndex('users', combo)).toBe(true);
+    }
+
+    // listStudentsPaginated: every non-empty subset of optional equality filters × sort field
+    const filterFields = ['academicYear', 'enrollmentStatus', 'classId', 'sectionName'] as const;
+    for (let mask = 1; mask < 1 << filterFields.length; mask += 1) {
+      const active = filterFields.filter((_, bit) => (mask & (1 << bit)) !== 0);
+      const eqFields = active.map((f): [string, 'ASCENDING'] => [f, 'ASCENDING']);
+
+      // Search by name / default orderBy(displayNameLower ASC)
+      expect(hasIndex('students', [...eqFields, ['displayNameLower', 'ASCENDING']])).toBe(true);
+      // Search by admissionCode orderBy(admissionCodeLower ASC)
+      expect(hasIndex('students', [...eqFields, ['admissionCodeLower', 'ASCENDING']])).toBe(true);
+      // No search with classId && sectionName orderBy(rollNumber ASC)
+      if (active.includes('classId') && active.includes('sectionName')) {
+        expect(hasIndex('students', [...eqFields, ['rollNumber', 'ASCENDING']])).toBe(true);
+      }
+    }
+
+    // Hotspot-free .count() aggregation query index
+    expect(
+      hasIndex('students', [
+        ['academicYear', 'ASCENDING'],
+        ['enrollmentStatus', 'ASCENDING'],
+        ['classId', 'ASCENDING'],
+        ['sectionName', 'ASCENDING'],
+      ])
+    ).toBe(true);
   });
 });

@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { createExpressApp } from '../../server/createApp';
-import { createSeededAuthStore } from '../../server/authStore';
+import { createSeededAuthStore, DEMO_SECONDARY_SCHOOL_ID } from '../../server/authStore';
 import { InMemoryAuthRepository } from '../../server/inMemoryAuthRepository';
 import { generateVdaStudentUsername } from '../../server/crypto';
 import { isValidVdaStudentUsername, VDA_STUDENT_USERNAME_REGEX } from '@packages/business-logic';
@@ -401,6 +401,214 @@ describe('Phase 2C-1 — Permanent VDA-XXXXXX Usernames, Branding, Subject Assoc
       );
       expect(editSubInArchived.status).toBe(409);
       expect(editSubInArchived.json.code).toBe('ACADEMIC_YEAR_ARCHIVED');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('enforces cross-entity academic integrity for class teachers, duplicate classes, and subject class/year links', async () => {
+    const ctx = await startTestServer();
+    try {
+      const admin = await bootstrapAdmin(ctx.req);
+
+      // Provision a second school's teacher to verify cross-school reference rejection
+      const otherAdmin = await bootstrapAdmin(ctx.req, DEMO_SECONDARY_SCHOOL_ID);
+      const otherTeacher = await ctx.req<{ staff: { uid: string } }>('/api/admin/staff', {
+        token: otherAdmin.token,
+        body: {
+          schoolId: DEMO_SECONDARY_SCHOOL_ID,
+          displayName: 'Other School Teacher',
+          email: 'other-teacher@vda-demo.invalid',
+          role: 'teacher',
+          initialPassword: 'TeacherPassword123',
+        },
+      });
+      expect(otherTeacher.status).toBe(201);
+
+      // Provision an active teacher and a suspended teacher in primary school
+      const teacher = await ctx.req<{ staff: { uid: string } }>('/api/admin/staff', {
+        token: admin.token,
+        body: {
+          schoolId: DEMO_SCHOOL.id,
+          displayName: 'Active Teacher',
+          email: 'active-teacher@vda-demo.invalid',
+          role: 'teacher',
+          initialPassword: 'TeacherPassword123',
+        },
+      });
+      expect(teacher.status).toBe(201);
+
+      const suspendedTeacher = await ctx.req<{ staff: { uid: string } }>('/api/admin/staff', {
+        token: admin.token,
+        body: {
+          schoolId: DEMO_SCHOOL.id,
+          displayName: 'Suspended Teacher',
+          email: 'suspended-teacher@vda-demo.invalid',
+          role: 'teacher',
+          initialPassword: 'TeacherPassword123',
+        },
+      });
+      expect(suspendedTeacher.status).toBe(201);
+      const suspendRes = await ctx.req(`/api/admin/staff/${suspendedTeacher.json.staff.uid}`, {
+        method: 'PATCH',
+        token: admin.token,
+        body: { accountStatus: 'suspended', statusReason: 'Temporary leave' },
+      });
+      expect(suspendRes.status).toBe(200);
+
+      const yr1 = await ctx.req<{ academicYear: { id: string } }>('/api/admin/academic-years', {
+        token: admin.token,
+        body: { label: '2027-28', startDateIso: '2027-04-01', endDateIso: '2028-03-31' },
+      });
+      const yr2 = await ctx.req<{ academicYear: { id: string } }>('/api/admin/academic-years', {
+        token: admin.token,
+        body: { label: '2028-29', startDateIso: '2028-04-01', endDateIso: '2029-03-31' },
+      });
+      expect(yr1.status).toBe(201);
+      expect(yr2.status).toBe(201);
+
+      // Reject cross-school, non-teacher (admin), and suspended classTeacherUid
+      for (const badTeacherUid of [
+        'missing-teacher-uid',
+        otherTeacher.json.staff.uid,
+        admin.uid,
+        suspendedTeacher.json.staff.uid,
+      ]) {
+        const res = await ctx.req<{ code: string }>('/api/admin/classes', {
+          token: admin.token,
+          body: {
+            academicYearId: yr1.json.academicYear.id,
+            gradeName: 'Class X',
+            sectionName: 'Section A',
+            classTeacherUid: badTeacherUid,
+          },
+        });
+        expect(res.status).toBe(400);
+        expect(res.json.code).toBe('INVALID_CLASS_TEACHER');
+      }
+
+      // Accept valid active same-school teacher
+      const cls1 = await ctx.req<{ classSection: { id: string } }>('/api/admin/classes', {
+        token: admin.token,
+        body: {
+          academicYearId: yr1.json.academicYear.id,
+          gradeName: 'Class X',
+          sectionName: 'Section A',
+          classTeacherUid: teacher.json.staff.uid,
+        },
+      });
+      expect(cls1.status).toBe(201);
+
+      const cls2 = await ctx.req<{ classSection: { id: string } }>('/api/admin/classes', {
+        token: admin.token,
+        body: {
+          academicYearId: yr1.json.academicYear.id,
+          gradeName: 'Class X',
+          sectionName: 'Section B',
+        },
+      });
+      expect(cls2.status).toBe(201);
+
+      // Reject duplicate grade/section rename inside same academic year
+      const dupRename = await ctx.req<{ code: string }>(
+        `/api/admin/classes/${cls2.json.classSection.id}`,
+        {
+          method: 'PATCH',
+          token: admin.token,
+          body: { gradeName: 'Class X', sectionName: 'Section A' },
+        }
+      );
+      expect(dupRename.status).toBe(409);
+      expect(dupRename.json.code).toBe('DUPLICATE_CLASS');
+
+      // Reject invalid classTeacherUid on updateClass
+      const badTeacherUpdate = await ctx.req<{ code: string }>(
+        `/api/admin/classes/${cls2.json.classSection.id}`,
+        {
+          method: 'PATCH',
+          token: admin.token,
+          body: { classTeacherUid: otherTeacher.json.staff.uid },
+        }
+      );
+      expect(badTeacherUpdate.status).toBe(400);
+      expect(badTeacherUpdate.json.code).toBe('INVALID_CLASS_TEACHER');
+
+      // Create class in yr2 and verify subject rejects nonexistent or cross-year classIds
+      const clsYr2 = await ctx.req<{ classSection: { id: string } }>('/api/admin/classes', {
+        token: admin.token,
+        body: {
+          academicYearId: yr2.json.academicYear.id,
+          gradeName: 'Class XI',
+          sectionName: 'Section A',
+        },
+      });
+      expect(clsYr2.status).toBe(201);
+
+      const badClassRef = await ctx.req<{ code: string }>('/api/admin/subjects', {
+        token: admin.token,
+        body: {
+          name: 'Physics',
+          code: 'PHY-1',
+          academicYearId: yr1.json.academicYear.id,
+          classIds: ['nonexistent-class'],
+        },
+      });
+      expect(badClassRef.status).toBe(400);
+      expect(badClassRef.json.code).toBe('INVALID_CLASS_REFERENCE');
+
+      const mismatchYear = await ctx.req<{ code: string }>('/api/admin/subjects', {
+        token: admin.token,
+        body: {
+          name: 'Physics',
+          code: 'PHY-2',
+          academicYearId: yr1.json.academicYear.id,
+          classIds: [clsYr2.json.classSection.id],
+        },
+      });
+      expect(mismatchYear.status).toBe(400);
+      expect(mismatchYear.json.code).toBe('CLASS_ACADEMIC_YEAR_MISMATCH');
+
+      // Create valid subject in yr1 linked to cls1, then reject moving academicYearId to yr2 with stale cls1
+      const validSub = await ctx.req<{ subject: { id: string } }>('/api/admin/subjects', {
+        token: admin.token,
+        body: {
+          name: 'Chemistry',
+          code: 'CHM-1',
+          academicYearId: yr1.json.academicYear.id,
+          classIds: [cls1.json.classSection.id],
+        },
+      });
+      expect(validSub.status).toBe(201);
+
+      const staleMove = await ctx.req<{ code: string }>(
+        `/api/admin/subjects/${validSub.json.subject.id}`,
+        {
+          method: 'PATCH',
+          token: admin.token,
+          body: { academicYearId: yr2.json.academicYear.id },
+        }
+      );
+      expect(staleMove.status).toBe(400);
+      expect(staleMove.json.code).toBe('CLASS_ACADEMIC_YEAR_MISMATCH');
+
+      // Archive yr2 and reject linking a school-wide subject to archived class clsYr2
+      const archYr2 = await ctx.req(`/api/admin/academic-years/${yr2.json.academicYear.id}`, {
+        method: 'PATCH',
+        token: admin.token,
+        body: { status: 'archived' },
+      });
+      expect(archYr2.status).toBe(200);
+
+      const archivedClassLink = await ctx.req<{ code: string }>('/api/admin/subjects', {
+        token: admin.token,
+        body: {
+          name: 'Biology',
+          code: 'BIO-1',
+          classIds: [clsYr2.json.classSection.id],
+        },
+      });
+      expect(archivedClassLink.status).toBe(409);
+      expect(archivedClassLink.json.code).toBe('ACADEMIC_YEAR_ARCHIVED');
     } finally {
       await ctx.close();
     }

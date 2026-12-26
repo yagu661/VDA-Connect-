@@ -191,6 +191,8 @@ export class FirestoreAuthRepository implements AuthRepository {
       .doc(`${teacherUid}_${classId}`);
   }
 
+  // Canonical school-scoped path: /schools/{schoolId}/studentHistory/{eventId}
+  // Matches firebase/firestore.rules and supports tenant-scoped idempotency queries.
   private studentHistoryRef(schoolId: string, eventId: string) {
     return this.schoolRef(schoolId).collection('studentHistory').doc(eventId);
   }
@@ -2786,14 +2788,66 @@ export class FirestoreAuthRepository implements AuthRepository {
     cls: StoredClassSection,
     audit: AuditLogWithTimestamp
   ): Promise<AtomicOutcome<StoredClassSection>> {
-    await this.db.runTransaction(async (tx) => {
+    if (cls.schoolId !== schoolId) {
+      return {
+        ok: false,
+        code: 'CROSS_SCHOOL_DENIED',
+        statusCode: 403,
+        message: 'Class record schoolId does not match target school.',
+      };
+    }
+    return this.db.runTransaction(async (tx) => {
+      const [yearSnap, teacherSnap] = await Promise.all([
+        tx.get(this.academicYearRef(schoolId, cls.academicYearId)),
+        cls.classTeacherUid
+          ? tx.get(this.userRef(schoolId, cls.classTeacherUid))
+          : Promise.resolve(null),
+      ]);
+      if (!yearSnap.exists || (yearSnap.data() as StoredAcademicYear).schoolId !== schoolId) {
+        return {
+          ok: false,
+          code: 'ACADEMIC_YEAR_NOT_FOUND',
+          statusCode: 404,
+          message: 'Academic year was not found in this school.',
+        };
+      }
+      if ((yearSnap.data() as StoredAcademicYear).status === 'archived') {
+        return {
+          ok: false,
+          code: 'ACADEMIC_YEAR_ARCHIVED',
+          statusCode: 409,
+          message: 'Archived academic years are read-only and cannot modify classes.',
+        };
+      }
+      if (cls.classTeacherUid) {
+        const teacher = teacherSnap?.exists
+          ? (teacherSnap.data() as StoredUserAccount)
+          : null;
+        const teacherStatus = teacher
+          ? teacher.accountStatus ?? (teacher.isActive ? 'active' : 'deactivated')
+          : null;
+        if (
+          !teacher ||
+          teacher.schoolId !== schoolId ||
+          teacher.role !== 'teacher' ||
+          !teacher.isActive ||
+          teacherStatus !== 'active'
+        ) {
+          return {
+            ok: false,
+            code: 'INVALID_CLASS_TEACHER',
+            statusCode: 400,
+            message: 'Assigned class teacher must be an active teacher in this school.',
+          };
+        }
+      }
       tx.set(this.classRef(schoolId, cls.id), stripUndefined({ ...cls }));
       tx.set(
         this.auditLogRef(schoolId, audit.id),
         stripUndefined({ ...audit, createdAtMs: audit.createdAtMs ?? Date.now() })
       );
+      return { ok: true, value: cls };
     });
-    return { ok: true, value: cls };
   }
 
   /**
@@ -2834,13 +2888,30 @@ export class FirestoreAuthRepository implements AuthRepository {
     subject: StoredSubject,
     audit: AuditLogWithTimestamp
   ): Promise<AtomicOutcome<StoredSubject>> {
+    if (subject.schoolId !== schoolId) {
+      return {
+        ok: false,
+        code: 'CROSS_SCHOOL_DENIED',
+        statusCode: 403,
+        message: 'Subject record schoolId does not match target school.',
+      };
+    }
     return this.db.runTransaction(async (tx) => {
-      const dupSnap = await tx.get(
-        this.schoolRef(schoolId)
-          .collection('subjects')
-          .where('code', '==', subject.code)
-          .limit(2)
-      );
+      const uniqueClassIds = Array.from(new Set(subject.classIds ?? []));
+      const [dupSnap, existingSubSnap, targetYearSnap, ...classSnaps] = await Promise.all([
+        tx.get(
+          this.schoolRef(schoolId)
+            .collection('subjects')
+            .where('code', '==', subject.code)
+            .limit(2)
+        ),
+        tx.get(this.subjectRef(schoolId, subject.id)),
+        subject.academicYearId
+          ? tx.get(this.academicYearRef(schoolId, subject.academicYearId))
+          : Promise.resolve(null),
+        ...uniqueClassIds.map((cid) => tx.get(this.classRef(schoolId, cid))),
+      ]);
+
       if (dupSnap.docs.some((d) => d.id !== subject.id)) {
         return {
           ok: false,
@@ -2849,6 +2920,88 @@ export class FirestoreAuthRepository implements AuthRepository {
           message: `Subject code "${subject.code}" already exists in this school.`,
         };
       }
+
+      const prevYearId = existingSubSnap.exists
+        ? (existingSubSnap.data() as StoredSubject).academicYearId
+        : undefined;
+      const classYears = classSnaps
+        .filter((cs) => cs.exists)
+        .map((cs) => (cs.data() as StoredClassSection).academicYearId);
+      const extraYearIds = Array.from(
+        new Set(
+          [prevYearId, ...classYears].filter(
+            (id): id is string => Boolean(id) && id !== subject.academicYearId
+          )
+        )
+      );
+      const extraYearSnaps =
+        extraYearIds.length > 0
+          ? await Promise.all(extraYearIds.map((yid) => tx.get(this.academicYearRef(schoolId, yid))))
+          : [];
+      const yearMap = new Map<string, StoredAcademicYear>();
+      if (targetYearSnap?.exists) {
+        yearMap.set(targetYearSnap.id, targetYearSnap.data() as StoredAcademicYear);
+      }
+      for (const snap of extraYearSnaps) {
+        if (snap.exists) yearMap.set(snap.id, snap.data() as StoredAcademicYear);
+      }
+
+      if (prevYearId && yearMap.get(prevYearId)?.status === 'archived') {
+        return {
+          ok: false,
+          code: 'ACADEMIC_YEAR_ARCHIVED',
+          statusCode: 409,
+          message: 'Subjects scoped to an archived academic year are read-only.',
+        };
+      }
+      if (subject.academicYearId) {
+        const targetYear = yearMap.get(subject.academicYearId);
+        if (!targetYear || targetYear.schoolId !== schoolId) {
+          return {
+            ok: false,
+            code: 'ACADEMIC_YEAR_NOT_FOUND',
+            statusCode: 404,
+            message: 'Academic year was not found in this school.',
+          };
+        }
+        if (targetYear.status === 'archived') {
+          return {
+            ok: false,
+            code: 'ACADEMIC_YEAR_ARCHIVED',
+            statusCode: 409,
+            message: 'Subjects cannot be linked to an archived academic year.',
+          };
+        }
+      }
+      for (let i = 0; i < uniqueClassIds.length; i += 1) {
+        const cs = classSnaps[i];
+        if (!cs.exists || (cs.data() as StoredClassSection).schoolId !== schoolId) {
+          return {
+            ok: false,
+            code: 'INVALID_CLASS_REFERENCE',
+            statusCode: 400,
+            message: `Referenced class "${uniqueClassIds[i]}" does not exist in this school.`,
+          };
+        }
+        const cls = cs.data() as StoredClassSection;
+        if (subject.academicYearId && cls.academicYearId !== subject.academicYearId) {
+          return {
+            ok: false,
+            code: 'CLASS_ACADEMIC_YEAR_MISMATCH',
+            statusCode: 400,
+            message: `Referenced class "${cls.displayName}" does not belong to the selected academic year.`,
+          };
+        }
+        if (yearMap.get(cls.academicYearId)?.status === 'archived') {
+          return {
+            ok: false,
+            code: 'ACADEMIC_YEAR_ARCHIVED',
+            statusCode: 409,
+            message: `Referenced class "${cls.displayName}" belongs to an archived academic year.`,
+          };
+        }
+      }
+
       tx.set(this.subjectRef(schoolId, subject.id), stripUndefined({ ...subject }));
       tx.set(
         this.auditLogRef(schoolId, audit.id),
