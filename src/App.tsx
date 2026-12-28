@@ -188,7 +188,7 @@ export default function App() {
                 </span>
               </div>
               <div className="hidden lg:flex items-center gap-2 text-sm text-ink-secondary whitespace-nowrap">
-                <span>Phase 2C-1</span>
+                <span>Phase 2C-2</span>
                 <span aria-hidden="true" className="text-ink-muted">/</span>
                 <span className="font-medium text-ink">{currentNav.label}</span>
               </div>

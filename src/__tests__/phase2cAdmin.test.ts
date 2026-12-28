@@ -150,68 +150,34 @@ describe('Phase 2C — School Administration, Student Lifecycle & Dual Parent/St
       expect(childrenRes.json.children).toHaveLength(1);
       expect(childrenRes.json.children[0].initialCredentialIssued).toBe(false);
 
-      // Parent issues initial student password
-      const firstCred = await ctx.req<{ username: string; oneTimePassword: string }>(
+      // Parent-only policy blocks student credential issuance & independent student authentication
+      const firstCred = await ctx.req<{ code: string }>(
         `/api/parent/students/${createdStu.json.student.studentId}/reset-password`,
         { method: 'POST', token: parent.token }
       );
-      expect(firstCred.status).toBe(200);
-      expect(firstCred.json.oneTimePassword.length).toBeGreaterThanOrEqual(12);
+      expect(firstCred.status).toBe(403);
+      expect(firstCred.json.code).toBe('STUDENT_LOGIN_DISABLED');
 
-      // Student signs in independently
-      const stuLogin1 = await ctx.req<{ accessToken: string }>('/api/auth/login/student', {
+      const stuLogin1 = await ctx.req<{ code: string }>('/api/auth/login/student', {
         body: {
           schoolId: DEMO_SCHOOL.id,
-          username: firstCred.json.username,
-          password: firstCred.json.oneTimePassword,
+          username: createdStu.json.student.username,
+          password: 'AnyPassword123',
         },
       });
-      expect(stuLogin1.status).toBe(200);
+      expect(stuLogin1.status).toBe(403);
+      expect(stuLogin1.json.code).toBe('STUDENT_LOGIN_DISABLED');
 
-      // Student reads own read-only profile
-      const stuProfile = await ctx.req<{
-        profile: { admissionCode: string; studentCanChangePassword: boolean; enrollmentStatus: string };
-      }>('/api/student/profile', { token: stuLogin1.json.accessToken });
-      expect(stuProfile.status).toBe(200);
-      expect(stuProfile.json.profile.admissionCode).toBe('DEMO-2026-8801');
-      expect(stuProfile.json.profile.studentCanChangePassword).toBe(false);
-      expect(stuProfile.json.profile.enrollmentStatus).toBe('active');
+      // Student profile & self password change cannot be accessed without active authorized session
+      const stuProfile = await ctx.req('/api/student/profile', { token: parent.token });
+      expect(stuProfile.status).toBe(403);
 
-      // Student self password change remains permanently blocked
       const selfChange = await ctx.req('/api/student/password/change', {
         method: 'POST',
-        token: stuLogin1.json.accessToken,
-        body: { currentPassword: firstCred.json.oneTimePassword, newPassword: 'NewPassword123' },
+        token: parent.token,
+        body: { currentPassword: 'OldPassword123', newPassword: 'NewPassword123' },
       });
       expect(selfChange.status).toBe(403);
-
-      // Parent rotates password -> old student session & old password invalidated immediately
-      const secondCred = await ctx.req<{ oneTimePassword: string }>(
-        `/api/parent/students/${createdStu.json.student.studentId}/reset-password`,
-        { method: 'POST', token: parent.token }
-      );
-      expect(secondCred.status).toBe(200);
-
-      const staleSession = await ctx.req('/api/student/profile', { token: stuLogin1.json.accessToken });
-      expect(staleSession.status).toBe(401);
-
-      const oldPassLogin = await ctx.req('/api/auth/login/student', {
-        body: {
-          schoolId: DEMO_SCHOOL.id,
-          username: firstCred.json.username,
-          password: firstCred.json.oneTimePassword,
-        },
-      });
-      expect(oldPassLogin.status).toBe(401);
-
-      const newPassLogin = await ctx.req('/api/auth/login/student', {
-        body: {
-          schoolId: DEMO_SCHOOL.id,
-          username: firstCred.json.username,
-          password: secondCred.json.oneTimePassword,
-        },
-      });
-      expect(newPassLogin.status).toBe(200);
     } finally {
       await ctx.close();
     }
@@ -376,6 +342,17 @@ describe('Phase 2C — School Administration, Student Lifecycle & Dual Parent/St
       );
       expect(historyRes.json.events.filter((e) => e.eventType === 'profile_corrected')).toHaveLength(1);
 
+      // Create target class before bulk reassignment (Stage 2 integrity requirement)
+      const targetCls = await ctx.req<{ classSection: { id: string } }>('/api/admin/classes', {
+        token: admin.token,
+        body: {
+          academicYearId: 'ay-2026-27',
+          gradeName: 'Class VI',
+          sectionName: 'Section A',
+        },
+      });
+      expect(targetCls.status).toBe(201);
+
       // Bulk reassign idempotency
       const bulk1 = await ctx.req<{ updatedCount: number; skippedAlreadyApplied: number }>(
         '/api/admin/students/reassign-class',
@@ -383,7 +360,7 @@ describe('Phase 2C — School Administration, Student Lifecycle & Dual Parent/St
           token: admin.token,
           body: {
             studentIds: [s1.json.student.studentId, s2.json.student.studentId],
-            targetClassId: 'cls-6a',
+            targetClassId: targetCls.json.classSection.id,
             targetClassName: 'Class VI',
             targetSectionName: 'Section A',
             targetAcademicYear: '2026-27',
@@ -401,7 +378,7 @@ describe('Phase 2C — School Administration, Student Lifecycle & Dual Parent/St
           token: admin.token,
           body: {
             studentIds: [s1.json.student.studentId, s2.json.student.studentId],
-            targetClassId: 'cls-6a',
+            targetClassId: targetCls.json.classSection.id,
             targetClassName: 'Class VI',
             targetSectionName: 'Section A',
             targetAcademicYear: '2026-27',
@@ -531,20 +508,22 @@ describe('Phase 2C — School Administration, Student Lifecycle & Dual Parent/St
       expect(classesAfterCreate.json.classes.find((c) => c.id === clsRes.json.classSection.id)?.activeStudentCount).toBe(1);
 
       const parent = await registerDemoParent(ctx.req, ctx.sms, '9000009901');
-      const cred = await ctx.req<{ oneTimePassword: string }>(
+      const cred = await ctx.req<{ code: string }>(
         `/api/parent/students/${stu.json.student.studentId}/reset-password`,
         { method: 'POST', token: parent.token }
       );
-      expect(cred.status).toBe(200);
+      expect(cred.status).toBe(403);
+      expect(cred.json.code).toBe('STUDENT_LOGIN_DISABLED');
 
-      const stuLogin = await ctx.req<{ accessToken: string }>('/api/auth/login/student', {
+      const stuLogin = await ctx.req<{ code: string }>('/api/auth/login/student', {
         body: {
           schoolId: DEMO_SCHOOL.id,
           username: stu.json.student.username,
-          password: cred.json.oneTimePassword,
+          password: 'AnyPassword123',
         },
       });
-      expect(stuLogin.status).toBe(200);
+      expect(stuLogin.status).toBe(403);
+      expect(stuLogin.json.code).toBe('STUDENT_LOGIN_DISABLED');
 
       // Transfer student out
       const transfer = await ctx.req(`/api/admin/students/${stu.json.student.studentId}/lifecycle`, {
@@ -558,25 +537,24 @@ describe('Phase 2C — School Administration, Student Lifecycle & Dual Parent/St
       });
       expect(transfer.status).toBe(200);
 
-      // Session revoked, login blocked, reset blocked, count dropped to 0
-      expect((await ctx.req('/api/student/profile', { token: stuLogin.json.accessToken })).status).toBe(401);
+      // Login & reset remain blocked, count dropped to 0
       expect(
         (
           await ctx.req('/api/auth/login/student', {
             body: {
               schoolId: DEMO_SCHOOL.id,
               username: stu.json.student.username,
-              password: cred.json.oneTimePassword,
+              password: 'AnyPassword123',
             },
           })
         ).status
-      ).toBe(401);
+      ).toBe(403);
       const blockedReset = await ctx.req<{ code: string }>(
         `/api/parent/students/${stu.json.student.studentId}/reset-password`,
         { method: 'POST', token: parent.token }
       );
-      expect(blockedReset.status).toBe(409);
-      expect(blockedReset.json.code).toBe('STUDENT_INACTIVE');
+      expect(blockedReset.status).toBe(403);
+      expect(blockedReset.json.code).toBe('STUDENT_LOGIN_DISABLED');
 
       const classesAfterTransfer = await ctx.req<{ classes: Array<{ id: string; activeStudentCount: number }> }>(
         '/api/admin/classes',

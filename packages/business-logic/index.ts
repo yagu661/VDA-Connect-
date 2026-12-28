@@ -19,6 +19,8 @@ export type PermissionAction =
   | 'manage_parents'
   | 'approve_parent_links'
   | 'publish_verified_exam_dates'
+  | 'view_teacher_workspace'
+  | 'view_assigned_class_roster'
   | 'take_class_attendance'
   | 'publish_homework'
   | 'enter_marks'
@@ -48,9 +50,17 @@ export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[
     'manage_fees',
     'view_audit_logs',
   ],
-  teacher: ['take_class_attendance', 'publish_homework', 'enter_marks'],
+  teacher: [
+    'view_teacher_workspace',
+    'view_assigned_class_roster',
+    'take_class_attendance',
+    'publish_homework',
+    'enter_marks',
+  ],
   parent: ['view_child_dashboard', 'reset_linked_student_password'],
-  student: ['view_own_student_dashboard'],
+  // Student independent login is DISABLED by final product policy (INDEPENDENT_STUDENT_LOGIN_ENABLED = false).
+  // Historical records are preserved safely without allowing authentication.
+  student: [],
   accountant: ['manage_fees', 'view_audit_logs'],
 };
 
@@ -175,7 +185,24 @@ export function canParentAccessStudent(params: {
   );
 }
 
-/** Students can never initiate their own password reset; only verified parents can. */
+/**
+ * FINAL PRODUCT POLICY (Phase 2C-2): Parent-only access.
+ * Students do NOT receive independent login access and cannot authenticate directly.
+ * Historical student records and username locks are preserved safely without enabling login.
+ */
+export const INDEPENDENT_STUDENT_LOGIN_ENABLED = false as const;
+
+export function isStudentLoginAllowed(enabled: boolean = INDEPENDENT_STUDENT_LOGIN_ENABLED): boolean {
+  return enabled === true;
+}
+
+export function isInactiveStudentEnrollmentStatus(
+  status?: 'active' | 'transferred' | 'withdrawn' | 'graduated' | string
+): boolean {
+  return status === 'transferred' || status === 'withdrawn' || status === 'graduated';
+}
+
+/** Students can never initiate their own password reset; only verified parents can when enabled. */
 export function canInitiateStudentPasswordReset(actorRole: UserRole): boolean {
   return actorRole === 'parent';
 }

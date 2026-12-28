@@ -7,6 +7,7 @@ import {
   History,
   ShieldCheck,
   UserPlus,
+  Users,
 } from 'lucide-react';
 import { Button, Card, EmptyState, Input } from '@packages/ui';
 import type {
@@ -18,6 +19,7 @@ import type {
 import { authApi, type AuthPublicStatus } from './authApi';
 import { AdminSchoolAcademicsTab } from './AdminSchoolAcademicsTab';
 import { AdminStudentsTab } from './AdminStudentsTab';
+import { AdminParentsTab } from './AdminParentsTab';
 import { AdminImportsTab } from './AdminImportsTab';
 import { AdminStaffTab } from './AdminStaffTab';
 
@@ -32,7 +34,7 @@ interface AdminAccountsPanelProps {
   onNavigateSignIn: () => void;
 }
 
-type AdminTab = 'school' | 'students' | 'import' | 'staff' | 'audit';
+type AdminTab = 'school' | 'students' | 'parents' | 'import' | 'staff' | 'audit';
 
 const ROLE_LABELS: Record<UserRole, string> = {
   super_admin: 'Super Admin',
@@ -255,6 +257,7 @@ export function AdminAccountsPanel({
           [
             { id: 'school', label: 'School & Academics', icon: Building2 },
             { id: 'students', label: 'Students', icon: GraduationCap },
+            { id: 'parents', label: 'Parents & Links', icon: Users },
             { id: 'import', label: 'Roster Imports', icon: FileSpreadsheet },
             { id: 'staff', label: 'Staff & Assignments', icon: UserPlus },
             { id: 'audit', label: 'Audit Logs', icon: History },
@@ -297,6 +300,16 @@ export function AdminAccountsPanel({
           accessToken={accessToken}
           schoolId={schoolId}
           academicYear={academicYear}
+          onDataChanged={() => {
+            void loadAuditLogs(null);
+          }}
+        />
+      )}
+
+      {adminTab === 'parents' && (
+        <AdminParentsTab
+          accessToken={accessToken}
+          schoolId={schoolId}
           onDataChanged={() => {
             void loadAuditLogs(null);
           }}

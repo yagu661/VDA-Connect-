@@ -807,6 +807,77 @@ export function createApiRouter(options?: CreateAppOptions) {
     })
   );
 
+  // Phase 2C-2 Stage 3: Admin Parent Directory, Status Lifecycle & Link Approval
+  router.get(
+    '/admin/parents',
+    withAuth(async (req, res) => {
+      const accountStatus =
+        req.query.accountStatus === 'active' ||
+        req.query.accountStatus === 'suspended' ||
+        req.query.accountStatus === 'deactivated'
+          ? req.query.accountStatus
+          : undefined;
+      const isActive =
+        req.query.isActive === 'true' ? true : req.query.isActive === 'false' ? false : undefined;
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const cursor =
+        typeof req.query.cursor === 'string' && req.query.cursor.trim()
+          ? req.query.cursor.trim()
+          : undefined;
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const page = await service.listParentsPaginated(
+        req.authUser!,
+        requestedSchoolFromQuery(req),
+        {
+          accountStatus,
+          isActive,
+          search,
+          limit: Number.isFinite(limitRaw) ? limitRaw : undefined,
+          cursor,
+        }
+      );
+      res.json({ parents: page.items, nextCursor: page.nextCursor, hasMore: page.hasMore });
+    })
+  );
+
+  router.get(
+    '/admin/parents/:parentUid',
+    withAuth(async (req, res) => {
+      const detail = await service.getParentDetail(
+        req.authUser!,
+        requestedSchoolFromQuery(req),
+        String(req.params.parentUid)
+      );
+      res.json(detail);
+    })
+  );
+
+  router.patch(
+    '/admin/parents/:parentUid',
+    withAuth(async (req, res) => {
+      const parent = await service.updateParentAccountStatus(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.parentUid),
+        req.body
+      );
+      res.json({ parent });
+    })
+  );
+
+  router.patch(
+    '/admin/parent-links/:linkId/approve',
+    withAuth(async (req, res) => {
+      const link = await service.approveParentLink(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.linkId),
+        req.body
+      );
+      res.json({ link });
+    })
+  );
+
   router.post(
     '/admin/staff',
     withAuth(async (req, res) => {
@@ -863,6 +934,56 @@ export function createApiRouter(options?: CreateAppOptions) {
         req.body
       );
       res.json({ assignments });
+    })
+  );
+
+  // Phase 2C-2 Stage 4: Read-only teacher workspace endpoints (strictly scoped to verified session)
+  router.get(
+    '/teacher/me/profile',
+    withAuth(async (req, res) => {
+      const profile = await service.getTeacherWorkspaceProfile(req.authUser!);
+      res.json({ profile });
+    })
+  );
+
+  router.get(
+    '/teacher/me/assignments',
+    withAuth(async (req, res) => {
+      const assignments = await service.listTeacherWorkspaceAssignments(req.authUser!);
+      res.json({ assignments });
+    })
+  );
+
+  router.get(
+    '/teacher/classes/:classId',
+    withAuth(async (req, res) => {
+      const classDetail = await service.getTeacherAssignedClassDetail(
+        req.authUser!,
+        String(req.params.classId)
+      );
+      res.json({ classDetail });
+    })
+  );
+
+  router.get(
+    '/teacher/classes/:classId/students',
+    withAuth(async (req, res) => {
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const cursor =
+        typeof req.query.cursor === 'string' && req.query.cursor.trim()
+          ? req.query.cursor.trim()
+          : undefined;
+      const page = await service.listTeacherAssignedClassStudents(
+        req.authUser!,
+        String(req.params.classId),
+        Number.isFinite(limitRaw) ? limitRaw : undefined,
+        cursor
+      );
+      res.json({
+        students: page.items,
+        nextCursor: page.nextCursor,
+        hasMore: page.hasMore,
+      });
     })
   );
 

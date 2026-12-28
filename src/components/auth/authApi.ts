@@ -7,6 +7,8 @@ import type {
   OneTimeStudentCredential,
   OtpVerifyResponse,
   ParentChildLink,
+  ParentDetailDTO,
+  ParentDirectoryItemDTO,
   ParentRegistrationCompleteResponse,
   ParentRegistrationInitResponse,
   SchoolProfileDTO,
@@ -22,6 +24,10 @@ import type {
   StudentSummaryDTO,
   SubjectDTO,
   TeacherAssignmentDTO,
+  TeacherClassDetailDTO,
+  TeacherClassStudentRowDTO,
+  TeacherWorkspaceAssignmentDTO,
+  TeacherWorkspaceProfileDTO,
   UserRole,
 } from '@packages/types';
 
@@ -45,6 +51,7 @@ export interface AuthPublicStatus {
   ephemeralPreviewSecrets: boolean;
   adminBootstrapRequired: boolean;
   adminEnvOverrideActive: boolean;
+  independentStudentLoginEnabled?: boolean;
   productionReady?: boolean;
 }
 
@@ -57,12 +64,17 @@ export interface LinkedChildSummary {
   rollNumber?: number;
   academicYear?: string;
   enrollmentStatus?: StudentEnrollmentStatus;
+  isActiveEnrollment?: boolean;
+  classTeacherName?: string;
+  subjects?: Array<{ name: string; code: string }>;
   username: string;
   relationship: 'mother' | 'father' | 'guardian';
   initialCredentialIssued?: boolean;
   resetCount: number;
   lastResetAtIso?: string;
   studentCanChangePassword: false;
+  studentLoginEnabled?: boolean;
+  canResetStudentPassword?: boolean;
 }
 
 export interface RolePermissionsMatrixResponse {
@@ -607,6 +619,49 @@ export const authApi = {
       { method: 'PATCH', token, body }
     ),
 
+  approveParentLink: (
+    token: string,
+    linkId: string,
+    body: { schoolId?: string; note?: string } = {}
+  ) =>
+    apiRequest<{ link: ParentChildLink }>(
+      `/api/admin/parent-links/${encodeURIComponent(linkId)}/approve`,
+      { method: 'PATCH', token, body }
+    ),
+
+  // Phase 2C-2: Parent Directory & Status Lifecycle
+  listParents: (
+    token: string,
+    schoolId: string,
+    params: {
+      accountStatus?: StaffAccountStatus;
+      isActive?: boolean;
+      search?: string;
+      limit?: number;
+      cursor?: string;
+    } = {}
+  ) =>
+    apiRequest<{ parents: ParentDirectoryItemDTO[] } & PaginatedResponse>(
+      `/api/admin/parents${buildQuery({ schoolId, ...params })}`,
+      { token }
+    ),
+
+  getParentDetail: (token: string, parentUid: string, schoolId?: string) =>
+    apiRequest<ParentDetailDTO>(
+      `/api/admin/parents/${encodeURIComponent(parentUid)}${buildQuery({ schoolId })}`,
+      { token }
+    ),
+
+  updateParentStatus: (
+    token: string,
+    parentUid: string,
+    body: { schoolId?: string; accountStatus: StaffAccountStatus; statusReason: string }
+  ) =>
+    apiRequest<{ parent: ParentDirectoryItemDTO }>(
+      `/api/admin/parents/${encodeURIComponent(parentUid)}`,
+      { method: 'PATCH', token, body }
+    ),
+
   // Resumable CSV/XLSX roster imports
   listImportJobs: (token: string, schoolId?: string, limit = 25) =>
     apiRequest<{ imports: StudentImportJobSummary[] }>(
@@ -652,6 +707,31 @@ export const authApi = {
     apiRequest<StudentImportCommitResult>(
       `/api/admin/students/import/${encodeURIComponent(importId)}/resume`,
       { token, body }
+    ),
+
+  // Phase 2C-2 Stage 4: Read-only teacher workspace
+  getTeacherProfile: (token: string) =>
+    apiRequest<{ profile: TeacherWorkspaceProfileDTO }>('/api/teacher/me/profile', { token }),
+
+  listTeacherWorkspaceAssignments: (token: string) =>
+    apiRequest<{ assignments: TeacherWorkspaceAssignmentDTO[] }>('/api/teacher/me/assignments', {
+      token,
+    }),
+
+  getTeacherClassDetail: (token: string, classId: string) =>
+    apiRequest<{ classDetail: TeacherClassDetailDTO }>(
+      `/api/teacher/classes/${encodeURIComponent(classId)}`,
+      { token }
+    ),
+
+  listTeacherClassStudents: (
+    token: string,
+    classId: string,
+    params: { limit?: number; cursor?: string } = {}
+  ) =>
+    apiRequest<{ students: TeacherClassStudentRowDTO[] } & PaginatedResponse>(
+      `/api/teacher/classes/${encodeURIComponent(classId)}/students${buildQuery(params)}`,
+      { token }
     ),
 
   // Audit logs (paginated + filterable)

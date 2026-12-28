@@ -23,14 +23,17 @@ import {
   type ExistingAdmissionLockSummary,
   type FailedLoginRecord,
   type ImportJobFailureDetails,
+  type ApproveParentLinkInput,
   type LinkParentToStudentInput,
   type PageResult,
   type ParentChildLinkRecord,
+  type ParentPageQuery,
   type ReassignStudentsClassInput,
   type ResetStudentPasswordInput,
   type ResetStudentPasswordOutput,
   type RevokeParentLinkInput,
   type StaffPageQuery,
+  type UpdateParentAccountStatusInput,
   type StudentHistoryPageQuery,
   type StudentLifecycleTransitionInput,
   type StudentPageQuery,
@@ -1309,7 +1312,11 @@ export class InMemoryAuthRepository implements AuthRepository {
     }
 
     const enrollmentStatus = student.enrollmentStatus ?? 'active';
-    if (enrollmentStatus === 'transferred' || enrollmentStatus === 'withdrawn') {
+    if (
+      enrollmentStatus === 'transferred' ||
+      enrollmentStatus === 'withdrawn' ||
+      enrollmentStatus === 'graduated'
+    ) {
       return {
         ok: false,
         code: 'STUDENT_INACTIVE',
@@ -1844,6 +1851,19 @@ export class InMemoryAuthRepository implements AuthRepository {
   async replaceTeacherAssignmentsAtomic(
     input: UpsertTeacherAssignmentsInput
   ): Promise<AtomicOutcome<StoredTeacherAssignment[]>> {
+    const seenClassIds = new Set<string>();
+    for (const a of input.assignments) {
+      if (seenClassIds.has(a.classId)) {
+        return {
+          ok: false,
+          code: 'DUPLICATE_CLASS_ASSIGNMENT',
+          statusCode: 400,
+          message: `Class "${a.classId}" appears more than once in this assignment update.`,
+        };
+      }
+      seenClassIds.add(a.classId);
+    }
+
     const teacher = this.store.users.get(input.teacherUid);
     if (!teacher || teacher.schoolId !== input.schoolId || teacher.role !== 'teacher') {
       return {
@@ -1853,16 +1873,131 @@ export class InMemoryAuthRepository implements AuthRepository {
         message: 'Active teacher account not found in this school.',
       };
     }
+    if (!teacher.isActive || (teacher.accountStatus && teacher.accountStatus !== 'active')) {
+      return {
+        ok: false,
+        code: 'TEACHER_INACTIVE',
+        statusCode: 409,
+        message: 'Inactive or suspended teachers cannot receive new class assignments.',
+      };
+    }
+
+    // Validate every active assignment before mutating state
+    for (const a of input.assignments) {
+      if (!a.isActive) continue;
+      const year = this.store.academicYears.get(`${input.schoolId}:${a.academicYearId}`);
+      if (!year || year.schoolId !== input.schoolId) {
+        return {
+          ok: false,
+          code: 'ACADEMIC_YEAR_NOT_FOUND',
+          statusCode: 404,
+          message: `Academic year "${a.academicYearId}" was not found in this school.`,
+        };
+      }
+      if (year.status === 'archived') {
+        return {
+          ok: false,
+          code: 'ACADEMIC_YEAR_ARCHIVED',
+          statusCode: 409,
+          message: `Academic year "${year.label}" is archived and cannot accept teacher assignments.`,
+        };
+      }
+      const cls = this.store.classes.get(`${input.schoolId}:${a.classId}`);
+      if (!cls || cls.schoolId !== input.schoolId) {
+        return {
+          ok: false,
+          code: 'CLASS_NOT_FOUND',
+          statusCode: 404,
+          message: `Class "${a.classId}" was not found in this school.`,
+        };
+      }
+      if (cls.isActive === false) {
+        return {
+          ok: false,
+          code: 'CLASS_INACTIVE',
+          statusCode: 409,
+          message: `Class "${cls.displayName}" is inactive and cannot accept assignments.`,
+        };
+      }
+      if (cls.academicYearId !== a.academicYearId) {
+        return {
+          ok: false,
+          code: 'CLASS_ACADEMIC_YEAR_MISMATCH',
+          statusCode: 400,
+          message: `Class "${cls.displayName}" does not belong to academic year "${year.label}".`,
+        };
+      }
+      if (cls.sectionName.trim().toLowerCase() !== a.sectionName.trim().toLowerCase()) {
+        return {
+          ok: false,
+          code: 'SECTION_MISMATCH',
+          statusCode: 400,
+          message: `Section "${a.sectionName}" does not match class "${cls.displayName}".`,
+        };
+      }
+      for (const subId of a.subjectIds) {
+        const sub = this.store.subjects.get(`${input.schoolId}:${subId}`);
+        if (!sub || sub.schoolId !== input.schoolId) {
+          return {
+            ok: false,
+            code: 'SUBJECT_NOT_FOUND',
+            statusCode: 404,
+            message: `Subject "${subId}" was not found in this school.`,
+          };
+        }
+        if (sub.isActive === false) {
+          return {
+            ok: false,
+            code: 'SUBJECT_INACTIVE',
+            statusCode: 409,
+            message: `Subject "${sub.name}" is inactive and cannot be assigned.`,
+          };
+        }
+        if (sub.academicYearId && sub.academicYearId !== a.academicYearId) {
+          return {
+            ok: false,
+            code: 'SUBJECT_ACADEMIC_YEAR_MISMATCH',
+            statusCode: 400,
+            message: `Subject "${sub.name}" belongs to a different academic year.`,
+          };
+        }
+        if (sub.classIds && sub.classIds.length > 0 && !sub.classIds.includes(a.classId)) {
+          return {
+            ok: false,
+            code: 'SUBJECT_CLASS_MISMATCH',
+            statusCode: 400,
+            message: `Subject "${sub.name}" is not mapped to class "${cls.displayName}".`,
+          };
+        }
+      }
+    }
+
+    const incomingIds = new Set(input.assignments.map((a) => `${input.teacherUid}_${a.classId}`));
     for (const [key, existing] of this.store.teacherAssignments.entries()) {
-      if (existing.schoolId === input.schoolId && existing.teacherUid === input.teacherUid) {
+      if (
+        existing.schoolId === input.schoolId &&
+        existing.teacherUid === input.teacherUid &&
+        !incomingIds.has(existing.id)
+      ) {
         this.store.teacherAssignments.set(key, {
           ...existing,
           isActive: false,
+          isClassTeacher: false,
           updatedAtIso: input.nowIso,
           updatedByUid: input.actorUid,
         });
+        const prevClsKey = `${input.schoolId}:${existing.classId}`;
+        const prevCls = this.store.classes.get(prevClsKey);
+        if (prevCls && prevCls.classTeacherUid === input.teacherUid) {
+          this.store.classes.set(prevClsKey, {
+            ...prevCls,
+            classTeacherUid: undefined,
+            updatedAtIso: input.nowIso,
+          });
+        }
       }
     }
+
     const saved: StoredTeacherAssignment[] = [];
     for (const a of input.assignments) {
       const id = `${input.teacherUid}_${a.classId}`;
@@ -1871,13 +2006,33 @@ export class InMemoryAuthRepository implements AuthRepository {
         id,
         schoolId: input.schoolId,
         teacherUid: input.teacherUid,
-        subjectIds: [...a.subjectIds],
+        subjectIds: Array.from(new Set(a.subjectIds)),
+        isClassTeacher: a.isActive ? a.isClassTeacher : false,
         updatedAtIso: input.nowIso,
         updatedByUid: input.actorUid,
       };
       this.store.teacherAssignments.set(`${input.schoolId}:${id}`, record);
       saved.push({ ...record, subjectIds: [...record.subjectIds] });
+
+      const clsKey = `${input.schoolId}:${a.classId}`;
+      const cls = this.store.classes.get(clsKey);
+      if (cls) {
+        if (record.isActive && record.isClassTeacher) {
+          this.store.classes.set(clsKey, {
+            ...cls,
+            classTeacherUid: input.teacherUid,
+            updatedAtIso: input.nowIso,
+          });
+        } else if (cls.classTeacherUid === input.teacherUid) {
+          this.store.classes.set(clsKey, {
+            ...cls,
+            classTeacherUid: undefined,
+            updatedAtIso: input.nowIso,
+          });
+        }
+      }
     }
+
     this.store.auditLogs.unshift({
       id: input.auditLogId,
       schoolId: input.schoolId,
@@ -2165,11 +2320,15 @@ export class InMemoryAuthRepository implements AuthRepository {
     };
     this.store.students.set(updated.studentId, updated);
 
-    // Revoke student sessions immediately on exit (transfer / withdraw)
+    // Revoke student sessions immediately on exit (transfer / withdraw / graduate)
     if (updated.userId) {
       const stuUser = this.store.users.get(updated.userId);
       if (stuUser) {
-        if (nextStatus === 'transferred' || nextStatus === 'withdrawn') {
+        if (
+          nextStatus === 'transferred' ||
+          nextStatus === 'withdrawn' ||
+          nextStatus === 'graduated'
+        ) {
           stuUser.isActive = false;
           stuUser.tokenVersion += 1;
           for (const [tokenHash, session] of this.store.sessions.entries()) {
@@ -2404,5 +2563,158 @@ export class InMemoryAuthRepository implements AuthRepository {
     await this.revokeAllUserSessionsAtomic(target.uid, params.schoolId);
     await this.appendAuditLog(params.audit);
     return { ok: true, value: { revoked: true } };
+  }
+
+  async listParentsPaginated(query: ParentPageQuery): Promise<PageResult<StoredUserAccount>> {
+    const pageSize = Math.min(Math.max(1, query.limit ?? DEFAULT_PAGE_SIZE), MAX_PAGE_SIZE);
+    let list = Array.from(this.store.users.values()).filter(
+      (u) => u.schoolId === query.schoolId && u.role === 'parent'
+    );
+    if (query.isActive !== undefined) {
+      list = list.filter((u) => u.isActive === query.isActive);
+    }
+    if (query.accountStatus) {
+      list = list.filter((u) => (u.accountStatus ?? 'active') === query.accountStatus);
+    }
+    list.sort((a, b) => {
+      const cmp = b.createdAtIso.localeCompare(a.createdAtIso);
+      return cmp !== 0 ? cmp : b.uid.localeCompare(a.uid);
+    });
+    let startIdx = 0;
+    if (query.cursor) {
+      const idx = list.findIndex((u) => u.uid === query.cursor);
+      if (idx >= 0) startIdx = idx + 1;
+    }
+    const sliced = list.slice(startIdx, startIdx + pageSize + 1);
+    const hasMore = sliced.length > pageSize;
+    const items = hasMore ? sliced.slice(0, pageSize) : sliced;
+    return {
+      items: items.map((u) => ({ ...u })),
+      nextCursor: hasMore && items.length > 0 ? items[items.length - 1].uid : null,
+      hasMore,
+    };
+  }
+
+  async listAllLinksForParent(
+    schoolId: string,
+    parentUid: string
+  ): Promise<ParentChildLinkRecord[]> {
+    return Array.from(this.store.parentChildLinks.values())
+      .filter((l) => l.schoolId === schoolId && l.parentUid === parentUid)
+      .map((l) => ({ ...l }));
+  }
+
+  async updateParentAccountStatusAtomic(
+    input: UpdateParentAccountStatusInput
+  ): Promise<AtomicOutcome<StoredUserAccount>> {
+    const prev = this.store.users.get(input.parentUid);
+    if (!prev || prev.schoolId !== input.schoolId || prev.role !== 'parent') {
+      return {
+        ok: false,
+        code: 'PARENT_NOT_FOUND',
+        statusCode: 404,
+        message: 'Parent account was not found in this school.',
+      };
+    }
+    const nextIsActive = input.accountStatus === 'active';
+    const shouldRevoke = !nextIsActive || prev.accountStatus !== input.accountStatus;
+    const updated: StoredUserAccount = {
+      ...prev,
+      accountStatus: input.accountStatus,
+      isActive: nextIsActive,
+      statusReason: input.statusReason,
+      tokenVersion: shouldRevoke ? prev.tokenVersion + 1 : prev.tokenVersion,
+      updatedAtIso: input.nowIso,
+    };
+    this.store.users.set(updated.uid, updated);
+    if (!nextIsActive) {
+      for (const [tokenHash, session] of this.store.sessions.entries()) {
+        if (session.uid === updated.uid && session.schoolId === input.schoolId) {
+          this.store.sessions.delete(tokenHash);
+        }
+      }
+    }
+    this.store.auditLogs.unshift({
+      id: input.auditLogId,
+      schoolId: input.schoolId,
+      actorRole: input.actorRole,
+      actorName: input.actorName,
+      action: `Parent account status: ${prev.accountStatus ?? 'active'} → ${input.accountStatus}`,
+      entityType: 'account_status',
+      timestampLabel: input.auditTimestampLabel,
+      summary: `Updated parent ${prev.displayName} (${prev.mobileMasked ?? prev.uid}) to ${input.accountStatus}. Reason: ${input.statusReason}`,
+    });
+    return { ok: true, value: { ...updated } };
+  }
+
+  async approveParentLinkAtomic(
+    input: ApproveParentLinkInput
+  ): Promise<AtomicOutcome<ParentChildLinkRecord>> {
+    const link = this.store.parentChildLinks.get(input.linkId);
+    if (!link || link.schoolId !== input.schoolId) {
+      return {
+        ok: false,
+        code: 'LINK_NOT_FOUND',
+        statusCode: 404,
+        message: 'Parent-child link was not found in this school.',
+      };
+    }
+    const parent = this.store.users.get(link.parentUid);
+    const student = this.store.students.get(link.studentId);
+    if (!parent || !student) {
+      return {
+        ok: false,
+        code: 'LINK_TARGET_NOT_FOUND',
+        statusCode: 404,
+        message: 'Linked parent or student record was not found in this school.',
+      };
+    }
+    if (
+      parent.role !== 'parent' ||
+      parent.schoolId !== input.schoolId ||
+      student.schoolId !== input.schoolId
+    ) {
+      return {
+        ok: false,
+        code: 'CROSS_SCHOOL_DENIED',
+        statusCode: 403,
+        message: 'Parent and student must belong to the same school.',
+      };
+    }
+    const updated: ParentChildLinkRecord = {
+      ...link,
+      verificationStatus: 'school_approved',
+      approvedAt: input.nowIso,
+      revokedAtIso: undefined,
+      revokedByUid: undefined,
+      revokeReason: undefined,
+    };
+    this.store.parentChildLinks.set(input.linkId, updated);
+    this.store.studentHistory.unshift({
+      id: input.historyEventId,
+      schoolId: input.schoolId,
+      studentId: updated.studentId,
+      eventType: 'parent_linked',
+      reason: input.note?.trim() || 'School administrator approved parent-child link.',
+      changedFields: ['parentChildLinks'],
+      before: { verificationStatus: link.verificationStatus },
+      after: { verificationStatus: 'school_approved', parentUid: updated.parentUid },
+      actorUid: input.actorUid,
+      actorRole: input.actorRole,
+      actorName: input.actorName,
+      createdAtIso: input.nowIso,
+      createdAtMs: input.nowMs,
+    });
+    this.store.auditLogs.unshift({
+      id: input.auditLogId,
+      schoolId: input.schoolId,
+      actorRole: input.actorRole,
+      actorName: input.actorName,
+      action: 'Approved parent-child link',
+      entityType: 'parent_link',
+      timestampLabel: input.auditTimestampLabel,
+      summary: `Approved link ${updated.id} (${parent.displayName} → ${student.admissionCode}).${input.note ? ` Note: ${input.note}` : ''}`,
+    });
+    return { ok: true, value: { ...updated } };
   }
 }

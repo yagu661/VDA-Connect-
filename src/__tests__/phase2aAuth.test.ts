@@ -6,7 +6,7 @@ import { createEnvSmsProvider, type SmsOtpDispatchRequest, type SmsOtpProvider }
 import { parseStudentImportFile } from '../../server/importParser';
 import { createExpressApp } from '../../server/createApp';
 import { FirebaseConfigError, validateRuntimeAuthConfig } from '../../server/firebaseAdmin';
-import { assertProductionCryptoSecrets, computeMobileBlindIndex } from '../../server/crypto';
+import { assertProductionCryptoSecrets, computeMobileBlindIndex, hashSecret } from '../../server/crypto';
 import { InMemoryAuthRepository } from '../../server/inMemoryAuthRepository';
 import { DEMO_SCHOOL } from '@packages/synthetic-data';
 import { canAssignRole, canManageAccount, generateStudentUsername, neutralizeCsvCell } from '@packages/business-logic';
@@ -255,45 +255,80 @@ describe('Phase 2A/2B — Secure Auth, OTP Lifecycle, Student Provisioning, Impo
     expect(spy.sent).toHaveLength(0);
     expect(dupInit.message).toMatch(/If this mobile number is registered/i);
 
-    // Linked parent resets student password -> returns one-time password, zero plaintext stored
+    // Linked parent can view linked children, and independent student login & password issuance are disabled (parent-only policy)
     const childId = reg.linkedStudents[0].studentId;
-    const reset1 = await service.resetStudentPasswordByParent(reg.user, childId);
-    expect(reset1.oneTimePassword.length).toBeGreaterThanOrEqual(12);
-    expect(reset1.studentCanChangePassword).toBe(false);
+    const children = await service.listLinkedChildrenForParent(reg.user);
+    expect(children).toHaveLength(reg.linkedStudents.length);
+    const matchedChild = children.find((c) => c.studentId === childId)!;
+    expect(matchedChild).toBeTruthy();
+    expect(matchedChild.studentLoginEnabled).toBe(false);
+    expect(matchedChild.canResetStudentPassword).toBe(false);
+
+    await expect(service.resetStudentPasswordByParent(reg.user, childId)).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'STUDENT_LOGIN_DISABLED',
+    });
 
     const storeSnapshot = JSON.stringify({
       users: Array.from(service.store.users.values()),
       meta: Array.from(service.store.studentCredentialMeta.values()),
       logs: service.store.auditLogs,
     });
-    expect(storeSnapshot).not.toContain(reset1.oneTimePassword);
     expect(storeSnapshot).not.toContain('ParentPassword2026');
 
-    // Student can sign in with issued username + one-time password, and CANNOT change own password
-    const stuLogin = await service.loginStudent({
-      schoolId: DEMO_SCHOOL.id,
-      username: reset1.username,
-      password: reset1.oneTimePassword,
+    // Direct student login is blocked by policy (403 STUDENT_LOGIN_DISABLED)
+    await expect(
+      service.loginStudent({
+        schoolId: DEMO_SCHOOL.id,
+        username: children[0].username,
+        password: 'AnyPassword123',
+      })
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'STUDENT_LOGIN_DISABLED',
     });
-    expect(stuLogin.user.role).toBe('student');
-    expect(() => service.rejectStudentSelfPasswordChange(stuLogin.user)).toThrow(/Students cannot change/i);
 
-    // Student cannot reset their own or another student's password
-    await expect(service.resetStudentPasswordByParent(stuLogin.user, childId)).rejects.toThrow(/Only the verified parent/i);
-
-    // Another parent (or cross-school student) cannot reset this student's password
+    // Repository-level cross-school isolation for parent password reset remains enforced
     const otherSchoolParent = {
       ...reg.user,
       uid: 'usr-par-other',
       schoolId: DEMO_SECONDARY_SCHOOL_ID,
     };
-    await expect(service.resetStudentPasswordByParent(otherSchoolParent, childId)).rejects.toThrow(/not found|not authorized/i);
-    await expect(service.resetStudentPasswordByParent(reg.user, 'stu-northstar-01')).rejects.toThrow(/not authorized/i);
+    const otherReset = await service.repo.resetStudentPasswordAtomic({
+      actorUid: otherSchoolParent.uid,
+      actorName: otherSchoolParent.displayName,
+      actorRole: otherSchoolParent.role,
+      actorSchoolId: otherSchoolParent.schoolId,
+      studentId: childId,
+      nowIso: new Date().toISOString(),
+      nowMs: Date.now(),
+      newStudentUidIfMissing: 'usr-stu-test-cross',
+      newPasswordHash: hashSecret('UnusedCrossPass123'),
+      auditLogId: 'aud-cross-test',
+      auditTimestampLabel: 'test',
+    });
+    expect(otherReset.ok).toBe(false);
+    if (!otherReset.ok) {
+      expect([403, 404]).toContain(otherReset.statusCode);
+    }
 
-    // Second parent reset immediately revokes the prior student session token
-    const reset2 = await service.resetStudentPasswordByParent(reg.user, childId);
-    expect(reset2.oneTimePassword).not.toBe(reset1.oneTimePassword);
-    await expect(service.authenticateToken(stuLogin.accessToken)).rejects.toThrow(/expired|no longer valid/i);
+    const crossSchoolLink = await service.repo.resetStudentPasswordAtomic({
+      actorUid: reg.user.uid,
+      actorName: reg.user.displayName,
+      actorRole: reg.user.role,
+      actorSchoolId: reg.user.schoolId,
+      studentId: 'stu-northstar-01',
+      nowIso: new Date().toISOString(),
+      nowMs: Date.now(),
+      newStudentUidIfMissing: 'usr-stu-test-cross2',
+      newPasswordHash: hashSecret('UnusedCrossPass123'),
+      auditLogId: 'aud-cross-test-2',
+      auditTimestampLabel: 'test',
+    });
+    expect(crossSchoolLink.ok).toBe(false);
+    if (!crossSchoolLink.ok) {
+      expect([403, 404]).toContain(crossSchoolLink.statusCode);
+    }
   });
 
   it('prevents role escalation, enforces bootstrap locking, and isolates school administrators by schoolId', async () => {

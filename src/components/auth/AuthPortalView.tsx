@@ -24,7 +24,6 @@ import type {
   AuthSessionUser,
   OneTimeStudentCredential,
   ParentRegistrationCompleteResponse,
-  StudentSelfProfileDTO,
 } from '@packages/types';
 import {
   authApi,
@@ -32,9 +31,10 @@ import {
   type LinkedChildSummary,
 } from './authApi';
 import { AdminAccountsPanel } from './AdminAccountsPanel';
+import { TeacherWorkspacePanel } from './TeacherWorkspacePanel';
 
 type AuthTab = 'login' | 'register' | 'forgot' | 'admin';
-type LoginMode = 'parent' | 'student' | 'staff';
+type LoginMode = 'parent' | 'staff';
 type RegisterStep = 'mobile' | 'otp' | 'password' | 'done';
 type ForgotStep = 'mobile' | 'otp' | 'password' | 'done';
 
@@ -126,11 +126,9 @@ export function AuthPortalView() {
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState('');
 
-  // Parent linked children & one-time reset modal
+  // Parent linked children & one-time reset modal (reset disabled under parent-only policy)
   const [linkedChildren, setLinkedChildren] = useState<LinkedChildSummary[]>([]);
   const [childrenBusy, setChildrenBusy] = useState(false);
-  const [studentProfile, setStudentProfile] = useState<StudentSelfProfileDTO | null>(null);
-  const [studentProfileBusy, setStudentProfileBusy] = useState(false);
   const [resetTarget, setResetTarget] = useState<LinkedChildSummary | null>(null);
   const [issuedCredential, setIssuedCredential] = useState<OneTimeStudentCredential | null>(null);
   const [resetBusy, setResetBusy] = useState(false);
@@ -208,19 +206,6 @@ export function AuthPortalView() {
     void loadLinkedChildren();
   }, [loadLinkedChildren]);
 
-  useEffect(() => {
-    if (!accessToken || sessionUser?.role !== 'student') {
-      setStudentProfile(null);
-      return;
-    }
-    setStudentProfileBusy(true);
-    void authApi
-      .getStudentProfile(accessToken)
-      .then((res) => setStudentProfile(res.profile))
-      .catch(() => setStudentProfile(null))
-      .finally(() => setStudentProfileBusy(false));
-  }, [accessToken, sessionUser?.role]);
-
   const handleAuthenticated = (user: AuthSessionUser, token: string) => {
     setSessionUser(user);
     setAccessToken(token);
@@ -232,7 +217,6 @@ export function AuthPortalView() {
     setSessionUser(null);
     setAccessToken(null);
     setLinkedChildren([]);
-    setStudentProfile(null);
     setIssuedCredential(null);
     setResetTarget(null);
   };
@@ -247,12 +231,6 @@ export function AuthPortalView() {
           ? await authApi.loginParent({
               schoolId,
               mobileNumber: loginIdentifier,
-              password: loginPassword,
-            })
-          : loginMode === 'student'
-          ? await authApi.loginStudent({
-              schoolId,
-              username: loginIdentifier,
               password: loginPassword,
             })
           : await authApi.loginStaff({
@@ -441,13 +419,13 @@ export function AuthPortalView() {
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-1">
           <p className="text-xs font-medium text-ink-muted">
-            Phase 2C-1 · School administration, student records & dual account portal
+            Phase 2C-2 · School administration, parent-only access & staff workspace
           </p>
           <h1 className="font-display text-2xl sm:text-[28px] font-bold tracking-tight text-ink">
             Accounts & School Admin
           </h1>
           <p className="text-sm text-ink-secondary max-w-2xl">
-            Verified parent registration, independent student sign-in with parent-only password issuance/reset, staff role & assignment controls, official student records, and resumable roster imports.
+            Verified parent registration and child access, staff role & assignment controls, official student records, parent directory management, and resumable roster imports.
           </p>
         </div>
 
@@ -568,7 +546,10 @@ export function AuthPortalView() {
             transition={{ duration: 0.22 }}
             className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start"
           >
-            <Card elevated className="lg:col-span-7 p-6 space-y-5">
+            <Card
+              elevated
+              className={`${sessionUser?.role === 'teacher' ? 'lg:col-span-12' : 'lg:col-span-7'} p-6 space-y-5`}
+            >
               {!sessionUser ? (
                 <>
                   <div className="flex items-center gap-3">
@@ -583,16 +564,15 @@ export function AuthPortalView() {
                     </div>
                   </div>
 
-                  {/* Role mode switcher */}
+                  {/* Role mode switcher (parent-only student access policy) */}
                   <div
                     role="tablist"
                     aria-label="Sign-in account type"
-                    className="grid grid-cols-3 p-1 rounded-xl bg-surface-subtle gap-1"
+                    className="grid grid-cols-2 p-1 rounded-xl bg-surface-subtle gap-1"
                   >
                     {(
                       [
                         { id: 'parent', label: 'Parent' },
-                        { id: 'student', label: 'Student' },
                         { id: 'staff', label: 'School Staff' },
                       ] as const
                     ).map((m) => (
@@ -618,6 +598,10 @@ export function AuthPortalView() {
                     ))}
                   </div>
 
+                  <p className="text-[11px] text-ink-muted leading-relaxed rounded-lg bg-surface-subtle/70 px-3 py-2">
+                    Parents sign in using their verified mobile account to view linked children. Independent student login is disabled under school policy.
+                  </p>
+
                   <form onSubmit={handleLoginSubmit} className="space-y-4">
                     {loginMode === 'parent' && (
                       <Input
@@ -629,18 +613,6 @@ export function AuthPortalView() {
                         placeholder="10-digit Indian mobile number"
                         value={loginIdentifier}
                         onChange={(e) => setLoginIdentifier(e.target.value)}
-                        required
-                      />
-                    )}
-                    {loginMode === 'student' && (
-                      <Input
-                        id="login-student-username"
-                        label="Student username"
-                        autoComplete="username"
-                        placeholder="e.g. VDA-R7K293"
-                        value={loginIdentifier}
-                        onChange={(e) => setLoginIdentifier(e.target.value)}
-                        hint="Permanent VDA-XXXXXX ID issued by school (case-insensitive). Ask your parent if you need a password reset."
                         required
                       />
                     )}
@@ -724,7 +696,13 @@ export function AuthPortalView() {
                     <div className="divide-y divide-line">
                       {linkedChildren.map((child) => {
                         const status = child.enrollmentStatus ?? 'active';
-                        const isInactive = status === 'transferred' || status === 'withdrawn';
+                        const isInactive =
+                          status === 'transferred' ||
+                          status === 'withdrawn' ||
+                          status === 'graduated';
+                        const canReset = Boolean(
+                          child.studentLoginEnabled && child.canResetStudentPassword && !isInactive
+                        );
                         const isFirstIssue = !child.initialCredentialIssued && child.resetCount === 0;
                         return (
                           <div key={child.studentId} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -733,7 +711,7 @@ export function AuthPortalView() {
                                 <p className="text-sm font-semibold text-ink">{child.displayName}</p>
                                 <span
                                   className={`text-[10px] font-medium px-2 py-0.5 rounded-md capitalize ${
-                                    isInactive
+                                    status === 'transferred' || status === 'withdrawn'
                                       ? 'bg-danger-soft text-danger'
                                       : status === 'graduated'
                                       ? 'bg-primary-soft text-primary-soft-ink'
@@ -750,85 +728,51 @@ export function AuthPortalView() {
                                 <span className="font-mono">{child.admissionCode}</span>
                               </p>
                               <p className="text-xs text-ink-muted">
-                                Username: <span className="font-mono text-ink">{child.username}</span> ·{' '}
-                                {isFirstIssue ? (
-                                  <span className="text-warning font-medium">Awaiting initial password issuance</span>
-                                ) : (
-                                  <span>Active — managed by parent{child.resetCount > 0 ? ` (${child.resetCount}×)` : ''}</span>
-                                )}
+                                Student ID: <span className="font-mono text-ink">{child.username}</span> ·{' '}
+                                <span>Relationship: <span className="capitalize">{child.relationship}</span></span>
+                                {child.classTeacherName ? (
+                                  <>
+                                    {' '}· Class teacher: <span className="text-ink">{child.classTeacherName}</span>
+                                  </>
+                                ) : null}
                               </p>
-                              {isInactive && (
+                              {child.subjects && child.subjects.length > 0 && (
+                                <p className="text-[11px] text-ink-muted">
+                                  Subjects: {child.subjects.map((s) => `${s.name} (${s.code})`).join(', ')}
+                                </p>
+                              )}
+                              {isInactive ? (
                                 <p className="text-[11px] text-danger">
-                                  Credential issuance disabled while student is {status}. Contact school administration.
+                                  Enrollment is {status}. Historical record is read-only; contact school administration for records.
+                                </p>
+                              ) : (
+                                <p className="text-[11px] text-ink-muted">
+                                  Accessed through your verified parent account (read-only). Independent student login is disabled.
                                 </p>
                               )}
                             </div>
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              disabled={isInactive}
-                              leftIcon={<KeyRound className="h-3.5 w-3.5" />}
-                              onClick={() => {
-                                setIssuedCredential(null);
-                                setResetError('');
-                                setResetTarget(child);
-                              }}
-                            >
-                              {isFirstIssue ? 'Generate Initial Password' : 'Reset Student Password'}
-                            </Button>
+                            {canReset && (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                leftIcon={<KeyRound className="h-3.5 w-3.5" />}
+                                onClick={() => {
+                                  setIssuedCredential(null);
+                                  setResetError('');
+                                  setResetTarget(child);
+                                }}
+                              >
+                                {isFirstIssue ? 'Generate Initial Password' : 'Reset Student Password'}
+                              </Button>
+                            )}
                           </div>
                         );
                       })}
                     </div>
                   )}
                 </div>
-              ) : sessionUser.role === 'student' ? (
-                <div className="space-y-4">
-                  <div className="flex items-start gap-3">
-                    <div className="h-10 w-10 rounded-xl bg-primary-soft text-primary flex items-center justify-center shrink-0">
-                      <GraduationCap className="h-5 w-5" aria-hidden="true" />
-                    </div>
-                    <div>
-                      <h2 className="font-display text-lg font-semibold text-ink">
-                        {studentProfile?.displayName || sessionUser.displayName}
-                      </h2>
-                      <p className="text-xs text-ink-secondary mt-0.5">
-                        {studentProfile
-                          ? `${studentProfile.schoolName} · ${studentProfile.className}, ${studentProfile.sectionName} · Roll ${studentProfile.rollNumber}`
-                          : `Username: ${sessionUser.username}`}
-                      </p>
-                    </div>
-                  </div>
-                  {studentProfileBusy ? (
-                    <p className="text-xs text-ink-muted">Loading official student profile…</p>
-                  ) : studentProfile ? (
-                    <div className="grid grid-cols-2 gap-3 rounded-xl border border-line bg-surface-subtle/60 p-4 text-xs">
-                      <div>
-                        <p className="text-ink-muted">Admission ID</p>
-                        <p className="font-mono font-medium text-ink mt-0.5">{studentProfile.admissionCode}</p>
-                      </div>
-                      <div>
-                        <p className="text-ink-muted">Student Username</p>
-                        <p className="font-mono font-medium text-ink mt-0.5">{studentProfile.username}</p>
-                      </div>
-                      <div>
-                        <p className="text-ink-muted">Academic Session</p>
-                        <p className="font-mono font-medium text-ink mt-0.5">{studentProfile.academicYear}</p>
-                      </div>
-                      <div>
-                        <p className="text-ink-muted">Enrollment Status</p>
-                        <p className="font-medium text-success capitalize mt-0.5">{studentProfile.enrollmentStatus}</p>
-                      </div>
-                    </div>
-                  ) : null}
-                  <div className="rounded-xl bg-surface-subtle p-4 text-xs text-ink-secondary flex items-start gap-2.5">
-                    <Lock className="h-4 w-4 text-ink-muted shrink-0 mt-0.5" aria-hidden="true" />
-                    <p className="leading-relaxed">
-                      {studentProfile?.passwordPolicyNotice ||
-                        'Password changes and resets can only be performed by your verified parent or guardian from their signed-in VDA Connect account.'}
-                    </p>
-                  </div>
-                </div>
+              ) : sessionUser.role === 'teacher' && accessToken ? (
+                <TeacherWorkspacePanel accessToken={accessToken} />
               ) : (
                 <div className="space-y-4">
                   <h2 className="font-display text-lg font-semibold text-ink">Staff session active</h2>
@@ -846,6 +790,7 @@ export function AuthPortalView() {
             </Card>
 
             {/* Security Architecture Highlights Side Card */}
+            {sessionUser?.role !== 'teacher' && (
             <Card className="lg:col-span-5 p-6 bg-midnight text-white border-midnight space-y-4">
               <div className="flex items-center gap-2 text-sm font-semibold">
                 <ShieldCheck className="h-4 w-4 text-[#76A9FF]" aria-hidden="true" />
@@ -862,7 +807,7 @@ export function AuthPortalView() {
                 </li>
                 <li className="flex items-start gap-2.5">
                   <span className="h-1.5 w-1.5 rounded-full bg-[#76A9FF] mt-1.5 shrink-0" />
-                  <span><strong className="text-white">Parent-managed students:</strong> Student credentials are generated randomly and reset exclusively by the linked verified parent.</span>
+                  <span><strong className="text-white">Parent-only access:</strong> Parents access linked children directly through their verified account; independent student login is disabled.</span>
                 </li>
                 <li className="flex items-start gap-2.5">
                   <span className="h-1.5 w-1.5 rounded-full bg-[#76A9FF] mt-1.5 shrink-0" />
@@ -870,6 +815,7 @@ export function AuthPortalView() {
                 </li>
               </ul>
             </Card>
+            )}
           </motion.div>
         )}
 
@@ -1057,7 +1003,7 @@ export function AuthPortalView() {
                     Parent account verified & linked
                   </h3>
                   <p className="text-sm text-ink-secondary">
-                    Successfully linked {regResult.linkedStudentCount} eligible student record(s). You can generate one-time student passwords safely from your signed-in account.
+                    Successfully linked {regResult.linkedStudentCount} eligible student record(s). Sign in with your parent account to view linked child records.
                   </p>
                   <div className="text-left rounded-xl border border-line divide-y divide-line">
                     {regResult.linkedStudents.map((s) => (
@@ -1092,7 +1038,7 @@ export function AuthPortalView() {
                   Recover Parent Password
                 </h2>
                 <p className="text-xs text-ink-secondary mt-1">
-                  Students cannot reset their own password directly—ask your verified parent to reset it after signing in.
+                  Reset the password for your verified parent account using an OTP sent to your official school mobile number.
                 </p>
               </div>
 

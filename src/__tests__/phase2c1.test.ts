@@ -246,32 +246,41 @@ describe('Phase 2C-1 — Permanent VDA-XXXXXX Usernames, Branding, Subject Assoc
       });
       expect(pDone.status).toBe(201);
 
-      const cred = await ctx.req<{ username: string; oneTimePassword: string }>(
+      const childrenRes = await ctx.req<{
+        children: Array<{ username: string; studentLoginEnabled: boolean; canResetStudentPassword: boolean }>;
+      }>('/api/parent/children', { token: pDone.json.accessToken });
+      expect(childrenRes.status).toBe(200);
+      expect(childrenRes.json.children[0].username).toBe(s1.json.student.username);
+      expect(childrenRes.json.children[0].studentLoginEnabled).toBe(false);
+      expect(childrenRes.json.children[0].canResetStudentPassword).toBe(false);
+
+      // Parent-only policy blocks student credential issuance and independent student login
+      const cred = await ctx.req<{ code: string }>(
         `/api/parent/students/${s1.json.student.studentId}/reset-password`,
         { method: 'POST', token: pDone.json.accessToken }
       );
-      expect(cred.status).toBe(200);
-      expect(cred.json.username).toBe(s1.json.student.username);
+      expect(cred.status).toBe(403);
+      expect(cred.json.code).toBe('STUDENT_LOGIN_DISABLED');
 
-      const loginUpper = await ctx.req<{ user: { username: string } }>('/api/auth/login/student', {
+      const loginUpper = await ctx.req<{ code: string }>('/api/auth/login/student', {
         body: {
           schoolId: DEMO_SCHOOL.id,
-          username: cred.json.username.toUpperCase(),
-          password: cred.json.oneTimePassword,
+          username: s1.json.student.username.toUpperCase(),
+          password: 'AnyPassword123',
         },
       });
-      expect(loginUpper.status).toBe(200);
-      expect(loginUpper.json.user.username).toBe(cred.json.username);
+      expect(loginUpper.status).toBe(403);
+      expect(loginUpper.json.code).toBe('STUDENT_LOGIN_DISABLED');
 
-      const loginLower = await ctx.req<{ user: { username: string } }>('/api/auth/login/student', {
+      const loginLower = await ctx.req<{ code: string }>('/api/auth/login/student', {
         body: {
           schoolId: DEMO_SCHOOL.id,
-          username: cred.json.username.toLowerCase(),
-          password: cred.json.oneTimePassword,
+          username: s1.json.student.username.toLowerCase(),
+          password: 'AnyPassword123',
         },
       });
-      expect(loginLower.status).toBe(200);
-      expect(loginLower.json.user.username).toBe(cred.json.username);
+      expect(loginLower.status).toBe(403);
+      expect(loginLower.json.code).toBe('STUDENT_LOGIN_DISABLED');
     } finally {
       await ctx.close();
     }

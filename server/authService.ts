@@ -5,6 +5,8 @@ import {
   canManageAccount,
   formatStudentUsernameForDisplay,
   getRolePermissionMatrix,
+  INDEPENDENT_STUDENT_LOGIN_ENABLED,
+  isInactiveStudentEnrollmentStatus,
   isSameSchoolScope,
   maskIndianMobile,
   normalizeIndianMobile,
@@ -20,6 +22,8 @@ import {
   forgotPasswordRequestSchema,
   forgotPasswordResetSchema,
   otpVerifyRequestSchema,
+  parentAccountStatusUpdateSchema,
+  parentLinkApproveSchema,
   parentLinkRevokeSchema,
   parentLoginSchema,
   parentMobileLookupSchema,
@@ -46,6 +50,8 @@ import type {
   OneTimeStudentCredential,
   OtpChallengePurpose,
   OtpVerifyResponse,
+  ParentDetailDTO,
+  ParentDirectoryItemDTO,
   ParentRegistrationCompleteResponse,
   ParentRegistrationInitResponse,
   SchoolProfileDTO,
@@ -60,7 +66,16 @@ import type {
   StudentSummaryDTO,
   SubjectDTO,
   TeacherAssignmentDTO,
+  TeacherClassDetailDTO,
+  TeacherClassStudentRowDTO,
+  TeacherWorkspaceAssignmentDTO,
+  TeacherWorkspaceProfileDTO,
 } from '../packages/types';
+import {
+  assertTeacherAssignedToClass,
+  assertTeacherRole,
+  sanitizeTeacherStudentRow,
+} from './authorization';
 import {
   computeMobileBlindIndex,
   decryptOtpDestination,
@@ -171,6 +186,7 @@ export class AuthService {
   readonly repo: AuthRepository;
   readonly smsProvider: SmsOtpProvider;
   readonly storageBackend: AuthStorageBackend;
+  readonly independentStudentLoginEnabled: boolean = INDEPENDENT_STUDENT_LOGIN_ENABLED;
   private readonly now: () => number;
   private readonly classCountCache = new Map<string, { count: number; expiresAtMs: number }>();
 
@@ -306,6 +322,7 @@ export class AuthService {
       ephemeralPreviewSecrets,
       adminBootstrapRequired: !hasEnvAdmin && !hasAnyAdmin && !isClaimed,
       adminEnvOverrideActive: hasEnvAdmin,
+      independentStudentLoginEnabled: this.independentStudentLoginEnabled,
       productionReady:
         this.storageBackend === 'firestore' &&
         this.smsProvider.isConfigured &&
@@ -393,7 +410,12 @@ export class AuthService {
     }
 
     const user = await this.repo.getUserByUid(session.uid, session.schoolId);
-    if (!user || !user.isActive || user.tokenVersion !== session.tokenVersion) {
+    if (
+      !user ||
+      !user.isActive ||
+      (user.accountStatus && user.accountStatus !== 'active') ||
+      user.tokenVersion !== session.tokenVersion
+    ) {
       await this.repo.deleteSession(tokenHash);
       throw new AuthServiceError(401, 'SESSION_REVOKED', 'Your session is no longer valid.');
     }
@@ -402,7 +424,29 @@ export class AuthService {
       throw new AuthServiceError(403, 'SCHOOL_SCOPE_VIOLATION', 'Invalid school scope.');
     }
 
+    if (user.role === 'student') {
+      await this.repo.deleteSession(tokenHash);
+      if (!this.independentStudentLoginEnabled) {
+        throw new AuthServiceError(
+          403,
+          'STUDENT_LOGIN_DISABLED',
+          'Independent student login is disabled. Please sign in using a verified parent account.'
+        );
+      }
+      throw new AuthServiceError(401, 'SESSION_REVOKED', 'Your session is no longer valid.');
+    }
+
     return this.toSessionUser(user);
+  }
+
+  private assertStudentLoginEnabled(): void {
+    if (!this.independentStudentLoginEnabled) {
+      throw new AuthServiceError(
+        403,
+        'STUDENT_LOGIN_DISABLED',
+        'Independent student login is disabled. Parents must sign in using their verified parent account.'
+      );
+    }
   }
 
   async logout(rawToken: string | undefined | null): Promise<void> {
@@ -928,7 +972,12 @@ export class AuthService {
       );
     }
 
-    const ok = Boolean(user && user.isActive && verifySecret(password, user.passwordHash));
+    const ok = Boolean(
+      user &&
+        user.isActive &&
+        (!user.accountStatus || user.accountStatus === 'active') &&
+        verifySecret(password, user.passwordHash)
+    );
     if (!ok || !user) {
       await this.repo.recordFailedLoginAtomic(lockKey, LOGIN_MAX_FAILED, LOGIN_LOCKOUT_MS, nowMs);
       throw new AuthServiceError(401, 'INVALID_CREDENTIALS', GENERIC_LOGIN_ERROR);
@@ -960,6 +1009,7 @@ export class AuthService {
   }
 
   async loginStudent(rawInput: unknown): Promise<{ user: AuthSessionUser; accessToken: string }> {
+    this.assertStudentLoginEnabled();
     const parsed = studentLoginSchema.safeParse(rawInput);
     if (!parsed.success) {
       throw new AuthServiceError(
@@ -974,7 +1024,7 @@ export class AuthService {
     if (user?.studentId) {
       const stuRecord = await this.repo.getStudent(user.studentId, parsed.data.schoolId);
       const status = stuRecord?.enrollmentStatus ?? 'active';
-      if (status === 'transferred' || status === 'withdrawn') {
+      if (isInactiveStudentEnrollmentStatus(status)) {
         await this.repo.recordFailedLoginAtomic(
           `stu:${parsed.data.schoolId}:${username}`,
           LOGIN_MAX_FAILED,
@@ -1015,6 +1065,7 @@ export class AuthService {
   /** Students are strictly forbidden from changing or resetting their own passwords. */
   rejectStudentSelfPasswordChange(actor: AuthSessionUser): never {
     if (actor.role === 'student') {
+      this.assertStudentLoginEnabled();
       throw new AuthServiceError(
         403,
         'STUDENT_PASSWORD_LOCKED',
@@ -1038,7 +1089,25 @@ export class AuthService {
       );
     }
 
-    const links = await this.repo.listApprovedParentLinks(actor.schoolId, actor.uid);
+    const [links, classes, subjects] = await Promise.all([
+      this.repo.listApprovedParentLinks(actor.schoolId, actor.uid),
+      this.repo.listClasses(actor.schoolId),
+      this.repo.listSubjects(actor.schoolId),
+    ]);
+    const classMap = new Map(classes.map((c) => [c.id, c]));
+    const activeSubjects = subjects.filter((s) => s.isActive !== false);
+
+    // Cache teacher display name lookups (zero email/mobile/uid leaked to parent)
+    const teacherNameCache = new Map<string, string | undefined>();
+    const resolveTeacherDisplayName = async (uid?: string): Promise<string | undefined> => {
+      if (!uid) return undefined;
+      if (teacherNameCache.has(uid)) return teacherNameCache.get(uid);
+      const user = await this.repo.getUserByUid(uid, actor.schoolId);
+      const name = user && user.role === 'teacher' ? user.displayName : undefined;
+      teacherNameCache.set(uid, name);
+      return name;
+    };
+
     const items = await Promise.all(
       links.map(async (link) => {
         const student = await this.repo.getStudent(link.studentId, actor.schoolId);
@@ -1048,6 +1117,12 @@ export class AuthService {
         const initialCredentialIssued = Boolean(
           meta?.initialCredentialIssued || (meta?.resetCount ?? 0) > 0
         );
+        const cls = classMap.get(student.classId);
+        const classTeacherName = await resolveTeacherDisplayName(cls?.classTeacherUid);
+        const childSubjects = activeSubjects
+          .filter((s) => s.classIds && s.classIds.includes(student.classId))
+          .map((s) => ({ name: s.name, code: s.code }));
+
         return {
           studentId: student.studentId,
           admissionCode: student.admissionCode,
@@ -1057,12 +1132,18 @@ export class AuthService {
           rollNumber: student.rollNumber,
           academicYear: student.academicYear,
           enrollmentStatus,
+          isActiveEnrollment: enrollmentStatus === 'active',
+          classTeacherName,
+          subjects: childSubjects,
           username: formatStudentUsernameForDisplay(student.username),
           relationship: link.relationship,
           initialCredentialIssued,
           resetCount: meta?.resetCount ?? 0,
           lastResetAtIso: meta?.lastResetAtIso,
           studentCanChangePassword: false as const,
+          studentLoginEnabled: this.independentStudentLoginEnabled,
+          canResetStudentPassword:
+            this.independentStudentLoginEnabled && enrollmentStatus === 'active',
         };
       })
     );
@@ -1070,8 +1151,9 @@ export class AuthService {
     return items.filter((x): x is NonNullable<typeof x> => Boolean(x));
   }
 
-  /** Read-only official self profile for an authenticated student account. */
+  /** Read-only official self profile for an authenticated student account (blocked under parent-only policy). */
   async getStudentSelfProfile(actor: AuthSessionUser): Promise<StudentSelfProfileDTO> {
+    this.assertStudentLoginEnabled();
     if (actor.role !== 'student' || !actor.studentId) {
       throw new AuthServiceError(
         403,
@@ -1106,11 +1188,12 @@ export class AuthService {
     };
   }
 
-  /** Parent-only atomic student password reset revoking prior student sessions. */
+  /** Parent-only atomic student password reset (blocked while independentStudentLoginEnabled is false). */
   async resetStudentPasswordByParent(
     actor: AuthSessionUser,
     studentId: string
   ): Promise<OneTimeStudentCredential> {
+    this.assertStudentLoginEnabled();
     if (!canInitiateStudentPasswordReset(actor.role)) {
       throw new AuthServiceError(
         403,
@@ -2799,8 +2882,10 @@ export class AuthService {
     return {
       matrix: getRolePermissionMatrix(),
       accessPolicy: {
-        parentAccess: 'OTP verified against official admission mobile; read-only children + student password issuance/reset.',
-        studentAccess: 'Independent login with system-generated credentials; read-only self profile; cannot self-change password.',
+        parentAccess:
+          'OTP verified against official admission mobile; read-only access to approved linked children. Official student records are administrator-controlled.',
+        studentAccess:
+          'Independent student login is disabled (parent-only access policy). Historical student records and permanent VDA-XXXXXX identifiers are preserved safely without enabling authentication.',
       },
     };
   }
@@ -2873,6 +2958,86 @@ export class AuthService {
 
   // --- Phase 2C: Official Student Create, Detail, Audited Corrections, Lifecycle & History ---
 
+  private async validateStudentClassBinding(
+    schoolId: string,
+    params: {
+      classId?: string;
+      requireExistingClass: boolean;
+      className: string;
+      sectionName: string;
+      academicYear: string;
+    }
+  ): Promise<{ classId: string; className: string; sectionName: string; academicYear: string }> {
+    const [years, classes] = await Promise.all([
+      this.repo.listAcademicYears(schoolId),
+      this.repo.listClasses(schoolId),
+    ]);
+    const yearById = new Map(years.map((y) => [y.id, y]));
+    const yearByLabel = new Map(years.map((y) => [y.label.trim().toLowerCase(), y]));
+    const matchingYear = yearByLabel.get(params.academicYear.trim().toLowerCase());
+    if (matchingYear?.status === 'archived') {
+      throw new AuthServiceError(
+        409,
+        'ACADEMIC_YEAR_ARCHIVED',
+        `Academic year "${matchingYear.label}" is archived and cannot accept student placements.`
+      );
+    }
+
+    const derivedId = params.classId?.trim() || deriveClassId(params.className, params.sectionName);
+    const cls = classes.find((c) => c.id === derivedId);
+    if (!cls) {
+      if (params.requireExistingClass) {
+        throw new AuthServiceError(
+          404,
+          'CLASS_NOT_FOUND',
+          `Class "${params.classId || derivedId}" was not found in this school.`
+        );
+      }
+      return {
+        classId: derivedId,
+        className: params.className,
+        sectionName: params.sectionName,
+        academicYear: params.academicYear,
+      };
+    }
+
+    const clsYear = yearById.get(cls.academicYearId);
+    if (clsYear?.status === 'archived') {
+      throw new AuthServiceError(
+        409,
+        'ACADEMIC_YEAR_ARCHIVED',
+        `Class "${cls.displayName}" belongs to archived academic year "${clsYear.label}".`
+      );
+    }
+    if (cls.isActive === false) {
+      throw new AuthServiceError(
+        409,
+        'CLASS_INACTIVE',
+        `Class "${cls.displayName}" is inactive and cannot accept student placements.`
+      );
+    }
+    if (cls.sectionName.trim().toLowerCase() !== params.sectionName.trim().toLowerCase()) {
+      throw new AuthServiceError(
+        400,
+        'SECTION_MISMATCH',
+        `Section "${params.sectionName}" does not match class "${cls.displayName}".`
+      );
+    }
+    if (cls.academicYearLabel.trim().toLowerCase() !== params.academicYear.trim().toLowerCase()) {
+      throw new AuthServiceError(
+        400,
+        'CLASS_ACADEMIC_YEAR_MISMATCH',
+        `Class "${cls.displayName}" belongs to academic year "${cls.academicYearLabel}", not "${params.academicYear}".`
+      );
+    }
+    return {
+      classId: cls.id,
+      className: cls.gradeName,
+      sectionName: cls.sectionName,
+      academicYear: cls.academicYearLabel,
+    };
+  }
+
   async createStudent(
     actor: AuthSessionUser,
     schoolId: string | undefined,
@@ -2892,6 +3057,14 @@ export class AuthService {
     if (!mobile10) {
       throw new AuthServiceError(400, 'INVALID_MOBILE', 'Enter a valid 10-digit Indian mobile number.');
     }
+
+    const resolvedBinding = await this.validateStudentClassBinding(scopedSchoolId, {
+      classId: parsed.data.classId,
+      requireExistingClass: Boolean(parsed.data.classId),
+      className: parsed.data.className,
+      sectionName: parsed.data.sectionName,
+      academicYear: parsed.data.academicYear,
+    });
 
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -2917,11 +3090,11 @@ export class AuthService {
         displayName: parsed.data.displayName,
         displayNameLower: parsed.data.displayName.toLowerCase(),
         firstName: deriveFirstName(parsed.data.displayName),
-        classId: parsed.data.classId || deriveClassId(parsed.data.className, parsed.data.sectionName),
-        className: parsed.data.className,
-        sectionName: parsed.data.sectionName,
+        classId: resolvedBinding.classId,
+        className: resolvedBinding.className,
+        sectionName: resolvedBinding.sectionName,
         rollNumber: parsed.data.rollNumber,
-        academicYear: parsed.data.academicYear,
+        academicYear: resolvedBinding.academicYear,
         enrollmentStatus: 'active',
         admissionDateIso: parsed.data.admissionDateIso,
         parentMobileBlindIndex: mobileBlindIndex,
@@ -3020,13 +3193,25 @@ export class AuthService {
       relationship: fields.relationship,
       admissionDateIso: fields.admissionDateIso,
     };
-    if (!patch.classId && (patch.className || patch.sectionName)) {
+    if (fields.classId || fields.className || fields.sectionName || fields.academicYear) {
       const existing = await this.repo.getStudent(studentId, scopedSchoolId);
-      if (existing) {
-        patch.classId = deriveClassId(
-          patch.className ?? existing.className,
-          patch.sectionName ?? existing.sectionName
-        );
+      if (!existing) {
+        throw new AuthServiceError(404, 'STUDENT_NOT_FOUND', 'Student record was not found.');
+      }
+      const resolved = await this.validateStudentClassBinding(scopedSchoolId, {
+        classId: fields.classId,
+        requireExistingClass: Boolean(fields.classId),
+        className: patch.className ?? existing.className,
+        sectionName: patch.sectionName ?? existing.sectionName,
+        academicYear: patch.academicYear ?? existing.academicYear,
+      });
+      if (fields.classId || fields.className || fields.sectionName) {
+        patch.classId = resolved.classId;
+        patch.className = resolved.className;
+        patch.sectionName = resolved.sectionName;
+      }
+      if (fields.academicYear) {
+        patch.academicYear = resolved.academicYear;
       }
     }
     if (parentMobile) {
@@ -3125,14 +3310,21 @@ export class AuthService {
         parsed.error.issues[0]?.message || 'Invalid bulk reassignment request.'
       );
     }
+    const resolvedTarget = await this.validateStudentClassBinding(scopedSchoolId, {
+      classId: parsed.data.targetClassId,
+      requireExistingClass: true,
+      className: parsed.data.targetClassName,
+      sectionName: parsed.data.targetSectionName,
+      academicYear: parsed.data.targetAcademicYear,
+    });
     const nowMs = this.now();
     const outcome = await this.repo.reassignStudentsClassAtomic({
       schoolId: scopedSchoolId,
       studentIds: parsed.data.studentIds,
-      targetClassId: parsed.data.targetClassId,
-      targetClassName: parsed.data.targetClassName,
-      targetSectionName: parsed.data.targetSectionName,
-      targetAcademicYear: parsed.data.targetAcademicYear,
+      targetClassId: resolvedTarget.classId,
+      targetClassName: resolvedTarget.className,
+      targetSectionName: resolvedTarget.sectionName,
+      targetAcademicYear: resolvedTarget.academicYear,
       reason: parsed.data.reason,
       idempotencyKey: parsed.data.idempotencyKey,
       actorUid: actor.uid,
@@ -3167,6 +3359,370 @@ export class AuthService {
     });
     return {
       items: page.items.map(({ createdAtMs: _ignored, ...rest }) => rest),
+      nextCursor: page.nextCursor,
+      hasMore: page.hasMore,
+    };
+  }
+
+  // --- Phase 2C-2 Stage 3: Parent Directory, Status Lifecycle & Link Approval ---
+
+  private toParentDirectoryItem(
+    user: StoredUserAccount,
+    links: Array<{ verificationStatus: 'school_approved' | 'pending_review' | 'revoked' }>
+  ): ParentDirectoryItemDTO {
+    return {
+      uid: user.uid,
+      schoolId: user.schoolId,
+      displayName: user.displayName,
+      firstName: user.firstName,
+      mobileMasked: user.mobileMasked || '+91 ••••• •••••',
+      isActive: user.isActive,
+      accountStatus: user.accountStatus ?? (user.isActive ? 'active' : 'suspended'),
+      statusReason: user.statusReason,
+      linkedStudentCount: links.filter((l) => l.verificationStatus !== 'revoked').length,
+      approvedLinkCount: links.filter((l) => l.verificationStatus === 'school_approved').length,
+      pendingLinkCount: links.filter((l) => l.verificationStatus === 'pending_review').length,
+      createdAtIso: user.createdAtIso,
+      updatedAtIso: user.updatedAtIso,
+    };
+  }
+
+  async listParentsPaginated(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    params: {
+      accountStatus?: 'active' | 'suspended' | 'deactivated';
+      isActive?: boolean;
+      search?: string;
+      limit?: number;
+      cursor?: string;
+    } = {}
+  ): Promise<PageResult<ParentDirectoryItemDTO>> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const page = await this.repo.listParentsPaginated({
+      schoolId: scopedSchoolId,
+      accountStatus: params.accountStatus,
+      isActive: params.isActive,
+      limit: this.clampPageLimit(params.limit),
+      cursor: params.cursor,
+    });
+    const searchLower = params.search?.trim().toLowerCase();
+    const filteredUsers = searchLower
+      ? page.items.filter(
+          (u) =>
+            u.displayName.toLowerCase().includes(searchLower) ||
+            (u.mobileMasked || '').toLowerCase().includes(searchLower) ||
+            u.uid.toLowerCase().includes(searchLower)
+        )
+      : page.items;
+    const items = await Promise.all(
+      filteredUsers.map(async (u) => {
+        const links = await this.repo.listAllLinksForParent(scopedSchoolId, u.uid);
+        return this.toParentDirectoryItem(u, links);
+      })
+    );
+    return { items, nextCursor: page.nextCursor, hasMore: page.hasMore };
+  }
+
+  async getParentDetail(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    parentUid: string
+  ): Promise<ParentDetailDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const user = await this.repo.getUserByUid(parentUid, scopedSchoolId);
+    if (!user || user.schoolId !== scopedSchoolId || user.role !== 'parent') {
+      throw new AuthServiceError(404, 'PARENT_NOT_FOUND', 'Parent account was not found in this school.');
+    }
+    const links = await this.repo.listAllLinksForParent(scopedSchoolId, parentUid);
+    const linkedStudents = (
+      await Promise.all(
+        links.map(async (link) => {
+          const stu = await this.repo.getStudent(link.studentId, scopedSchoolId);
+          if (!stu || stu.schoolId !== scopedSchoolId) return null;
+          return {
+            linkId: link.id,
+            studentId: stu.studentId,
+            admissionCode: stu.admissionCode,
+            studentDisplayName: stu.displayName,
+            classId: stu.classId,
+            className: stu.className,
+            sectionName: stu.sectionName,
+            rollNumber: stu.rollNumber,
+            academicYear: stu.academicYear,
+            enrollmentStatus: stu.enrollmentStatus ?? 'active',
+            relationship: link.relationship,
+            verificationStatus: link.verificationStatus,
+            approvedAt: link.approvedAt,
+            revokedAtIso: link.revokedAtIso,
+            revokeReason: link.revokeReason,
+          };
+        })
+      )
+    ).filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+    return {
+      parent: this.toParentDirectoryItem(user, links),
+      linkedStudents,
+    };
+  }
+
+  async updateParentAccountStatus(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    parentUid: string,
+    rawInput: unknown
+  ): Promise<ParentDirectoryItemDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = parentAccountStatusUpdateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid parent status update.'
+      );
+    }
+    const nowMs = this.now();
+    const outcome = await this.repo.updateParentAccountStatusAtomic({
+      schoolId: scopedSchoolId,
+      parentUid,
+      accountStatus: parsed.data.accountStatus,
+      statusReason: parsed.data.statusReason,
+      actorUid: actor.uid,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      auditLogId: generateRandomId('aud'),
+      auditTimestampLabel: formatShortTimestamp(nowMs),
+      nowIso: new Date(nowMs).toISOString(),
+      nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    const links = await this.repo.listAllLinksForParent(scopedSchoolId, parentUid);
+    return this.toParentDirectoryItem(outcome.value, links);
+  }
+
+  async approveParentLink(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    linkId: string,
+    rawInput: unknown
+  ) {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = parentLinkApproveSchema.safeParse(rawInput ?? {});
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid approval payload.'
+      );
+    }
+    const nowMs = this.now();
+    const outcome = await this.repo.approveParentLinkAtomic({
+      schoolId: scopedSchoolId,
+      linkId,
+      note: parsed.data.note,
+      actorUid: actor.uid,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      historyEventId: generateRandomId('hst'),
+      auditLogId: generateRandomId('aud'),
+      auditTimestampLabel: formatShortTimestamp(nowMs),
+      nowIso: new Date(nowMs).toISOString(),
+      nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return outcome.value;
+  }
+
+  // --- Phase 2C-2 Stage 4: Strictly Scoped Teacher Workspace (Read-Only) ---
+
+  private readonly authzErrorFactory = (statusCode: number, code: string, message: string) =>
+    new AuthServiceError(statusCode, code, message);
+
+  private async getCachedActiveClassCount(
+    scopedSchoolId: string,
+    cls: { id: string; academicYearLabel: string; sectionName: string }
+  ): Promise<number> {
+    const nowMs = this.now();
+    const cacheKey = `${scopedSchoolId}:${cls.academicYearLabel}:${cls.id}:${cls.sectionName}`;
+    const cached = this.classCountCache.get(cacheKey);
+    if (cached && cached.expiresAtMs > nowMs) {
+      return cached.count;
+    }
+    const count = await this.repo.countActiveStudentsInClass({
+      schoolId: scopedSchoolId,
+      academicYear: cls.academicYearLabel,
+      classId: cls.id,
+      sectionName: cls.sectionName,
+    });
+    this.classCountCache.set(cacheKey, {
+      count,
+      expiresAtMs: nowMs + CLASS_COUNT_CACHE_TTL_MS,
+    });
+    return count;
+  }
+
+  async getTeacherWorkspaceProfile(actor: AuthSessionUser): Promise<TeacherWorkspaceProfileDTO> {
+    assertTeacherRole(actor, this.authzErrorFactory);
+    const [user, school, assignments] = await Promise.all([
+      this.repo.getUserByUid(actor.uid, actor.schoolId),
+      this.repo.getSchool(actor.schoolId),
+      this.repo.listTeacherAssignments(actor.schoolId, actor.uid),
+    ]);
+    if (!user || !isSameSchoolScope(actor.schoolId, user.schoolId)) {
+      throw new AuthServiceError(404, 'TEACHER_NOT_FOUND', 'Teacher account was not found in this school.');
+    }
+    const activeAssignmentCount = assignments.filter(
+      (a) =>
+        a.isActive === true &&
+        a.teacherUid === actor.uid &&
+        isSameSchoolScope(actor.schoolId, a.schoolId)
+    ).length;
+
+    return {
+      uid: user.uid,
+      schoolId: actor.schoolId,
+      schoolName: school?.name || actor.schoolId,
+      displayName: user.displayName,
+      firstName: deriveFirstName(user.displayName),
+      email: user.email,
+      employeeCode: user.employeeCode,
+      department: user.department,
+      qualification: user.qualification,
+      activeAssignmentCount,
+    };
+  }
+
+  async listTeacherWorkspaceAssignments(
+    actor: AuthSessionUser
+  ): Promise<TeacherWorkspaceAssignmentDTO[]> {
+    assertTeacherRole(actor, this.authzErrorFactory);
+    const [assignments, classes, years, subjects] = await Promise.all([
+      this.repo.listTeacherAssignments(actor.schoolId, actor.uid),
+      this.repo.listClasses(actor.schoolId),
+      this.repo.listAcademicYears(actor.schoolId),
+      this.repo.listSubjects(actor.schoolId),
+    ]);
+    const classMap = new Map(classes.map((c) => [c.id, c]));
+    const yearMap = new Map(years.map((y) => [y.id, y.label]));
+    const subjectMap = new Map(
+      subjects.filter((s) => s.isActive).map((s) => [s.id, { id: s.id, name: s.name, code: s.code }])
+    );
+
+    const active = assignments.filter(
+      (a) =>
+        a.isActive === true &&
+        a.teacherUid === actor.uid &&
+        isSameSchoolScope(actor.schoolId, a.schoolId)
+    );
+
+    const resolved = (
+      await Promise.all(
+        active.map(async (a): Promise<TeacherWorkspaceAssignmentDTO | null> => {
+          const cls = classMap.get(a.classId);
+          if (!cls || !cls.isActive || !isSameSchoolScope(actor.schoolId, cls.schoolId)) {
+            return null;
+          }
+          const activeStudentCount = await this.getCachedActiveClassCount(actor.schoolId, cls);
+          return {
+            assignmentId: a.id,
+            classId: cls.id,
+            classDisplayName: cls.displayName,
+            gradeName: cls.gradeName,
+            sectionName: cls.sectionName,
+            academicYearId: cls.academicYearId,
+            academicYearLabel: yearMap.get(cls.academicYearId) || cls.academicYearLabel,
+            isClassTeacher: a.isClassTeacher,
+            activeStudentCount,
+            subjects: a.subjectIds
+              .map((sid) => subjectMap.get(sid))
+              .filter((s): s is { id: string; name: string; code: string } => Boolean(s)),
+          };
+        })
+      )
+    ).filter((item): item is TeacherWorkspaceAssignmentDTO => Boolean(item));
+
+    return resolved.sort((a, b) =>
+      `${a.academicYearLabel}:${a.gradeName}:${a.sectionName}`.localeCompare(
+        `${b.academicYearLabel}:${b.gradeName}:${b.sectionName}`
+      )
+    );
+  }
+
+  async getTeacherAssignedClassDetail(
+    actor: AuthSessionUser,
+    classId: string
+  ): Promise<TeacherClassDetailDTO> {
+    assertTeacherRole(actor, this.authzErrorFactory);
+    const [assignments, classes, years, subjects] = await Promise.all([
+      this.repo.listTeacherAssignments(actor.schoolId, actor.uid),
+      this.repo.listClasses(actor.schoolId),
+      this.repo.listAcademicYears(actor.schoolId),
+      this.repo.listSubjects(actor.schoolId),
+    ]);
+    const assignment = assertTeacherAssignedToClass(
+      actor,
+      classId,
+      assignments,
+      this.authzErrorFactory
+    );
+    const cls = classes.find((c) => c.id === classId && isSameSchoolScope(actor.schoolId, c.schoolId));
+    if (!cls || !cls.isActive) {
+      throw new AuthServiceError(404, 'CLASS_NOT_FOUND', 'Assigned class was not found or is inactive.');
+    }
+    const yearLabel =
+      years.find((y) => y.id === cls.academicYearId)?.label || cls.academicYearLabel;
+    const subjectMap = new Map(
+      subjects.filter((s) => s.isActive).map((s) => [s.id, { id: s.id, name: s.name, code: s.code }])
+    );
+    const activeStudentCount = await this.getCachedActiveClassCount(actor.schoolId, cls);
+
+    return {
+      classId: cls.id,
+      displayName: cls.displayName,
+      gradeName: cls.gradeName,
+      sectionName: cls.sectionName,
+      academicYearId: cls.academicYearId,
+      academicYearLabel: yearLabel,
+      isClassTeacher: assignment.isClassTeacher,
+      activeStudentCount,
+      subjects: assignment.subjectIds
+        .map((sid) => subjectMap.get(sid))
+        .filter((s): s is { id: string; name: string; code: string } => Boolean(s)),
+    };
+  }
+
+  async listTeacherAssignedClassStudents(
+    actor: AuthSessionUser,
+    classId: string,
+    limit?: number,
+    cursor?: string
+  ): Promise<PageResult<TeacherClassStudentRowDTO>> {
+    assertTeacherRole(actor, this.authzErrorFactory);
+    const [assignments, classes] = await Promise.all([
+      this.repo.listTeacherAssignments(actor.schoolId, actor.uid),
+      this.repo.listClasses(actor.schoolId),
+    ]);
+    assertTeacherAssignedToClass(actor, classId, assignments, this.authzErrorFactory);
+    const cls = classes.find((c) => c.id === classId && isSameSchoolScope(actor.schoolId, c.schoolId));
+    if (!cls || !cls.isActive) {
+      throw new AuthServiceError(404, 'CLASS_NOT_FOUND', 'Assigned class was not found or is inactive.');
+    }
+    const page = await this.repo.listStudentsPaginated({
+      schoolId: actor.schoolId,
+      academicYear: cls.academicYearLabel,
+      classId: cls.id,
+      sectionName: cls.sectionName,
+      enrollmentStatus: 'active',
+      limit: this.clampPageLimit(limit),
+      cursor,
+    });
+    return {
+      items: page.items.map(sanitizeTeacherStudentRow),
       nextCursor: page.nextCursor,
       hasMore: page.hasMore,
     };

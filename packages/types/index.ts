@@ -641,6 +641,95 @@ export interface StudentParentLinkDTO extends ParentChildLink {
   parentIsActive?: boolean;
 }
 
+export interface ParentDirectoryItemDTO {
+  uid: string;
+  schoolId: string;
+  displayName: string;
+  firstName: string;
+  mobileMasked: string;
+  isActive: boolean;
+  accountStatus: StaffAccountStatus;
+  statusReason?: string;
+  linkedStudentCount: number;
+  approvedLinkCount: number;
+  pendingLinkCount: number;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface ParentDetailLinkedStudentDTO {
+  linkId: string;
+  studentId: string;
+  admissionCode: string;
+  studentDisplayName: string;
+  classId: string;
+  className: string;
+  sectionName: string;
+  rollNumber: number;
+  academicYear: string;
+  enrollmentStatus: StudentEnrollmentStatus;
+  relationship: 'mother' | 'father' | 'guardian';
+  verificationStatus: ParentChildLink['verificationStatus'];
+  approvedAt?: string;
+  revokedAtIso?: string;
+  revokeReason?: string;
+}
+
+export interface ParentDetailDTO {
+  parent: ParentDirectoryItemDTO;
+  linkedStudents: ParentDetailLinkedStudentDTO[];
+}
+
+export interface TeacherWorkspaceProfileDTO {
+  uid: string;
+  schoolId: string;
+  schoolName: string;
+  displayName: string;
+  firstName: string;
+  email?: string;
+  employeeCode?: string;
+  department?: string;
+  qualification?: string;
+  activeAssignmentCount: number;
+}
+
+export interface TeacherWorkspaceAssignmentDTO {
+  assignmentId: string;
+  classId: string;
+  classDisplayName: string;
+  gradeName: string;
+  sectionName: string;
+  academicYearId: string;
+  academicYearLabel: string;
+  isClassTeacher: boolean;
+  activeStudentCount: number;
+  subjects: Array<{ id: string; name: string; code: string }>;
+}
+
+export interface TeacherClassDetailDTO {
+  classId: string;
+  displayName: string;
+  gradeName: string;
+  sectionName: string;
+  academicYearId: string;
+  academicYearLabel: string;
+  isClassTeacher: boolean;
+  activeStudentCount: number;
+  subjects: Array<{ id: string; name: string; code: string }>;
+}
+
+export interface TeacherClassStudentRowDTO {
+  studentId: string;
+  admissionCode: string;
+  displayName: string;
+  rollNumber: number;
+  classId: string;
+  className: string;
+  sectionName: string;
+  academicYear: string;
+  enrollmentStatus: StudentEnrollmentStatus;
+}
+
 export interface StudentSelfProfileDTO {
   studentId: string;
   schoolId: string;

@@ -270,6 +270,42 @@ export interface RevokeParentLinkInput {
   nowMs: number;
 }
 
+export interface ParentPageQuery {
+  schoolId: string;
+  isActive?: boolean;
+  accountStatus?: 'active' | 'suspended' | 'deactivated';
+  limit?: number;
+  cursor?: string;
+}
+
+export interface UpdateParentAccountStatusInput {
+  schoolId: string;
+  parentUid: string;
+  accountStatus: 'active' | 'suspended' | 'deactivated';
+  statusReason: string;
+  actorUid: string;
+  actorRole: UserRole;
+  actorName: string;
+  auditLogId: string;
+  auditTimestampLabel: string;
+  nowIso: string;
+  nowMs: number;
+}
+
+export interface ApproveParentLinkInput {
+  schoolId: string;
+  linkId: string;
+  note?: string;
+  actorUid: string;
+  actorRole: UserRole;
+  actorName: string;
+  historyEventId: string;
+  auditLogId: string;
+  auditTimestampLabel: string;
+  nowIso: string;
+  nowMs: number;
+}
+
 export interface UpdateSchoolProfileInput {
   schoolId: string;
   patch: Partial<
@@ -634,6 +670,16 @@ export interface AuthRepository {
   ): Promise<ParentChildLinkRecord[]>;
   revokeParentLinkAtomic(
     input: RevokeParentLinkInput
+  ): Promise<AtomicOutcome<ParentChildLinkRecord>>;
+
+  // Phase 2C-2 — Parent Directory, Status Lifecycle & Link Approval
+  listParentsPaginated(query: ParentPageQuery): Promise<PageResult<StoredUserAccount>>;
+  listAllLinksForParent(schoolId: string, parentUid: string): Promise<ParentChildLinkRecord[]>;
+  updateParentAccountStatusAtomic(
+    input: UpdateParentAccountStatusInput
+  ): Promise<AtomicOutcome<StoredUserAccount>>;
+  approveParentLinkAtomic(
+    input: ApproveParentLinkInput
   ): Promise<AtomicOutcome<ParentChildLinkRecord>>;
 
   // Phase 2C — Explicit staff session revocation helper

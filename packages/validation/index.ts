@@ -535,6 +535,19 @@ export const parentLinkRevokeSchema = z.object({
     .max(300),
 });
 
+export const parentAccountStatusUpdateSchema = z.object({
+  accountStatus: z.enum(['active', 'suspended', 'deactivated']),
+  statusReason: z
+    .string()
+    .trim()
+    .min(5, 'Enter a clear reason (at least 5 characters) for this account status change.')
+    .max(300),
+});
+
+export const parentLinkApproveSchema = z.object({
+  note: z.string().trim().max(300).optional(),
+});
+
 export const teacherAssignmentsUpdateSchema = z.object({
   assignments: z
     .array(
