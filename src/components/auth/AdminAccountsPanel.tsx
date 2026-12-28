@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
+  CalendarDays,
+  Clock,
   FileSpreadsheet,
   GraduationCap,
   History,
@@ -22,6 +24,8 @@ import { AdminStudentsTab } from './AdminStudentsTab';
 import { AdminParentsTab } from './AdminParentsTab';
 import { AdminImportsTab } from './AdminImportsTab';
 import { AdminStaffTab } from './AdminStaffTab';
+import { AdminTimetableTab } from './AdminTimetableTab';
+import { AdminCalendarTab } from './AdminCalendarTab';
 
 interface AdminAccountsPanelProps {
   schoolId: string;
@@ -34,7 +38,7 @@ interface AdminAccountsPanelProps {
   onNavigateSignIn: () => void;
 }
 
-type AdminTab = 'school' | 'students' | 'parents' | 'import' | 'staff' | 'audit';
+type AdminTab = 'school' | 'timetable' | 'calendar' | 'students' | 'parents' | 'import' | 'staff' | 'audit';
 
 const ROLE_LABELS: Record<UserRole, string> = {
   super_admin: 'Super Admin',
@@ -58,6 +62,8 @@ const AUDIT_ENTITY_TYPES: Array<{ value: '' | AuditLogEntry['entityType']; label
   { value: 'role', label: 'Staff roles' },
   { value: 'account_status', label: 'Account status' },
   { value: 'teacher_assignment', label: 'Teacher assignments' },
+  { value: 'timetable', label: 'Timetables' },
+  { value: 'calendar_event', label: 'Academic calendar' },
 ];
 
 export function AdminAccountsPanel({
@@ -256,6 +262,8 @@ export function AdminAccountsPanel({
         {(
           [
             { id: 'school', label: 'School & Academics', icon: Building2 },
+            { id: 'timetable', label: 'Timetables', icon: Clock },
+            { id: 'calendar', label: 'Academic Calendar', icon: CalendarDays },
             { id: 'students', label: 'Students', icon: GraduationCap },
             { id: 'parents', label: 'Parents & Links', icon: Users },
             { id: 'import', label: 'Roster Imports', icon: FileSpreadsheet },
@@ -290,6 +298,27 @@ export function AdminAccountsPanel({
           staffList={staffList}
           onStructureChanged={() => {
             onRefreshStatus();
+            void loadAuditLogs(null);
+          }}
+        />
+      )}
+
+      {adminTab === 'timetable' && (
+        <AdminTimetableTab
+          accessToken={accessToken}
+          schoolId={schoolId}
+          staffList={staffList}
+          onDataChanged={() => {
+            void loadAuditLogs(null);
+          }}
+        />
+      )}
+
+      {adminTab === 'calendar' && (
+        <AdminCalendarTab
+          accessToken={accessToken}
+          schoolId={schoolId}
+          onDataChanged={() => {
             void loadAuditLogs(null);
           }}
         />

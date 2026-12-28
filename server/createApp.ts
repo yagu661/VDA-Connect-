@@ -1010,6 +1010,311 @@ export function createApiRouter(options?: CreateAppOptions) {
     })
   );
 
+  // --- Phase 3A: Schedule Config, Timetables, Academic Calendar & Notifications ---
+
+  router.get(
+    '/admin/schedule-config',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const academicYearId =
+        typeof req.query.academicYearId === 'string' && req.query.academicYearId.trim()
+          ? req.query.academicYearId.trim()
+          : undefined;
+      const scheduleConfig = await service.getScheduleConfig(
+        req.authUser!,
+        schoolId,
+        academicYearId
+      );
+      res.json({ scheduleConfig });
+    })
+  );
+
+  router.put(
+    '/admin/schedule-config',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const scheduleConfig = await service.upsertScheduleConfig(
+        req.authUser!,
+        schoolId,
+        req.body
+      );
+      res.json({ scheduleConfig });
+    })
+  );
+
+  router.get(
+    '/admin/timetables',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const academicYearId =
+        typeof req.query.academicYearId === 'string' && req.query.academicYearId.trim()
+          ? req.query.academicYearId.trim()
+          : undefined;
+      const timetables = await service.listAdminTimetables(
+        req.authUser!,
+        schoolId,
+        academicYearId
+      );
+      res.json({ timetables });
+    })
+  );
+
+  router.get(
+    '/admin/timetables/:classId',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const result = await service.getAdminTimetable(
+        req.authUser!,
+        schoolId,
+        String(req.params.classId)
+      );
+      res.json(result);
+    })
+  );
+
+  router.put(
+    '/admin/timetables/:classId',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const timetable = await service.saveTimetableDraft(
+        req.authUser!,
+        schoolId,
+        String(req.params.classId),
+        req.body
+      );
+      res.json({ timetable });
+    })
+  );
+
+  router.post(
+    '/admin/timetables/:classId/publish',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const result = await service.publishTimetable(
+        req.authUser!,
+        schoolId,
+        String(req.params.classId),
+        req.body
+      );
+      res.json(result);
+    })
+  );
+
+  router.get(
+    '/admin/timetables/:classId/history',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const history = await service.listTimetableHistory(
+        req.authUser!,
+        schoolId,
+        String(req.params.classId),
+        Number.isFinite(limitRaw) ? limitRaw : undefined
+      );
+      res.json({ history });
+    })
+  );
+
+  router.get(
+    '/admin/calendar-events',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const academicYearId =
+        typeof req.query.academicYearId === 'string' && req.query.academicYearId.trim()
+          ? req.query.academicYearId.trim()
+          : undefined;
+      const status =
+        req.query.status === 'draft' || req.query.status === 'published'
+          ? req.query.status
+          : undefined;
+      const eventType =
+        req.query.eventType === 'holiday' ||
+        req.query.eventType === 'exam' ||
+        req.query.eventType === 'event' ||
+        req.query.eventType === 'important_date'
+          ? req.query.eventType
+          : undefined;
+      const events = await service.listAdminCalendarEvents(req.authUser!, schoolId, {
+        academicYearId,
+        status,
+        eventType,
+      });
+      res.json({ events });
+    })
+  );
+
+  router.post(
+    '/admin/calendar-events',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const result = await service.createCalendarEvent(req.authUser!, schoolId, req.body);
+      res.status(201).json(result);
+    })
+  );
+
+  router.patch(
+    '/admin/calendar-events/:eventId',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const event = await service.updateCalendarEvent(
+        req.authUser!,
+        schoolId,
+        String(req.params.eventId),
+        req.body
+      );
+      res.json({ event });
+    })
+  );
+
+  router.post(
+    '/admin/calendar-events/:eventId/publish',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const result = await service.publishCalendarEvent(
+        req.authUser!,
+        schoolId,
+        String(req.params.eventId),
+        req.body
+      );
+      res.json(result);
+    })
+  );
+
+  router.delete(
+    '/admin/calendar-events/:eventId',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const result = await service.deleteCalendarEvent(
+        req.authUser!,
+        schoolId,
+        String(req.params.eventId)
+      );
+      res.json(result);
+    })
+  );
+
+  // Parent read-only timetable & academic calendar
+  router.get(
+    '/parent/children/:studentId/timetable',
+    withAuth(async (req, res) => {
+      const dayRaw = typeof req.query.day === 'string' ? req.query.day.trim() : '';
+      const validDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+      const day = (validDays as readonly string[]).includes(dayRaw)
+        ? (dayRaw as (typeof validDays)[number])
+        : undefined;
+      const result = await service.getParentChildTimetable(
+        req.authUser!,
+        String(req.params.studentId),
+        day
+      );
+      res.json(result);
+    })
+  );
+
+  router.get(
+    '/parent/calendar-events',
+    withAuth(async (req, res) => {
+      const studentId =
+        typeof req.query.studentId === 'string' && req.query.studentId.trim()
+          ? req.query.studentId.trim()
+          : undefined;
+      const eventType =
+        req.query.eventType === 'holiday' ||
+        req.query.eventType === 'exam' ||
+        req.query.eventType === 'event' ||
+        req.query.eventType === 'important_date'
+          ? req.query.eventType
+          : undefined;
+      const events = await service.listParentCalendarEvents(req.authUser!, {
+        studentId,
+        eventType,
+      });
+      res.json({ events });
+    })
+  );
+
+  // Teacher read-only assigned-class timetable & academic calendar
+  router.get(
+    '/teacher/classes/:classId/timetable',
+    withAuth(async (req, res) => {
+      const result = await service.getTeacherClassTimetable(
+        req.authUser!,
+        String(req.params.classId)
+      );
+      res.json(result);
+    })
+  );
+
+  router.get(
+    '/teacher/calendar-events',
+    withAuth(async (req, res) => {
+      const eventType =
+        req.query.eventType === 'holiday' ||
+        req.query.eventType === 'exam' ||
+        req.query.eventType === 'event' ||
+        req.query.eventType === 'important_date'
+          ? req.query.eventType
+          : undefined;
+      const events = await service.listTeacherCalendarEvents(req.authUser!, eventType);
+      res.json({ events });
+    })
+  );
+
+  // Persisted notifications & user notification preferences
+  router.get(
+    '/notifications',
+    withAuth(async (req, res) => {
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const notifications = await service.listMyNotifications(
+        req.authUser!,
+        Number.isFinite(limitRaw) ? limitRaw : undefined
+      );
+      res.json({ notifications });
+    })
+  );
+
+  router.patch(
+    '/notifications/:notificationId/read',
+    withAuth(async (req, res) => {
+      const notification = await service.markMyNotificationRead(
+        req.authUser!,
+        String(req.params.notificationId)
+      );
+      res.json({ notification });
+    })
+  );
+
+  router.get(
+    '/notifications/preferences',
+    withAuth(async (req, res) => {
+      const preferences = await service.getMyNotificationPreferences(req.authUser!);
+      res.json({ preferences });
+    })
+  );
+
+  router.put(
+    '/notifications/preferences',
+    withAuth(async (req, res) => {
+      const preferences = await service.updateMyNotificationPreferences(
+        req.authUser!,
+        req.body
+      );
+      res.json({ preferences });
+    })
+  );
+
   // Centralized error responder (never leaks stack traces or secrets)
   router.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof AuthServiceError) {

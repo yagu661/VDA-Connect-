@@ -3,14 +3,23 @@ import type {
   AcademicYearStatus,
   AuditLogEntry,
   AuthSessionUser,
+  CalendarEventDTO,
+  CalendarEventStatus,
+  CalendarEventType,
   ClassSectionDTO,
+  DayOfWeek,
+  NotificationPreferences,
   OneTimeStudentCredential,
   OtpVerifyResponse,
   ParentChildLink,
+  ParentChildTimetableResponse,
   ParentDetailDTO,
   ParentDirectoryItemDTO,
   ParentRegistrationCompleteResponse,
   ParentRegistrationInitResponse,
+  PeriodSlotDTO,
+  PersistedNotificationDTO,
+  ScheduleConfigDTO,
   SchoolProfileDTO,
   StaffAccountStatus,
   StaffAccountSummary,
@@ -28,6 +37,10 @@ import type {
   TeacherClassStudentRowDTO,
   TeacherWorkspaceAssignmentDTO,
   TeacherWorkspaceProfileDTO,
+  TimetableConflictDTO,
+  TimetableDTO,
+  TimetableEntryDTO,
+  TimetableHistoryEntryDTO,
   UserRole,
 } from '@packages/types';
 
@@ -93,11 +106,13 @@ export interface PaginatedResponse {
 export class ApiClientError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly details?: unknown;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, details?: unknown) {
     super(message);
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -142,7 +157,8 @@ async function apiRequest<T>(
       typeof errObj.code === 'string' ? errObj.code : 'REQUEST_FAILED',
       typeof errObj.error === 'string'
         ? errObj.error
-        : 'Unable to complete this request. Check your connection and try again.'
+        : 'Unable to complete this request. Check your connection and try again.',
+      errObj.details
     );
   }
 
@@ -744,4 +760,219 @@ export const authApi = {
       `/api/admin/audit-logs${buildQuery({ schoolId, ...params })}`,
       { token }
     ),
+
+  // Phase 3A: Admin schedule config, timetables & revision history
+  getScheduleConfig: (token: string, params: { schoolId?: string; academicYearId?: string } = {}) =>
+    apiRequest<{ scheduleConfig: ScheduleConfigDTO | null }>(
+      `/api/admin/schedule-config${buildQuery(params)}`,
+      { token }
+    ),
+
+  upsertScheduleConfig: (
+    token: string,
+    schoolId: string,
+    body: { academicYearId: string; schoolDays: DayOfWeek[]; periods: PeriodSlotDTO[] }
+  ) =>
+    apiRequest<{ scheduleConfig: ScheduleConfigDTO }>(
+      `/api/admin/schedule-config${buildQuery({ schoolId })}`,
+      { method: 'PUT', token, body }
+    ),
+
+  listAdminTimetables: (
+    token: string,
+    params: { schoolId?: string; academicYearId?: string } = {}
+  ) =>
+    apiRequest<{ timetables: TimetableDTO[] }>(
+      `/api/admin/timetables${buildQuery(params)}`,
+      { token }
+    ),
+
+  getAdminTimetable: (token: string, classId: string, schoolId?: string) =>
+    apiRequest<{
+      timetable: TimetableDTO | null;
+      scheduleConfig: ScheduleConfigDTO | null;
+      conflicts: TimetableConflictDTO[];
+    }>(`/api/admin/timetables/${encodeURIComponent(classId)}${buildQuery({ schoolId })}`, {
+      token,
+    }),
+
+  saveTimetableDraft: (
+    token: string,
+    classId: string,
+    schoolId: string,
+    body: { entries: TimetableEntryDTO[] }
+  ) =>
+    apiRequest<{ timetable: TimetableDTO }>(
+      `/api/admin/timetables/${encodeURIComponent(classId)}${buildQuery({ schoolId })}`,
+      { method: 'PUT', token, body }
+    ),
+
+  publishTimetable: (
+    token: string,
+    classId: string,
+    schoolId: string,
+    body: { summary?: string; notifyParents?: boolean } = {}
+  ) =>
+    apiRequest<{
+      timetable: TimetableDTO;
+      notifications: { createdCount: number; skippedDuplicates: number; skippedByPreference: number };
+    }>(`/api/admin/timetables/${encodeURIComponent(classId)}/publish${buildQuery({ schoolId })}`, {
+      method: 'POST',
+      token,
+      body,
+    }),
+
+  listTimetableHistory: (
+    token: string,
+    classId: string,
+    params: { schoolId?: string; limit?: number } = {}
+  ) =>
+    apiRequest<{ history: TimetableHistoryEntryDTO[] }>(
+      `/api/admin/timetables/${encodeURIComponent(classId)}/history${buildQuery(params)}`,
+      { token }
+    ),
+
+  // Phase 3A: Admin academic calendar events
+  listAdminCalendarEvents: (
+    token: string,
+    params: {
+      schoolId?: string;
+      academicYearId?: string;
+      status?: CalendarEventStatus;
+      eventType?: CalendarEventType;
+    } = {}
+  ) =>
+    apiRequest<{ events: CalendarEventDTO[] }>(
+      `/api/admin/calendar-events${buildQuery(params)}`,
+      { token }
+    ),
+
+  createCalendarEvent: (
+    token: string,
+    schoolId: string,
+    body: {
+      academicYearId: string;
+      title: string;
+      description?: string;
+      eventType: CalendarEventType;
+      startDateIso: string;
+      endDateIso: string;
+      startTime?: string;
+      endTime?: string;
+      location?: string;
+      isAllClasses: boolean;
+      targetClassIds?: string[];
+      isAdminVerified?: boolean;
+      publishImmediately?: boolean;
+      notifyParents?: boolean;
+    }
+  ) =>
+    apiRequest<{
+      event: CalendarEventDTO;
+      notifications: { createdCount: number; skippedDuplicates: number; skippedByPreference: number };
+    }>(`/api/admin/calendar-events${buildQuery({ schoolId })}`, {
+      method: 'POST',
+      token,
+      body,
+    }),
+
+  updateCalendarEvent: (
+    token: string,
+    eventId: string,
+    schoolId: string,
+    body: Partial<{
+      title: string;
+      description: string;
+      eventType: CalendarEventType;
+      startDateIso: string;
+      endDateIso: string;
+      startTime: string | null;
+      endTime: string | null;
+      location: string | null;
+      isAllClasses: boolean;
+      targetClassIds: string[];
+      isAdminVerified: boolean;
+    }>
+  ) =>
+    apiRequest<{ event: CalendarEventDTO }>(
+      `/api/admin/calendar-events/${encodeURIComponent(eventId)}${buildQuery({ schoolId })}`,
+      { method: 'PATCH', token, body }
+    ),
+
+  publishCalendarEvent: (
+    token: string,
+    eventId: string,
+    schoolId: string,
+    body: { notifyParents?: boolean } = {}
+  ) =>
+    apiRequest<{
+      event: CalendarEventDTO;
+      notifications: { createdCount: number; skippedDuplicates: number; skippedByPreference: number };
+    }>(
+      `/api/admin/calendar-events/${encodeURIComponent(eventId)}/publish${buildQuery({ schoolId })}`,
+      { method: 'POST', token, body }
+    ),
+
+  deleteCalendarEvent: (token: string, eventId: string, schoolId: string) =>
+    apiRequest<{ deleted: true }>(
+      `/api/admin/calendar-events/${encodeURIComponent(eventId)}${buildQuery({ schoolId })}`,
+      { method: 'DELETE', token }
+    ),
+
+  // Phase 3A: Parent read-only timetable & calendar
+  getParentChildTimetable: (token: string, studentId: string, day?: DayOfWeek) =>
+    apiRequest<ParentChildTimetableResponse>(
+      `/api/parent/children/${encodeURIComponent(studentId)}/timetable${buildQuery({ day })}`,
+      { token }
+    ),
+
+  listParentCalendarEvents: (
+    token: string,
+    params: { studentId?: string; eventType?: CalendarEventType } = {}
+  ) =>
+    apiRequest<{ events: CalendarEventDTO[] }>(
+      `/api/parent/calendar-events${buildQuery(params)}`,
+      { token }
+    ),
+
+  // Phase 3A: Teacher read-only assigned-class timetable & calendar
+  getTeacherClassTimetable: (token: string, classId: string) =>
+    apiRequest<{ scheduleConfig: ScheduleConfigDTO | null; timetable: TimetableDTO | null }>(
+      `/api/teacher/classes/${encodeURIComponent(classId)}/timetable`,
+      { token }
+    ),
+
+  listTeacherCalendarEvents: (token: string, eventType?: CalendarEventType) =>
+    apiRequest<{ events: CalendarEventDTO[] }>(
+      `/api/teacher/calendar-events${buildQuery({ eventType })}`,
+      { token }
+    ),
+
+  // Phase 3A: Persisted notifications & user preferences
+  listMyNotifications: (token: string, limit = 50) =>
+    apiRequest<{ notifications: PersistedNotificationDTO[] }>(
+      `/api/notifications${buildQuery({ limit })}`,
+      { token }
+    ),
+
+  markMyNotificationRead: (token: string, notificationId: string) =>
+    apiRequest<{ notification: PersistedNotificationDTO }>(
+      `/api/notifications/${encodeURIComponent(notificationId)}/read`,
+      { method: 'PATCH', token }
+    ),
+
+  getMyNotificationPreferences: (token: string) =>
+    apiRequest<{ preferences: NotificationPreferences }>('/api/notifications/preferences', {
+      token,
+    }),
+
+  updateMyNotificationPreferences: (
+    token: string,
+    body: Partial<NotificationPreferences>
+  ) =>
+    apiRequest<{ preferences: NotificationPreferences }>('/api/notifications/preferences', {
+      method: 'PUT',
+      token,
+      body,
+    }),
 };

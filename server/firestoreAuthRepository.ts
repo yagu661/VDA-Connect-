@@ -6,7 +6,18 @@ import {
   normalizeIndianMobile,
   toIndianE164,
 } from '../packages/business-logic';
-import type { AuditLogEntry, StudentCredentialMeta } from '../packages/types';
+import type {
+  AuditLogEntry,
+  CalendarEventDTO,
+  CalendarEventStatus,
+  CalendarEventType,
+  NotificationPreferences,
+  PersistedNotificationDTO,
+  ScheduleConfigDTO,
+  StudentCredentialMeta,
+  TimetableDTO,
+  TimetableHistoryEntryDTO,
+} from '../packages/types';
 import {
   computeMobileBlindIndex,
   generateRandomId,
@@ -4364,6 +4375,300 @@ export class FirestoreAuthRepository implements AuthRepository {
         })
       );
       return { ok: true, value: updated };
+    });
+  }
+
+  // --- Phase 3A: Schedule Configs, Timetables, Revision History, Calendar Events & Notifications ---
+
+  async getScheduleConfig(
+    schoolId: string,
+    academicYearId: string
+  ): Promise<ScheduleConfigDTO | null> {
+    const snap = await this.schoolRef(schoolId)
+      .collection('scheduleConfigs')
+      .doc(academicYearId)
+      .get();
+    return snap.exists ? (snap.data() as ScheduleConfigDTO) : null;
+  }
+
+  async saveScheduleConfigAtomic(
+    config: ScheduleConfigDTO,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<ScheduleConfigDTO>> {
+    const ref = this.schoolRef(config.schoolId)
+      .collection('scheduleConfigs')
+      .doc(config.academicYearId);
+    const createdAtMs = audit.createdAtMs ?? Date.now();
+    await this.db.runTransaction(async (tx) => {
+      tx.set(ref, stripUndefined({ ...config }));
+      tx.set(
+        this.auditLogRef(config.schoolId, audit.id),
+        stripUndefined({ ...audit, createdAtMs })
+      );
+    });
+    return { ok: true, value: config };
+  }
+
+  async listTimetables(schoolId: string, academicYearId?: string): Promise<TimetableDTO[]> {
+    let ref: FirebaseFirestore.Query = this.schoolRef(schoolId).collection('timetables');
+    if (academicYearId) {
+      ref = ref.where('academicYearId', '==', academicYearId);
+    }
+    const snap = await ref.get();
+    return snap.docs
+      .map((d) => d.data() as TimetableDTO)
+      .sort((a, b) => a.classDisplayName.localeCompare(b.classDisplayName));
+  }
+
+  async getTimetable(schoolId: string, classId: string): Promise<TimetableDTO | null> {
+    const snap = await this.schoolRef(schoolId).collection('timetables').doc(classId).get();
+    return snap.exists ? (snap.data() as TimetableDTO) : null;
+  }
+
+  async saveTimetableAtomic(params: {
+    timetable: TimetableDTO;
+    historyEntry: TimetableHistoryEntryDTO;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<TimetableDTO>> {
+    const school = this.schoolRef(params.timetable.schoolId);
+    const ttRef = school.collection('timetables').doc(params.timetable.classId);
+    const histRef = school.collection('timetableHistory').doc(params.historyEntry.id);
+    const createdAtMs = params.audit.createdAtMs ?? Date.now();
+    await this.db.runTransaction(async (tx) => {
+      tx.set(ttRef, stripUndefined({ ...params.timetable }));
+      tx.set(histRef, stripUndefined({ ...params.historyEntry }));
+      tx.set(
+        this.auditLogRef(params.timetable.schoolId, params.audit.id),
+        stripUndefined({ ...params.audit, createdAtMs })
+      );
+    });
+    return { ok: true, value: params.timetable };
+  }
+
+  async listTimetableHistory(
+    schoolId: string,
+    classId: string,
+    limit = 25
+  ): Promise<TimetableHistoryEntryDTO[]> {
+    const safeLimit = Math.min(Math.max(1, limit), MAX_PAGE_SIZE);
+    const snap = await this.schoolRef(schoolId)
+      .collection('timetableHistory')
+      .where('classId', '==', classId)
+      .orderBy('version', 'desc')
+      .limit(safeLimit)
+      .get();
+    return snap.docs.map((d) => d.data() as TimetableHistoryEntryDTO);
+  }
+
+  async listCalendarEvents(params: {
+    schoolId: string;
+    academicYearId?: string;
+    status?: CalendarEventStatus;
+    eventType?: CalendarEventType;
+  }): Promise<CalendarEventDTO[]> {
+    let ref: FirebaseFirestore.Query = this.schoolRef(params.schoolId).collection('calendarEvents');
+    if (params.academicYearId) {
+      ref = ref.where('academicYearId', '==', params.academicYearId);
+    }
+    if (params.status) {
+      ref = ref.where('status', '==', params.status);
+    }
+    if (params.eventType) {
+      ref = ref.where('eventType', '==', params.eventType);
+    }
+    ref = ref.orderBy('startDateIso', 'asc');
+    const snap = await ref.get();
+    return snap.docs.map((d) => d.data() as CalendarEventDTO);
+  }
+
+  async getCalendarEvent(schoolId: string, eventId: string): Promise<CalendarEventDTO | null> {
+    const snap = await this.schoolRef(schoolId).collection('calendarEvents').doc(eventId).get();
+    return snap.exists ? (snap.data() as CalendarEventDTO) : null;
+  }
+
+  async saveCalendarEventAtomic(
+    event: CalendarEventDTO,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<CalendarEventDTO>> {
+    const ref = this.schoolRef(event.schoolId).collection('calendarEvents').doc(event.id);
+    const createdAtMs = audit.createdAtMs ?? Date.now();
+    await this.db.runTransaction(async (tx) => {
+      tx.set(ref, stripUndefined({ ...event }));
+      tx.set(
+        this.auditLogRef(event.schoolId, audit.id),
+        stripUndefined({ ...audit, createdAtMs })
+      );
+    });
+    return { ok: true, value: event };
+  }
+
+  async deleteCalendarEventAtomic(
+    schoolId: string,
+    eventId: string,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<{ deleted: true }>> {
+    const ref = this.schoolRef(schoolId).collection('calendarEvents').doc(eventId);
+    const createdAtMs = audit.createdAtMs ?? Date.now();
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) {
+        return {
+          ok: false as const,
+          code: 'EVENT_NOT_FOUND',
+          statusCode: 404,
+          message: 'Calendar event was not found.',
+        };
+      }
+      tx.delete(ref);
+      tx.set(
+        this.auditLogRef(schoolId, audit.id),
+        stripUndefined({ ...audit, createdAtMs })
+      );
+      return { ok: true as const, value: { deleted: true as const } };
+    });
+  }
+
+  async listApprovedParentsForClasses(
+    schoolId: string,
+    classIds: string[]
+  ): Promise<Array<{ parentUid: string; studentIds: string[] }>> {
+    const school = this.schoolRef(schoolId);
+    const activeStudentIds = new Set<string>();
+    if (classIds.length === 0) {
+      const stuSnap = await school
+        .collection('students')
+        .where('enrollmentStatus', '==', 'active')
+        .select('classId')
+        .get();
+      for (const doc of stuSnap.docs) activeStudentIds.add(doc.id);
+    } else {
+      // Chunk `in` queries to respect Firestore's 30-element `in` limit
+      for (let i = 0; i < classIds.length; i += 30) {
+        const chunk = classIds.slice(i, i + 30);
+        const stuSnap = await school
+          .collection('students')
+          .where('classId', 'in', chunk)
+          .where('enrollmentStatus', '==', 'active')
+          .select('classId')
+          .get();
+        for (const doc of stuSnap.docs) activeStudentIds.add(doc.id);
+      }
+    }
+
+    if (activeStudentIds.size === 0) return [];
+
+    const byParent = new Map<string, Set<string>>();
+    const stuList = Array.from(activeStudentIds);
+    for (let i = 0; i < stuList.length; i += 30) {
+      const chunk = stuList.slice(i, i + 30);
+      const linkSnap = await school
+        .collection('parentChildLinks')
+        .where('studentId', 'in', chunk)
+        .where('verificationStatus', '==', 'school_approved')
+        .get();
+      for (const doc of linkSnap.docs) {
+        const link = doc.data() as ParentChildLinkRecord;
+        if (!byParent.has(link.parentUid)) {
+          byParent.set(link.parentUid, new Set());
+        }
+        byParent.get(link.parentUid)!.add(link.studentId);
+      }
+    }
+
+    return Array.from(byParent.entries()).map(([parentUid, studentSet]) => ({
+      parentUid,
+      studentIds: Array.from(studentSet),
+    }));
+  }
+
+  async getNotificationPreferences(
+    schoolId: string,
+    uid: string
+  ): Promise<NotificationPreferences | null> {
+    const snap = await this.schoolRef(schoolId)
+      .collection('notificationPreferences')
+      .doc(uid)
+      .get();
+    return snap.exists ? (snap.data() as NotificationPreferences) : null;
+  }
+
+  async saveNotificationPreferences(
+    schoolId: string,
+    uid: string,
+    prefs: NotificationPreferences
+  ): Promise<NotificationPreferences> {
+    await this.schoolRef(schoolId)
+      .collection('notificationPreferences')
+      .doc(uid)
+      .set(stripUndefined({ ...prefs }));
+    return prefs;
+  }
+
+  async createNotificationsDeduplicated(
+    notifications: PersistedNotificationDTO[]
+  ): Promise<{ createdCount: number; skippedDuplicates: number }> {
+    let createdCount = 0;
+    let skippedDuplicates = 0;
+    // Check existence in chunks and commit only missing deterministic doc IDs (<= 200 ops/batch)
+    const CHUNK_SIZE = 200;
+    for (let i = 0; i < notifications.length; i += CHUNK_SIZE) {
+      const slice = notifications.slice(i, i + CHUNK_SIZE);
+      const refs = slice.map((n) =>
+        this.schoolRef(n.schoolId).collection('notifications').doc(n.id)
+      );
+      const snaps = await this.db.getAll(...refs);
+      const batch = this.db.batch();
+      let pendingWrites = 0;
+      for (let j = 0; j < slice.length; j += 1) {
+        if (snaps[j].exists) {
+          skippedDuplicates += 1;
+          continue;
+        }
+        batch.set(refs[j], stripUndefined({ ...slice[j] }));
+        pendingWrites += 1;
+        createdCount += 1;
+      }
+      if (pendingWrites > 0) {
+        await batch.commit();
+      }
+    }
+    return { createdCount, skippedDuplicates };
+  }
+
+  async listNotificationsForUser(
+    schoolId: string,
+    recipientUid: string,
+    limit = 50
+  ): Promise<PersistedNotificationDTO[]> {
+    const safeLimit = Math.min(Math.max(1, limit), MAX_PAGE_SIZE);
+    const snap = await this.schoolRef(schoolId)
+      .collection('notifications')
+      .where('recipientUid', '==', recipientUid)
+      .orderBy('createdAtIso', 'desc')
+      .limit(safeLimit)
+      .get();
+    return snap.docs.map((d) => d.data() as PersistedNotificationDTO);
+  }
+
+  async markNotificationRead(
+    schoolId: string,
+    recipientUid: string,
+    notificationId: string,
+    readAtIso: string
+  ): Promise<PersistedNotificationDTO | null> {
+    const ref = this.schoolRef(schoolId).collection('notifications').doc(notificationId);
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return null;
+      const existing = snap.data() as PersistedNotificationDTO;
+      if (existing.recipientUid !== recipientUid) return null;
+      const next: PersistedNotificationDTO = {
+        ...existing,
+        isRead: true,
+        readAt: existing.readAt ?? readAtIso,
+      };
+      tx.update(ref, { isRead: true, readAt: next.readAt });
+      return next;
     });
   }
 }

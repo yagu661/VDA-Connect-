@@ -1,9 +1,16 @@
 import type {
+  DayOfWeek,
   ExamSchedule,
+  NotificationCategory,
   NotificationPreferences,
   ParentChildLink,
+  PeriodSlotDTO,
+  ScheduleConfigDTO,
   StudentRecord,
   TeacherRecord,
+  TimetableConflictDTO,
+  TimetableDTO,
+  TimetableEntryDTO,
   UserRole,
 } from '../types';
 
@@ -28,7 +35,12 @@ export type PermissionAction =
   | 'reset_linked_student_password'
   | 'view_own_student_dashboard'
   | 'manage_fees'
-  | 'view_audit_logs';
+  | 'view_audit_logs'
+  | 'manage_timetables'
+  | 'publish_timetables'
+  | 'manage_calendar_events'
+  | 'view_child_timetable'
+  | 'view_school_calendar';
 
 export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[]> = {
   super_admin: [
@@ -38,6 +50,10 @@ export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[
     'manage_parents',
     'approve_parent_links',
     'publish_verified_exam_dates',
+    'manage_timetables',
+    'publish_timetables',
+    'manage_calendar_events',
+    'view_school_calendar',
     'manage_fees',
     'view_audit_logs',
   ],
@@ -47,21 +63,31 @@ export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[
     'manage_parents',
     'approve_parent_links',
     'publish_verified_exam_dates',
+    'manage_timetables',
+    'publish_timetables',
+    'manage_calendar_events',
+    'view_school_calendar',
     'manage_fees',
     'view_audit_logs',
   ],
   teacher: [
     'view_teacher_workspace',
     'view_assigned_class_roster',
+    'view_school_calendar',
     'take_class_attendance',
     'publish_homework',
     'enter_marks',
   ],
-  parent: ['view_child_dashboard', 'reset_linked_student_password'],
+  parent: [
+    'view_child_dashboard',
+    'view_child_timetable',
+    'view_school_calendar',
+    'reset_linked_student_password',
+  ],
   // Student independent login is DISABLED by final product policy (INDEPENDENT_STUDENT_LOGIN_ENABLED = false).
   // Historical records are preserved safely without allowing authentication.
   student: [],
-  accountant: ['manage_fees', 'view_audit_logs'],
+  accountant: ['manage_fees', 'view_audit_logs', 'view_school_calendar'],
 };
 
 export function hasRolePermission(role: UserRole, action: PermissionAction): boolean {
@@ -513,3 +539,208 @@ export function neutralizeCsvCell(value: string): string {
   return trimmed;
 }
 
+/**
+ * Phase 3A — Pure Timetable Conflict Detection & Notification Dispatch Helpers
+ */
+
+export const ALL_SCHOOL_DAYS: readonly DayOfWeek[] = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+export function getWeekdayFromDate(date: Date = new Date()): DayOfWeek {
+  const day = date.getDay(); // 0=Sun..6=Sat
+  const map: Record<number, DayOfWeek> = {
+    0: 'Mon',
+    1: 'Mon',
+    2: 'Tue',
+    3: 'Wed',
+    4: 'Thu',
+    5: 'Fri',
+    6: 'Sat',
+  };
+  return map[day] ?? 'Mon';
+}
+
+export function normalizeRoomLabel(roomLabel: string): string {
+  return roomLabel.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function slotTimeRange(slot: PeriodSlotDTO): { start: number; end: number } | null {
+  const s = parseStrictHHMM(slot.startTime);
+  const e = parseStrictHHMM(slot.endTime);
+  if (s === null || e === null || e <= s) return null;
+  return { start: s, end: e };
+}
+
+function rangesOverlap(
+  a: { start: number; end: number },
+  b: { start: number; end: number }
+): boolean {
+  return a.start < b.end && b.start < a.end;
+}
+
+/**
+ * Validates a class timetable against the school's schedule config AND detects
+ * teacher double-booking or classroom overlap across all other timetables in
+ * the same school and academic year.
+ */
+export function detectTimetableConflicts(params: {
+  classId: string;
+  entries: TimetableEntryDTO[];
+  scheduleConfig: Pick<ScheduleConfigDTO, 'schoolDays' | 'periods'>;
+  otherTimetables: Array<
+    Pick<TimetableDTO, 'classId' | 'classDisplayName' | 'academicYearId' | 'entries'>
+  >;
+  academicYearId: string;
+}): TimetableConflictDTO[] {
+  const conflicts: TimetableConflictDTO[] = [];
+  const allowedDays = new Set<DayOfWeek>(params.scheduleConfig.schoolDays);
+  const periodMap = new Map<number, PeriodSlotDTO>();
+  for (const p of params.scheduleConfig.periods) {
+    periodMap.set(p.periodNumber, p);
+  }
+
+  const seenSlots = new Set<string>();
+  const otherSameYear = params.otherTimetables.filter(
+    (t) => t.classId !== params.classId && t.academicYearId === params.academicYearId
+  );
+
+  for (const entry of params.entries) {
+    if (!allowedDays.has(entry.dayOfWeek)) {
+      conflicts.push({
+        type: 'invalid_day',
+        dayOfWeek: entry.dayOfWeek,
+        periodNumber: entry.periodNumber,
+        message: `${entry.dayOfWeek} is not configured as a school day for this academic year.`,
+      });
+      continue;
+    }
+
+    const period = periodMap.get(entry.periodNumber);
+    if (!period) {
+      conflicts.push({
+        type: 'invalid_period',
+        dayOfWeek: entry.dayOfWeek,
+        periodNumber: entry.periodNumber,
+        message: `Period ${entry.periodNumber} does not exist in the active bell schedule.`,
+      });
+      continue;
+    }
+
+    if (period.isBreak) {
+      conflicts.push({
+        type: 'break_slot_assigned',
+        dayOfWeek: entry.dayOfWeek,
+        periodNumber: entry.periodNumber,
+        message: `${period.label} (${entry.dayOfWeek}) is configured as a break and cannot hold a class.`,
+      });
+      continue;
+    }
+
+    const slotKey = `${entry.dayOfWeek}::${entry.periodNumber}`;
+    if (seenSlots.has(slotKey)) {
+      conflicts.push({
+        type: 'duplicate_slot',
+        dayOfWeek: entry.dayOfWeek,
+        periodNumber: entry.periodNumber,
+        message: `Duplicate assignment on ${entry.dayOfWeek} Period ${entry.periodNumber}.`,
+      });
+      continue;
+    }
+    seenSlots.add(slotKey);
+
+    const entryRange = slotTimeRange(period);
+    const normalizedRoom = normalizeRoomLabel(entry.roomLabel);
+
+    for (const other of otherSameYear) {
+      for (const otherEntry of other.entries) {
+        if (otherEntry.dayOfWeek !== entry.dayOfWeek) continue;
+        const otherPeriod = periodMap.get(otherEntry.periodNumber);
+        const sameSlot = otherEntry.periodNumber === entry.periodNumber;
+        const otherRange = otherPeriod ? slotTimeRange(otherPeriod) : null;
+        const overlaps =
+          sameSlot || (entryRange !== null && otherRange !== null && rangesOverlap(entryRange, otherRange));
+        if (!overlaps) continue;
+
+        if (otherEntry.teacherUid === entry.teacherUid) {
+          conflicts.push({
+            type: 'teacher_conflict',
+            dayOfWeek: entry.dayOfWeek,
+            periodNumber: entry.periodNumber,
+            teacherUid: entry.teacherUid,
+            conflictingClassId: other.classId,
+            conflictingClassDisplayName: other.classDisplayName,
+            conflictingPeriodNumber: otherEntry.periodNumber,
+            message: `${entry.teacherName} is already assigned to ${other.classDisplayName} on ${entry.dayOfWeek} Period ${otherEntry.periodNumber}.`,
+          });
+        }
+
+        if (normalizedRoom && normalizeRoomLabel(otherEntry.roomLabel) === normalizedRoom) {
+          conflicts.push({
+            type: 'room_conflict',
+            dayOfWeek: entry.dayOfWeek,
+            periodNumber: entry.periodNumber,
+            roomLabel: entry.roomLabel,
+            conflictingClassId: other.classId,
+            conflictingClassDisplayName: other.classDisplayName,
+            conflictingPeriodNumber: otherEntry.periodNumber,
+            message: `Room "${entry.roomLabel}" is already booked for ${other.classDisplayName} on ${entry.dayOfWeek} Period ${otherEntry.periodNumber}.`,
+          });
+        }
+      }
+    }
+  }
+
+  return conflicts;
+}
+
+export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
+  pushEnabledPlanned: true,
+  greetingsEnabled: true,
+  examCountdownsEnabled: true,
+  homeworkRemindersEnabled: true,
+  attendanceUpdatesEnabled: true,
+  feeRemindersEnabled: true,
+  timetableUpdatesEnabled: true,
+  calendarEventsEnabled: true,
+  quietHoursEnabled: true,
+  quietHoursStart: '21:30',
+  quietHoursEnd: '06:30',
+  countdownIntervalsDays: [30, 14, 7, 3, 1],
+};
+
+/** Evaluates whether a timetable/calendar notification should be delivered and/or quiet-hour suppressed. */
+export function evaluateNotificationDispatch(params: {
+  category: NotificationCategory;
+  preferences?: Partial<NotificationPreferences> | null;
+  currentTimeHHMM: string;
+}): { shouldCreate: boolean; suppressedByQuietHours: boolean; reason?: string } {
+  const prefs: NotificationPreferences = {
+    ...DEFAULT_NOTIFICATION_PREFERENCES,
+    ...(params.preferences ?? {}),
+  };
+
+  if (params.category === 'timetable' && prefs.timetableUpdatesEnabled === false) {
+    return {
+      shouldCreate: false,
+      suppressedByQuietHours: false,
+      reason: 'Parent disabled timetable change notifications.',
+    };
+  }
+  if (
+    (params.category === 'event' || params.category === 'exam_countdown') &&
+    (params.category === 'event'
+      ? prefs.calendarEventsEnabled === false
+      : prefs.examCountdownsEnabled === false)
+  ) {
+    return {
+      shouldCreate: false,
+      suppressedByQuietHours: false,
+      reason: 'Parent disabled this calendar notification category.',
+    };
+  }
+
+  const suppressed = isWithinQuietHours(params.currentTimeHHMM, prefs);
+  return {
+    shouldCreate: true,
+    suppressedByQuietHours: suppressed,
+  };
+}

@@ -3,6 +3,10 @@ import {
   canAssignRole,
   canInitiateStudentPasswordReset,
   canManageAccount,
+  createNotificationDedupeKey,
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  detectTimetableConflicts,
+  evaluateNotificationDispatch,
   formatStudentUsernameForDisplay,
   getRolePermissionMatrix,
   INDEPENDENT_STUDENT_LOGIN_ENABLED,
@@ -17,10 +21,14 @@ import {
   academicYearSchema,
   academicYearUpdateSchema,
   bootstrapAdminSchema,
+  calendarEventCreateSchema,
+  calendarEventPublishSchema,
+  calendarEventUpdateSchema,
   classCreateSchema,
   classUpdateSchema,
   forgotPasswordRequestSchema,
   forgotPasswordResetSchema,
+  notificationPreferencesUpdateSchema,
   otpVerifyRequestSchema,
   parentAccountStatusUpdateSchema,
   parentLinkApproveSchema,
@@ -28,6 +36,7 @@ import {
   parentLoginSchema,
   parentMobileLookupSchema,
   parentRegistrationCompleteSchema,
+  scheduleConfigUpsertSchema,
   schoolProfileUpdateSchema,
   staffAccountCreateSchema,
   staffAccountUpdateSchema,
@@ -41,19 +50,28 @@ import {
   subjectCreateSchema,
   subjectUpdateSchema,
   teacherAssignmentsUpdateSchema,
+  timetablePublishSchema,
+  timetableUpsertSchema,
 } from '../packages/validation';
 import type {
   AcademicYearDTO,
   AuditLogEntry,
   AuthSessionUser,
+  CalendarEventDTO,
+  CalendarEventType,
   ClassSectionDTO,
+  DayOfWeek,
+  NotificationPreferences,
   OneTimeStudentCredential,
   OtpChallengePurpose,
   OtpVerifyResponse,
+  ParentChildTimetableResponse,
   ParentDetailDTO,
   ParentDirectoryItemDTO,
   ParentRegistrationCompleteResponse,
   ParentRegistrationInitResponse,
+  PersistedNotificationDTO,
+  ScheduleConfigDTO,
   SchoolProfileDTO,
   StaffAccountSummary,
   StudentHistoryEventDTO,
@@ -70,6 +88,9 @@ import type {
   TeacherClassStudentRowDTO,
   TeacherWorkspaceAssignmentDTO,
   TeacherWorkspaceProfileDTO,
+  TimetableConflictDTO,
+  TimetableDTO,
+  TimetableHistoryEntryDTO,
 } from '../packages/types';
 import {
   assertTeacherAssignedToClass,
@@ -181,6 +202,7 @@ function hasEnvAdminOverride(): boolean {
 }
 
 const CLASS_COUNT_CACHE_TTL_MS = 30 * 1000;
+const PHASE3A_CACHE_TTL_MS = 30 * 1000;
 
 export class AuthService {
   readonly repo: AuthRepository;
@@ -189,6 +211,18 @@ export class AuthService {
   readonly independentStudentLoginEnabled: boolean = INDEPENDENT_STUDENT_LOGIN_ENABLED;
   private readonly now: () => number;
   private readonly classCountCache = new Map<string, { count: number; expiresAtMs: number }>();
+  private readonly scheduleConfigCache = new Map<
+    string,
+    { value: ScheduleConfigDTO | null; expiresAtMs: number }
+  >();
+  private readonly publishedTimetableCache = new Map<
+    string,
+    { value: TimetableDTO | null; expiresAtMs: number }
+  >();
+  private readonly publishedCalendarCache = new Map<
+    string,
+    { value: CalendarEventDTO[]; expiresAtMs: number }
+  >();
 
   constructor(options: AuthServiceOptions) {
     if (options.repository) {
@@ -3764,5 +3798,1112 @@ export class AuthService {
       nextCursor: page.nextCursor,
       hasMore: page.hasMore,
     };
+  }
+
+  // --- Phase 3A: Schedule Config, Timetables, Academic Calendar & Deduplicated Notifications ---
+
+  private invalidateScheduleCache(schoolId: string): void {
+    for (const k of this.scheduleConfigCache.keys()) {
+      if (k.startsWith(`${schoolId}:`)) this.scheduleConfigCache.delete(k);
+    }
+  }
+
+  private invalidateTimetableCache(schoolId: string, classId?: string): void {
+    if (classId) {
+      this.publishedTimetableCache.delete(`${schoolId}:${classId}`);
+      return;
+    }
+    for (const k of this.publishedTimetableCache.keys()) {
+      if (k.startsWith(`${schoolId}:`)) this.publishedTimetableCache.delete(k);
+    }
+  }
+
+  private invalidateCalendarCache(schoolId: string): void {
+    for (const k of this.publishedCalendarCache.keys()) {
+      if (k.startsWith(`${schoolId}:`)) this.publishedCalendarCache.delete(k);
+    }
+  }
+
+  private deterministicNotificationId(dedupeKey: string): string {
+    return `ntf-${crypto.createHash('sha256').update(dedupeKey).digest('hex').slice(0, 32)}`;
+  }
+
+  private currentHHMMInSchoolTime(nowMs: number, timezone = 'Asia/Kolkata'): string {
+    try {
+      const formatter = new Intl.DateTimeFormat('en-GB', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+        timeZone: timezone,
+      });
+      const parts = formatter.formatToParts(new Date(nowMs));
+      const hour = parts.find((p) => p.type === 'hour')?.value ?? '09';
+      const minute = parts.find((p) => p.type === 'minute')?.value ?? '00';
+      return `${hour === '24' ? '00' : hour}:${minute}`;
+    } catch {
+      const d = new Date(nowMs);
+      return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+    }
+  }
+
+  private async getCachedScheduleConfig(
+    schoolId: string,
+    academicYearId: string
+  ): Promise<ScheduleConfigDTO | null> {
+    const cacheKey = `${schoolId}:${academicYearId}`;
+    const nowMs = this.now();
+    const cached = this.scheduleConfigCache.get(cacheKey);
+    if (cached && cached.expiresAtMs > nowMs) {
+      return cached.value ? structuredClone(cached.value) : null;
+    }
+    const cfg = await this.repo.getScheduleConfig(schoolId, academicYearId);
+    this.scheduleConfigCache.set(cacheKey, {
+      value: cfg,
+      expiresAtMs: nowMs + PHASE3A_CACHE_TTL_MS,
+    });
+    return cfg ? structuredClone(cfg) : null;
+  }
+
+  private async getCachedPublishedTimetable(
+    schoolId: string,
+    classId: string
+  ): Promise<TimetableDTO | null> {
+    const cacheKey = `${schoolId}:${classId}`;
+    const nowMs = this.now();
+    const cached = this.publishedTimetableCache.get(cacheKey);
+    if (cached && cached.expiresAtMs > nowMs) {
+      return cached.value ? structuredClone(cached.value) : null;
+    }
+    const tt = await this.repo.getTimetable(schoolId, classId);
+    const published = tt && tt.status === 'published' ? tt : null;
+    this.publishedTimetableCache.set(cacheKey, {
+      value: published,
+      expiresAtMs: nowMs + PHASE3A_CACHE_TTL_MS,
+    });
+    return published ? structuredClone(published) : null;
+  }
+
+  private async getCachedPublishedCalendarEvents(
+    schoolId: string,
+    academicYearId?: string
+  ): Promise<CalendarEventDTO[]> {
+    const cacheKey = `${schoolId}:${academicYearId ?? '__all__'}`;
+    const nowMs = this.now();
+    const cached = this.publishedCalendarCache.get(cacheKey);
+    if (cached && cached.expiresAtMs > nowMs) {
+      return structuredClone(cached.value);
+    }
+    const events = await this.repo.listCalendarEvents({
+      schoolId,
+      academicYearId,
+      status: 'published',
+    });
+    this.publishedCalendarCache.set(cacheKey, {
+      value: events,
+      expiresAtMs: nowMs + PHASE3A_CACHE_TTL_MS,
+    });
+    return structuredClone(events);
+  }
+
+  private async resolveDefaultAcademicYearId(
+    schoolId: string,
+    requestedYearId?: string
+  ): Promise<{ id: string; label: string; status: 'draft' | 'active' | 'archived' }> {
+    if (requestedYearId) {
+      const year = await this.repo.getAcademicYear(schoolId, requestedYearId);
+      if (!year || year.schoolId !== schoolId) {
+        throw new AuthServiceError(
+          404,
+          'ACADEMIC_YEAR_NOT_FOUND',
+          'Academic year was not found in this school.'
+        );
+      }
+      return { id: year.id, label: year.label, status: year.status };
+    }
+    const school = await this.repo.getSchool(schoolId);
+    if (school?.activeAcademicYearId) {
+      const year = await this.repo.getAcademicYear(schoolId, school.activeAcademicYearId);
+      if (year) {
+        return { id: year.id, label: year.label, status: year.status };
+      }
+    }
+    const years = await this.repo.listAcademicYears(schoolId);
+    const active = years.find((y) => y.status === 'active') ?? years[0];
+    if (!active) {
+      throw new AuthServiceError(
+        404,
+        'ACADEMIC_YEAR_NOT_FOUND',
+        'No academic year is configured for this school.'
+      );
+    }
+    return { id: active.id, label: active.label, status: active.status };
+  }
+
+  async getScheduleConfig(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    academicYearId?: string
+  ): Promise<ScheduleConfigDTO | null> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const year = await this.resolveDefaultAcademicYearId(scopedSchoolId, academicYearId);
+    return this.getCachedScheduleConfig(scopedSchoolId, year.id);
+  }
+
+  async upsertScheduleConfig(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    rawInput: unknown
+  ): Promise<ScheduleConfigDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = scheduleConfigUpsertSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid bell schedule configuration.'
+      );
+    }
+    const year = await this.resolveDefaultAcademicYearId(scopedSchoolId, parsed.data.academicYearId);
+    if (year.status === 'archived') {
+      throw new AuthServiceError(
+        409,
+        'ACADEMIC_YEAR_ARCHIVED',
+        'Archived academic years are read-only and cannot modify the bell schedule.'
+      );
+    }
+    const nowMs = this.now();
+    const sortedPeriods = [...parsed.data.periods].sort(
+      (a, b) => a.startTime.localeCompare(b.startTime)
+    );
+    const config: ScheduleConfigDTO = {
+      schoolId: scopedSchoolId,
+      academicYearId: year.id,
+      academicYearLabel: year.label,
+      schoolDays: parsed.data.schoolDays,
+      periods: sortedPeriods,
+      updatedAtIso: new Date(nowMs).toISOString(),
+      updatedByUid: actor.uid,
+      updatedByName: actor.displayName,
+    };
+    const outcome = await this.repo.saveScheduleConfigAtomic(config, {
+      id: generateRandomId('aud'),
+      schoolId: scopedSchoolId,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      action: `Updated bell schedule (${year.label})`,
+      entityType: 'timetable',
+      timestampLabel: formatShortTimestamp(nowMs),
+      summary: `Configured ${config.schoolDays.length} school days and ${config.periods.length} period/break slots.`,
+      createdAtMs: nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateScheduleCache(scopedSchoolId);
+    return outcome.value;
+  }
+
+  async listAdminTimetables(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    academicYearId?: string
+  ): Promise<TimetableDTO[]> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    return this.repo.listTimetables(scopedSchoolId, academicYearId);
+  }
+
+  async getAdminTimetable(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    classId: string
+  ): Promise<{
+    timetable: TimetableDTO | null;
+    scheduleConfig: ScheduleConfigDTO | null;
+    conflicts: TimetableConflictDTO[];
+  }> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const cls = await this.repo.getClass(scopedSchoolId, classId);
+    if (!cls || cls.schoolId !== scopedSchoolId) {
+      throw new AuthServiceError(404, 'CLASS_NOT_FOUND', 'Class was not found in this school.');
+    }
+    const [timetable, scheduleConfig, allTimetables] = await Promise.all([
+      this.repo.getTimetable(scopedSchoolId, classId),
+      this.getCachedScheduleConfig(scopedSchoolId, cls.academicYearId),
+      this.repo.listTimetables(scopedSchoolId, cls.academicYearId),
+    ]);
+    const conflicts =
+      timetable && scheduleConfig
+        ? detectTimetableConflicts({
+            classId: cls.id,
+            academicYearId: cls.academicYearId,
+            entries: timetable.entries,
+            scheduleConfig,
+            otherTimetables: allTimetables,
+          })
+        : [];
+    return { timetable, scheduleConfig, conflicts };
+  }
+
+  async saveTimetableDraft(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    classId: string,
+    rawInput: unknown
+  ): Promise<TimetableDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = timetableUpsertSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid timetable entries.'
+      );
+    }
+    const cls = await this.repo.getClass(scopedSchoolId, classId);
+    if (!cls || cls.schoolId !== scopedSchoolId) {
+      throw new AuthServiceError(404, 'CLASS_NOT_FOUND', 'Class was not found in this school.');
+    }
+    const year = await this.resolveDefaultAcademicYearId(scopedSchoolId, cls.academicYearId);
+    if (year.status === 'archived') {
+      throw new AuthServiceError(
+        409,
+        'ACADEMIC_YEAR_ARCHIVED',
+        'Archived academic years are read-only and cannot modify timetables.'
+      );
+    }
+    const scheduleConfig = await this.getCachedScheduleConfig(scopedSchoolId, cls.academicYearId);
+    if (!scheduleConfig) {
+      throw new AuthServiceError(
+        400,
+        'SCHEDULE_CONFIG_MISSING',
+        'Configure school days, periods, and breaks before saving a timetable.'
+      );
+    }
+
+    const otherTimetables = await this.repo.listTimetables(scopedSchoolId, cls.academicYearId);
+    const conflicts = detectTimetableConflicts({
+      classId: cls.id,
+      academicYearId: cls.academicYearId,
+      entries: parsed.data.entries,
+      scheduleConfig,
+      otherTimetables,
+    });
+    if (conflicts.length > 0) {
+      throw new AuthServiceError(
+        409,
+        'TIMETABLE_CONFLICT',
+        conflicts[0].message,
+        { conflicts }
+      );
+    }
+
+    const existing = await this.repo.getTimetable(scopedSchoolId, cls.id);
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const nextVersion = (existing?.version ?? 0) + 1;
+    const timetable: TimetableDTO = {
+      id: cls.id,
+      schoolId: scopedSchoolId,
+      classId: cls.id,
+      classDisplayName: cls.displayName,
+      gradeName: cls.gradeName,
+      sectionName: cls.sectionName,
+      academicYearId: cls.academicYearId,
+      academicYearLabel: year.label,
+      status: 'draft',
+      version: nextVersion,
+      entries: parsed.data.entries,
+      publishedAtIso: existing?.publishedAtIso,
+      publishedByUid: existing?.publishedByUid,
+      publishedByName: existing?.publishedByName,
+      updatedAtIso: nowIso,
+      updatedByUid: actor.uid,
+      updatedByName: actor.displayName,
+    };
+    const historyEntry: TimetableHistoryEntryDTO = {
+      id: generateRandomId('tth'),
+      schoolId: scopedSchoolId,
+      classId: cls.id,
+      classDisplayName: cls.displayName,
+      academicYearId: cls.academicYearId,
+      version: nextVersion,
+      action: 'saved_draft',
+      summary: `Saved draft v${nextVersion} with ${timetable.entries.length} scheduled periods.`,
+      entryCount: timetable.entries.length,
+      entries: timetable.entries,
+      actorUid: actor.uid,
+      actorName: actor.displayName,
+      actorRole: actor.role,
+      createdAtIso: nowIso,
+    };
+    const outcome = await this.repo.saveTimetableAtomic({
+      timetable,
+      historyEntry,
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: scopedSchoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: `Saved draft timetable (${cls.displayName})`,
+        entityType: 'timetable',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: historyEntry.summary,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateTimetableCache(scopedSchoolId, cls.id);
+    return outcome.value;
+  }
+
+  private async dispatchClassParentsNotifications(params: {
+    schoolId: string;
+    classIds: string[]; // empty => all active classes in school
+    category: 'timetable' | 'event' | 'exam_countdown';
+    entityType: 'timetable' | 'calendar_event';
+    entityId: string;
+    dedupeDateIso: string;
+    title: string;
+    body: string;
+    destinationRoute: string;
+    relatedClassId?: string;
+    nowMs: number;
+  }): Promise<{ createdCount: number; skippedDuplicates: number; skippedByPreference: number }> {
+    const school = await this.repo.getSchool(params.schoolId);
+    const currentTimeHHMM = this.currentHHMMInSchoolTime(params.nowMs, school?.timezone);
+    const parents = await this.repo.listApprovedParentsForClasses(params.schoolId, params.classIds);
+    if (parents.length === 0) {
+      return { createdCount: 0, skippedDuplicates: 0, skippedByPreference: 0 };
+    }
+
+    const toCreate: PersistedNotificationDTO[] = [];
+    let skippedByPreference = 0;
+    const nowIso = new Date(params.nowMs).toISOString();
+
+    for (const parent of parents) {
+      const prefs = await this.repo.getNotificationPreferences(params.schoolId, parent.parentUid);
+      const decision = evaluateNotificationDispatch({
+        category: params.category,
+        preferences: prefs,
+        currentTimeHHMM,
+      });
+      if (!decision.shouldCreate) {
+        skippedByPreference += 1;
+        continue;
+      }
+      const dedupeKey = createNotificationDedupeKey({
+        schoolId: params.schoolId,
+        recipientUserId: parent.parentUid,
+        category: params.category,
+        entityId: params.entityId,
+        dateIso: params.dedupeDateIso,
+      });
+      toCreate.push({
+        id: this.deterministicNotificationId(dedupeKey),
+        schoolId: params.schoolId,
+        recipientUid: parent.parentUid,
+        recipientRole: 'parent',
+        category: params.category,
+        title: params.title,
+        body: params.body,
+        entityType: params.entityType,
+        entityId: params.entityId,
+        dedupeKey,
+        relatedStudentId: parent.studentIds[0],
+        relatedClassId: params.relatedClassId,
+        destinationRoute: params.destinationRoute,
+        suppressedByQuietHours: decision.suppressedByQuietHours,
+        isRead: false,
+        createdAtIso: nowIso,
+        isSyntheticDemo: Boolean(school?.isDemoInstance),
+      });
+    }
+
+    if (toCreate.length === 0) {
+      return { createdCount: 0, skippedDuplicates: 0, skippedByPreference };
+    }
+    const result = await this.repo.createNotificationsDeduplicated(toCreate);
+    return { ...result, skippedByPreference };
+  }
+
+  async publishTimetable(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    classId: string,
+    rawInput: unknown
+  ): Promise<{
+    timetable: TimetableDTO;
+    notifications: { createdCount: number; skippedDuplicates: number; skippedByPreference: number };
+  }> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = timetablePublishSchema.safeParse(rawInput ?? {});
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid publish options.'
+      );
+    }
+    const cls = await this.repo.getClass(scopedSchoolId, classId);
+    if (!cls || cls.schoolId !== scopedSchoolId) {
+      throw new AuthServiceError(404, 'CLASS_NOT_FOUND', 'Class was not found in this school.');
+    }
+    const year = await this.resolveDefaultAcademicYearId(scopedSchoolId, cls.academicYearId);
+    if (year.status === 'archived') {
+      throw new AuthServiceError(
+        409,
+        'ACADEMIC_YEAR_ARCHIVED',
+        'Archived academic years are read-only and cannot publish timetables.'
+      );
+    }
+    const existing = await this.repo.getTimetable(scopedSchoolId, cls.id);
+    if (!existing) {
+      throw new AuthServiceError(
+        404,
+        'TIMETABLE_NOT_FOUND',
+        'Save a draft timetable before publishing.'
+      );
+    }
+    const scheduleConfig = await this.getCachedScheduleConfig(scopedSchoolId, cls.academicYearId);
+    if (!scheduleConfig) {
+      throw new AuthServiceError(
+        400,
+        'SCHEDULE_CONFIG_MISSING',
+        'Bell schedule configuration is required before publishing.'
+      );
+    }
+    const allTimetables = await this.repo.listTimetables(scopedSchoolId, cls.academicYearId);
+    const conflicts = detectTimetableConflicts({
+      classId: cls.id,
+      academicYearId: cls.academicYearId,
+      entries: existing.entries,
+      scheduleConfig,
+      otherTimetables: allTimetables,
+    });
+    if (conflicts.length > 0) {
+      throw new AuthServiceError(
+        409,
+        'TIMETABLE_CONFLICT',
+        conflicts[0].message,
+        { conflicts }
+      );
+    }
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const isRePublishSameVersion = existing.status === 'published';
+    const nextVersion = isRePublishSameVersion ? existing.version : existing.version + 1;
+    const published: TimetableDTO = {
+      ...existing,
+      status: 'published',
+      version: nextVersion,
+      publishedAtIso: nowIso,
+      publishedByUid: actor.uid,
+      publishedByName: actor.displayName,
+      updatedAtIso: nowIso,
+      updatedByUid: actor.uid,
+      updatedByName: actor.displayName,
+    };
+    const summary =
+      parsed.data.summary?.trim() ||
+      `Published timetable v${nextVersion} for ${cls.displayName} (${published.entries.length} periods).`;
+    const historyEntry: TimetableHistoryEntryDTO = {
+      id: generateRandomId('tth'),
+      schoolId: scopedSchoolId,
+      classId: cls.id,
+      classDisplayName: cls.displayName,
+      academicYearId: cls.academicYearId,
+      version: nextVersion,
+      action: 'published',
+      summary,
+      entryCount: published.entries.length,
+      entries: published.entries,
+      actorUid: actor.uid,
+      actorName: actor.displayName,
+      actorRole: actor.role,
+      createdAtIso: nowIso,
+    };
+    const outcome = await this.repo.saveTimetableAtomic({
+      timetable: published,
+      historyEntry,
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: scopedSchoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: `Published timetable (${cls.displayName})`,
+        entityType: 'timetable',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateTimetableCache(scopedSchoolId, cls.id);
+
+    const notifications = parsed.data.notifyParents
+      ? await this.dispatchClassParentsNotifications({
+          schoolId: scopedSchoolId,
+          classIds: [cls.id],
+          category: 'timetable',
+          entityType: 'timetable',
+          entityId: `${cls.id}:v${nextVersion}`,
+          dedupeDateIso: nowIso.slice(0, 10),
+          title: `Timetable updated — ${cls.displayName}`,
+          body: `The official class timetable (v${nextVersion}) for ${cls.displayName} has been published by the school.`,
+          destinationRoute: '/parent/timetable',
+          relatedClassId: cls.id,
+          nowMs,
+        })
+      : { createdCount: 0, skippedDuplicates: 0, skippedByPreference: 0 };
+
+    return { timetable: outcome.value, notifications };
+  }
+
+  async listTimetableHistory(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    classId: string,
+    limit?: number
+  ): Promise<TimetableHistoryEntryDTO[]> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    return this.repo.listTimetableHistory(scopedSchoolId, classId, this.clampPageLimit(limit));
+  }
+
+  async listAdminCalendarEvents(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    filters?: {
+      academicYearId?: string;
+      status?: 'draft' | 'published';
+      eventType?: CalendarEventType;
+    }
+  ): Promise<CalendarEventDTO[]> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    return this.repo.listCalendarEvents({
+      schoolId: scopedSchoolId,
+      academicYearId: filters?.academicYearId,
+      status: filters?.status,
+      eventType: filters?.eventType,
+    });
+  }
+
+  private async resolveTargetClassNames(
+    schoolId: string,
+    academicYearId: string,
+    isAllClasses: boolean,
+    targetClassIds: string[]
+  ): Promise<{ ids: string[]; names: string[] }> {
+    if (isAllClasses) return { ids: [], names: [] };
+    const uniqueIds = Array.from(new Set(targetClassIds));
+    const names: string[] = [];
+    for (const cid of uniqueIds) {
+      const cls = await this.repo.getClass(schoolId, cid);
+      if (!cls || cls.schoolId !== schoolId) {
+        throw new AuthServiceError(
+          400,
+          'INVALID_CLASS_REFERENCE',
+          `Referenced class "${cid}" does not exist in this school.`
+        );
+      }
+      if (cls.academicYearId !== academicYearId) {
+        throw new AuthServiceError(
+          400,
+          'CLASS_ACADEMIC_YEAR_MISMATCH',
+          `Class "${cls.displayName}" does not belong to the selected academic year.`
+        );
+      }
+      names.push(cls.displayName);
+    }
+    return { ids: uniqueIds, names };
+  }
+
+  async createCalendarEvent(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    rawInput: unknown
+  ): Promise<{
+    event: CalendarEventDTO;
+    notifications: { createdCount: number; skippedDuplicates: number; skippedByPreference: number };
+  }> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = calendarEventCreateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid calendar event.'
+      );
+    }
+    const year = await this.resolveDefaultAcademicYearId(scopedSchoolId, parsed.data.academicYearId);
+    if (year.status === 'archived') {
+      throw new AuthServiceError(
+        409,
+        'ACADEMIC_YEAR_ARCHIVED',
+        'Archived academic years are read-only and cannot add calendar events.'
+      );
+    }
+    const target = await this.resolveTargetClassNames(
+      scopedSchoolId,
+      year.id,
+      parsed.data.isAllClasses,
+      parsed.data.targetClassIds
+    );
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const verifiedByRole: 'school_admin' | 'super_admin' =
+      actor.role === 'super_admin' ? 'super_admin' : 'school_admin';
+    const isPublished = parsed.data.publishImmediately;
+
+    const event: CalendarEventDTO = {
+      id: generateRandomId('cal'),
+      schoolId: scopedSchoolId,
+      academicYearId: year.id,
+      academicYearLabel: year.label,
+      title: parsed.data.title,
+      description: parsed.data.description,
+      eventType: parsed.data.eventType,
+      status: isPublished ? 'published' : 'draft',
+      startDateIso: parsed.data.startDateIso,
+      endDateIso: parsed.data.endDateIso,
+      startTime: parsed.data.startTime,
+      endTime: parsed.data.endTime,
+      location: parsed.data.location,
+      isAllClasses: parsed.data.isAllClasses,
+      targetClassIds: target.ids,
+      targetClassNames: target.names,
+      isAdminVerified: parsed.data.isAdminVerified,
+      verifiedByRole: parsed.data.isAdminVerified ? verifiedByRole : undefined,
+      version: 1,
+      publishedAtIso: isPublished ? nowIso : undefined,
+      publishedByUid: isPublished ? actor.uid : undefined,
+      publishedByName: isPublished ? actor.displayName : undefined,
+      createdAtIso: nowIso,
+      updatedAtIso: nowIso,
+      updatedByUid: actor.uid,
+      updatedByName: actor.displayName,
+    };
+
+    const outcome = await this.repo.saveCalendarEventAtomic(event, {
+      id: generateRandomId('aud'),
+      schoolId: scopedSchoolId,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      action: isPublished ? `Published calendar ${event.eventType}` : `Created draft calendar ${event.eventType}`,
+      entityType: 'calendar_event',
+      timestampLabel: formatShortTimestamp(nowMs),
+      summary: `${event.title} (${event.startDateIso}${event.endDateIso !== event.startDateIso ? ` to ${event.endDateIso}` : ''}).`,
+      createdAtMs: nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateCalendarCache(scopedSchoolId);
+
+    const notifications =
+      isPublished && parsed.data.notifyParents
+        ? await this.notifyParentsOfCalendarEvent(outcome.value, nowMs)
+        : { createdCount: 0, skippedDuplicates: 0, skippedByPreference: 0 };
+
+    return { event: outcome.value, notifications };
+  }
+
+  private async notifyParentsOfCalendarEvent(
+    event: CalendarEventDTO,
+    nowMs: number
+  ): Promise<{ createdCount: number; skippedDuplicates: number; skippedByPreference: number }> {
+    const labelMap: Record<CalendarEventType, string> = {
+      holiday: 'Holiday Notice',
+      exam: 'Examination Schedule',
+      event: 'School Event',
+      important_date: 'Important Date',
+    };
+    return this.dispatchClassParentsNotifications({
+      schoolId: event.schoolId,
+      classIds: event.isAllClasses ? [] : event.targetClassIds,
+      category: event.eventType === 'exam' ? 'exam_countdown' : 'event',
+      entityType: 'calendar_event',
+      entityId: `${event.id}:v${event.version}`,
+      dedupeDateIso: event.startDateIso,
+      title: `${labelMap[event.eventType]}: ${event.title}`,
+      body: `${event.startDateIso}${event.endDateIso !== event.startDateIso ? ` – ${event.endDateIso}` : ''}${event.location ? ` · ${event.location}` : ''}${event.description ? `. ${event.description}` : ''}`,
+      destinationRoute: '/parent/calendar',
+      nowMs,
+    });
+  }
+
+  async updateCalendarEvent(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    eventId: string,
+    rawInput: unknown
+  ): Promise<CalendarEventDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = calendarEventUpdateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid calendar event update.'
+      );
+    }
+    const existing = await this.repo.getCalendarEvent(scopedSchoolId, eventId);
+    if (!existing || existing.schoolId !== scopedSchoolId) {
+      throw new AuthServiceError(404, 'EVENT_NOT_FOUND', 'Calendar event was not found.');
+    }
+    const year = await this.resolveDefaultAcademicYearId(scopedSchoolId, existing.academicYearId);
+    if (year.status === 'archived') {
+      throw new AuthServiceError(
+        409,
+        'ACADEMIC_YEAR_ARCHIVED',
+        'Archived academic years are read-only and cannot modify calendar events.'
+      );
+    }
+
+    const nextStart = parsed.data.startDateIso ?? existing.startDateIso;
+    const nextEnd = parsed.data.endDateIso ?? existing.endDateIso;
+    if (nextEnd < nextStart) {
+      throw new AuthServiceError(400, 'VALIDATION_ERROR', 'End date cannot be before start date.');
+    }
+    const nextIsAll = parsed.data.isAllClasses ?? existing.isAllClasses;
+    const nextTargetIds = nextIsAll
+      ? []
+      : parsed.data.targetClassIds ?? existing.targetClassIds;
+    if (!nextIsAll && nextTargetIds.length === 0) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        'Select at least one target class or apply to all classes.'
+      );
+    }
+    const target = await this.resolveTargetClassNames(
+      scopedSchoolId,
+      existing.academicYearId,
+      nextIsAll,
+      nextTargetIds
+    );
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const isAdminVerified = parsed.data.isAdminVerified ?? existing.isAdminVerified;
+    const verifiedByRole: 'school_admin' | 'super_admin' | undefined = isAdminVerified
+      ? actor.role === 'super_admin'
+        ? 'super_admin'
+        : 'school_admin'
+      : undefined;
+
+    const updated: CalendarEventDTO = {
+      ...existing,
+      title: parsed.data.title ?? existing.title,
+      description: parsed.data.description ?? existing.description,
+      eventType: parsed.data.eventType ?? existing.eventType,
+      startDateIso: nextStart,
+      endDateIso: nextEnd,
+      startTime: parsed.data.startTime === null ? undefined : parsed.data.startTime ?? existing.startTime,
+      endTime: parsed.data.endTime === null ? undefined : parsed.data.endTime ?? existing.endTime,
+      location: parsed.data.location === null ? undefined : parsed.data.location ?? existing.location,
+      isAllClasses: nextIsAll,
+      targetClassIds: target.ids,
+      targetClassNames: target.names,
+      isAdminVerified,
+      verifiedByRole,
+      version: existing.version + 1,
+      updatedAtIso: nowIso,
+      updatedByUid: actor.uid,
+      updatedByName: actor.displayName,
+    };
+    const outcome = await this.repo.saveCalendarEventAtomic(updated, {
+      id: generateRandomId('aud'),
+      schoolId: scopedSchoolId,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      action: `Updated calendar ${updated.eventType}`,
+      entityType: 'calendar_event',
+      timestampLabel: formatShortTimestamp(nowMs),
+      summary: `Updated "${updated.title}" (v${updated.version}).`,
+      createdAtMs: nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateCalendarCache(scopedSchoolId);
+    return outcome.value;
+  }
+
+  async publishCalendarEvent(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    eventId: string,
+    rawInput: unknown
+  ): Promise<{
+    event: CalendarEventDTO;
+    notifications: { createdCount: number; skippedDuplicates: number; skippedByPreference: number };
+  }> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = calendarEventPublishSchema.safeParse(rawInput ?? {});
+    if (!parsed.success) {
+      throw new AuthServiceError(400, 'VALIDATION_ERROR', 'Invalid publish options.');
+    }
+    const existing = await this.repo.getCalendarEvent(scopedSchoolId, eventId);
+    if (!existing || existing.schoolId !== scopedSchoolId) {
+      throw new AuthServiceError(404, 'EVENT_NOT_FOUND', 'Calendar event was not found.');
+    }
+    const year = await this.resolveDefaultAcademicYearId(scopedSchoolId, existing.academicYearId);
+    if (year.status === 'archived') {
+      throw new AuthServiceError(
+        409,
+        'ACADEMIC_YEAR_ARCHIVED',
+        'Archived academic years are read-only and cannot publish calendar events.'
+      );
+    }
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const published: CalendarEventDTO = {
+      ...existing,
+      status: 'published',
+      publishedAtIso: nowIso,
+      publishedByUid: actor.uid,
+      publishedByName: actor.displayName,
+      updatedAtIso: nowIso,
+      updatedByUid: actor.uid,
+      updatedByName: actor.displayName,
+    };
+    const outcome = await this.repo.saveCalendarEventAtomic(published, {
+      id: generateRandomId('aud'),
+      schoolId: scopedSchoolId,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      action: `Published calendar ${published.eventType}`,
+      entityType: 'calendar_event',
+      timestampLabel: formatShortTimestamp(nowMs),
+      summary: `Published "${published.title}" (${published.startDateIso}).`,
+      createdAtMs: nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateCalendarCache(scopedSchoolId);
+
+    const notifications = parsed.data.notifyParents
+      ? await this.notifyParentsOfCalendarEvent(outcome.value, nowMs)
+      : { createdCount: 0, skippedDuplicates: 0, skippedByPreference: 0 };
+
+    return { event: outcome.value, notifications };
+  }
+
+  async deleteCalendarEvent(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    eventId: string
+  ): Promise<{ deleted: true }> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const existing = await this.repo.getCalendarEvent(scopedSchoolId, eventId);
+    if (!existing || existing.schoolId !== scopedSchoolId) {
+      throw new AuthServiceError(404, 'EVENT_NOT_FOUND', 'Calendar event was not found.');
+    }
+    const nowMs = this.now();
+    const outcome = await this.repo.deleteCalendarEventAtomic(scopedSchoolId, eventId, {
+      id: generateRandomId('aud'),
+      schoolId: scopedSchoolId,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      action: `Deleted calendar ${existing.eventType}`,
+      entityType: 'calendar_event',
+      timestampLabel: formatShortTimestamp(nowMs),
+      summary: `Deleted "${existing.title}" (${existing.startDateIso}).`,
+      createdAtMs: nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateCalendarCache(scopedSchoolId);
+    return outcome.value;
+  }
+
+  // --- Parent Read-Only Timetable & Calendar ---
+
+  async getParentChildTimetable(
+    actor: AuthSessionUser,
+    studentId: string,
+    day?: DayOfWeek
+  ): Promise<ParentChildTimetableResponse> {
+    if (actor.role !== 'parent') {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'Only parents can access linked child timetables.');
+    }
+    const links = await this.repo.listApprovedParentLinks(actor.schoolId, actor.uid);
+    const approvedLink = links.find(
+      (l) => l.studentId === studentId && l.verificationStatus === 'school_approved'
+    );
+    if (!approvedLink) {
+      throw new AuthServiceError(
+        403,
+        'FORBIDDEN',
+        'You do not have an approved school link for this student.'
+      );
+    }
+    const student = await this.repo.getStudent(studentId, actor.schoolId);
+    if (!student || !isSameSchoolScope(actor.schoolId, student.schoolId)) {
+      throw new AuthServiceError(404, 'STUDENT_NOT_FOUND', 'Linked student record was not found.');
+    }
+    const cls = await this.repo.getClass(actor.schoolId, student.classId);
+    const academicYearId = cls?.academicYearId ?? (await this.resolveDefaultAcademicYearId(actor.schoolId)).id;
+    const [scheduleConfig, timetable] = await Promise.all([
+      this.getCachedScheduleConfig(actor.schoolId, academicYearId),
+      this.getCachedPublishedTimetable(actor.schoolId, student.classId),
+    ]);
+
+    return {
+      student: {
+        studentId: student.studentId,
+        displayName: student.displayName,
+        admissionCode: student.admissionCode,
+        classId: student.classId,
+        className: student.className,
+        sectionName: student.sectionName,
+        rollNumber: student.rollNumber,
+        academicYear: student.academicYear,
+        enrollmentStatus: student.enrollmentStatus ?? 'active',
+      },
+      scheduleConfig,
+      timetable: timetable
+        ? {
+            ...timetable,
+            entries: day
+              ? timetable.entries.filter((e) => e.dayOfWeek === day)
+              : timetable.entries,
+          }
+        : null,
+      selectedDay: day,
+    };
+  }
+
+  async listParentCalendarEvents(
+    actor: AuthSessionUser,
+    filters?: { studentId?: string; eventType?: CalendarEventType }
+  ): Promise<CalendarEventDTO[]> {
+    if (actor.role !== 'parent') {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'Only parents can access this calendar feed.');
+    }
+    const links = await this.repo.listApprovedParentLinks(actor.schoolId, actor.uid);
+    let targetLinks = links.filter((l) => l.verificationStatus === 'school_approved');
+    if (filters?.studentId) {
+      targetLinks = targetLinks.filter((l) => l.studentId === filters.studentId);
+      if (targetLinks.length === 0) {
+        throw new AuthServiceError(
+          403,
+          'FORBIDDEN',
+          'You do not have an approved school link for this student.'
+        );
+      }
+    }
+    const allowedClassIds = new Set<string>();
+    for (const link of targetLinks) {
+      const student = await this.repo.getStudent(link.studentId, actor.schoolId);
+      if (student && isSameSchoolScope(actor.schoolId, student.schoolId)) {
+        allowedClassIds.add(student.classId);
+      }
+    }
+
+    const events = await this.getCachedPublishedCalendarEvents(actor.schoolId);
+    return events.filter((ev) => {
+      if (filters?.eventType && ev.eventType !== filters.eventType) return false;
+      if (ev.isAllClasses) return true;
+      return ev.targetClassIds.some((cid) => allowedClassIds.has(cid));
+    });
+  }
+
+  // --- Teacher Read-Only Timetable & Calendar ---
+
+  async getTeacherClassTimetable(
+    actor: AuthSessionUser,
+    classId: string
+  ): Promise<{ scheduleConfig: ScheduleConfigDTO | null; timetable: TimetableDTO | null }> {
+    assertTeacherRole(actor, this.authzErrorFactory);
+    const assignments = await this.repo.listTeacherAssignments(actor.schoolId, actor.uid);
+    assertTeacherAssignedToClass(actor, classId, assignments, this.authzErrorFactory);
+    const cls = await this.repo.getClass(actor.schoolId, classId);
+    if (!cls || !isSameSchoolScope(actor.schoolId, cls.schoolId)) {
+      throw new AuthServiceError(404, 'CLASS_NOT_FOUND', 'Class was not found in this school.');
+    }
+    const [scheduleConfig, timetable] = await Promise.all([
+      this.getCachedScheduleConfig(actor.schoolId, cls.academicYearId),
+      this.getCachedPublishedTimetable(actor.schoolId, cls.id),
+    ]);
+    return { scheduleConfig, timetable };
+  }
+
+  async listTeacherCalendarEvents(
+    actor: AuthSessionUser,
+    eventType?: CalendarEventType
+  ): Promise<CalendarEventDTO[]> {
+    assertTeacherRole(actor, this.authzErrorFactory);
+    const assignments = await this.repo.listTeacherAssignments(actor.schoolId, actor.uid);
+    const assignedClassIds = new Set(assignments.filter((a) => a.isActive).map((a) => a.classId));
+    const events = await this.getCachedPublishedCalendarEvents(actor.schoolId);
+    return events.filter((ev) => {
+      if (eventType && ev.eventType !== eventType) return false;
+      if (ev.isAllClasses) return true;
+      return ev.targetClassIds.some((cid) => assignedClassIds.has(cid));
+    });
+  }
+
+  // --- User Notifications & Preferences ---
+
+  async listMyNotifications(
+    actor: AuthSessionUser,
+    limit?: number
+  ): Promise<PersistedNotificationDTO[]> {
+    return this.repo.listNotificationsForUser(
+      actor.schoolId,
+      actor.uid,
+      this.clampPageLimit(limit)
+    );
+  }
+
+  async markMyNotificationRead(
+    actor: AuthSessionUser,
+    notificationId: string
+  ): Promise<PersistedNotificationDTO> {
+    const updated = await this.repo.markNotificationRead(
+      actor.schoolId,
+      actor.uid,
+      notificationId,
+      new Date(this.now()).toISOString()
+    );
+    if (!updated) {
+      throw new AuthServiceError(404, 'NOTIFICATION_NOT_FOUND', 'Notification was not found.');
+    }
+    return updated;
+  }
+
+  async getMyNotificationPreferences(actor: AuthSessionUser): Promise<NotificationPreferences> {
+    const stored = await this.repo.getNotificationPreferences(actor.schoolId, actor.uid);
+    return {
+      ...DEFAULT_NOTIFICATION_PREFERENCES,
+      ...(stored ?? {}),
+    };
+  }
+
+  async updateMyNotificationPreferences(
+    actor: AuthSessionUser,
+    rawInput: unknown
+  ): Promise<NotificationPreferences> {
+    const parsed = notificationPreferencesUpdateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid notification preferences.'
+      );
+    }
+    const current = await this.getMyNotificationPreferences(actor);
+    const next: NotificationPreferences = {
+      ...current,
+      ...parsed.data,
+    };
+    return this.repo.saveNotificationPreferences(actor.schoolId, actor.uid, next);
   }
 }

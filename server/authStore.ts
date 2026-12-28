@@ -6,10 +6,16 @@ import {
 } from '../packages/business-logic';
 import type {
   AuditLogEntry,
+  CalendarEventDTO,
   ImportJobStatus,
+  NotificationPreferences,
   OtpChallengePurpose,
   ParentChildLink,
+  PersistedNotificationDTO,
+  ScheduleConfigDTO,
   StudentCredentialMeta,
+  TimetableDTO,
+  TimetableHistoryEntryDTO,
   UserRole,
 } from '../packages/types';
 import {
@@ -309,6 +315,13 @@ export interface AuthDataStore {
   rateLimits: Map<string, RateLimitBucket>;
   failedLogins: Map<string, { count: number; lockedUntilMs: number }>;
   claimedBootstrapSchools: Set<string>;
+  // Phase 3A — Timetable, Schedule Config, Academic Calendar, Notifications & Preferences
+  scheduleConfigs: Map<string, ScheduleConfigDTO>;
+  timetables: Map<string, TimetableDTO>;
+  timetableHistory: TimetableHistoryEntryDTO[];
+  calendarEvents: Map<string, CalendarEventDTO>;
+  notifications: Map<string, PersistedNotificationDTO>;
+  notificationPreferences: Map<string, NotificationPreferences>;
 }
 
 /**
@@ -347,6 +360,12 @@ export function createSeededAuthStore(options?: { seedSyntheticDemo?: boolean })
     rateLimits: new Map(),
     failedLogins: new Map(),
     claimedBootstrapSchools: new Set(),
+    scheduleConfigs: new Map(),
+    timetables: new Map(),
+    timetableHistory: [],
+    calendarEvents: new Map(),
+    notifications: new Map(),
+    notificationPreferences: new Map(),
   };
 
   if (seedDemo) {
@@ -465,6 +484,222 @@ export function createSeededAuthStore(options?: { seedSyntheticDemo?: boolean })
       summary:
         'Loaded 2 fictional student admission records for Phase 2A parent OTP registration testing (no live credentials stored).',
     });
+
+    // Phase 3A — Seed synthetic subjects, bell schedule config, published timetables & calendar events
+    const demoSubjects = [
+      { id: 'sub-math', name: 'Mathematics', code: 'MATH', department: 'Mathematics' },
+      { id: 'sub-eng', name: 'English Literature', code: 'ENG', department: 'Languages' },
+      { id: 'sub-sci', name: 'Physical Science', code: 'PSCI', department: 'Science' },
+      { id: 'sub-ben', name: 'Bengali', code: 'BEN', department: 'Languages' },
+      { id: 'sub-hist', name: 'History & Civics', code: 'HIST', department: 'Humanities' },
+      { id: 'sub-evs', name: 'Environmental Studies', code: 'EVS', department: 'Science' },
+      { id: 'sub-cs', name: 'Computer Science', code: 'CS', department: 'Technology' },
+    ];
+    for (const s of demoSubjects) {
+      store.subjects.set(`${DEMO_SCHOOL.id}:${s.id}`, {
+        id: s.id,
+        schoolId: DEMO_SCHOOL.id,
+        name: s.name,
+        code: s.code,
+        department: s.department,
+        academicYearId: defaultYearId,
+        isActive: true,
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      });
+    }
+
+    const demoScheduleConfig: ScheduleConfigDTO = {
+      schoolId: DEMO_SCHOOL.id,
+      academicYearId: defaultYearId,
+      academicYearLabel: '2026-27',
+      schoolDays: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
+      periods: [
+        { periodNumber: 1, label: 'Period 1', startTime: '08:15', endTime: '08:55', isBreak: false },
+        { periodNumber: 2, label: 'Period 2', startTime: '08:55', endTime: '09:35', isBreak: false },
+        { periodNumber: 3, label: 'Morning Recess', startTime: '09:35', endTime: '09:50', isBreak: true },
+        { periodNumber: 4, label: 'Period 3', startTime: '09:50', endTime: '10:30', isBreak: false },
+        { periodNumber: 5, label: 'Period 4', startTime: '10:30', endTime: '11:10', isBreak: false },
+        { periodNumber: 6, label: 'Lunch Break', startTime: '11:10', endTime: '11:40', isBreak: true },
+        { periodNumber: 7, label: 'Period 5', startTime: '11:40', endTime: '12:20', isBreak: false },
+        { periodNumber: 8, label: 'Period 6', startTime: '12:20', endTime: '13:00', isBreak: false },
+      ],
+      updatedAtIso: nowIso,
+      updatedByName: 'System Seed (Synthetic Demo)',
+    };
+    store.scheduleConfigs.set(`${DEMO_SCHOOL.id}:${defaultYearId}`, demoScheduleConfig);
+
+    const tt8a: TimetableDTO = {
+      id: 'cls-8a',
+      schoolId: DEMO_SCHOOL.id,
+      classId: 'cls-8a',
+      classDisplayName: 'Class VIII - Section A',
+      gradeName: 'Class VIII',
+      sectionName: 'Section A',
+      academicYearId: defaultYearId,
+      academicYearLabel: '2026-27',
+      status: 'published',
+      version: 1,
+      entries: [
+        { dayOfWeek: 'Mon', periodNumber: 1, subjectId: 'sub-math', subjectName: 'Mathematics', teacherUid: 'usr-demo-tch-math', teacherName: 'Rituparna Ghosh', roomLabel: 'Room 204' },
+        { dayOfWeek: 'Mon', periodNumber: 2, subjectId: 'sub-eng', subjectName: 'English Literature', teacherUid: 'usr-demo-tch-eng', teacherName: 'Sandeep Mukherjee', roomLabel: 'Room 204' },
+        { dayOfWeek: 'Mon', periodNumber: 4, subjectId: 'sub-sci', subjectName: 'Physical Science', teacherUid: 'usr-demo-tch-sci', teacherName: 'Nandini Bose', roomLabel: 'Science Lab 1' },
+        { dayOfWeek: 'Mon', periodNumber: 5, subjectId: 'sub-ben', subjectName: 'Bengali', teacherUid: 'usr-demo-tch-ben', teacherName: 'Kaushik Das', roomLabel: 'Room 204' },
+        { dayOfWeek: 'Mon', periodNumber: 7, subjectId: 'sub-hist', subjectName: 'History & Civics', teacherUid: 'usr-demo-tch-hist', teacherName: 'Anirban Sen', roomLabel: 'Room 204' },
+        { dayOfWeek: 'Tue', periodNumber: 1, subjectId: 'sub-eng', subjectName: 'English Literature', teacherUid: 'usr-demo-tch-eng', teacherName: 'Sandeep Mukherjee', roomLabel: 'Room 204' },
+        { dayOfWeek: 'Tue', periodNumber: 2, subjectId: 'sub-math', subjectName: 'Mathematics', teacherUid: 'usr-demo-tch-math', teacherName: 'Rituparna Ghosh', roomLabel: 'Room 204' },
+        { dayOfWeek: 'Tue', periodNumber: 4, subjectId: 'sub-cs', subjectName: 'Computer Science', teacherUid: 'usr-demo-tch-cs', teacherName: 'Priya Chatterjee', roomLabel: 'Computer Lab' },
+        { dayOfWeek: 'Tue', periodNumber: 5, subjectId: 'sub-sci', subjectName: 'Physical Science', teacherUid: 'usr-demo-tch-sci', teacherName: 'Nandini Bose', roomLabel: 'Science Lab 1' },
+        { dayOfWeek: 'Wed', periodNumber: 1, subjectId: 'sub-sci', subjectName: 'Physical Science', teacherUid: 'usr-demo-tch-sci', teacherName: 'Nandini Bose', roomLabel: 'Room 204' },
+        { dayOfWeek: 'Wed', periodNumber: 2, subjectId: 'sub-ben', subjectName: 'Bengali', teacherUid: 'usr-demo-tch-ben', teacherName: 'Kaushik Das', roomLabel: 'Room 204' },
+        { dayOfWeek: 'Wed', periodNumber: 4, subjectId: 'sub-math', subjectName: 'Mathematics', teacherUid: 'usr-demo-tch-math', teacherName: 'Rituparna Ghosh', roomLabel: 'Room 204' },
+        { dayOfWeek: 'Wed', periodNumber: 5, subjectId: 'sub-hist', subjectName: 'History & Civics', teacherUid: 'usr-demo-tch-hist', teacherName: 'Anirban Sen', roomLabel: 'Room 204' },
+        { dayOfWeek: 'Thu', periodNumber: 1, subjectId: 'sub-math', subjectName: 'Mathematics', teacherUid: 'usr-demo-tch-math', teacherName: 'Rituparna Ghosh', roomLabel: 'Room 204' },
+        { dayOfWeek: 'Thu', periodNumber: 2, subjectId: 'sub-cs', subjectName: 'Computer Science', teacherUid: 'usr-demo-tch-cs', teacherName: 'Priya Chatterjee', roomLabel: 'Computer Lab' },
+        { dayOfWeek: 'Thu', periodNumber: 4, subjectId: 'sub-eng', subjectName: 'English Literature', teacherUid: 'usr-demo-tch-eng', teacherName: 'Sandeep Mukherjee', roomLabel: 'Room 204' },
+        { dayOfWeek: 'Thu', periodNumber: 5, subjectId: 'sub-ben', subjectName: 'Bengali', teacherUid: 'usr-demo-tch-ben', teacherName: 'Kaushik Das', roomLabel: 'Room 204' },
+        { dayOfWeek: 'Fri', periodNumber: 1, subjectId: 'sub-hist', subjectName: 'History & Civics', teacherUid: 'usr-demo-tch-hist', teacherName: 'Anirban Sen', roomLabel: 'Room 204' },
+        { dayOfWeek: 'Fri', periodNumber: 2, subjectId: 'sub-sci', subjectName: 'Physical Science', teacherUid: 'usr-demo-tch-sci', teacherName: 'Nandini Bose', roomLabel: 'Science Lab 1' },
+        { dayOfWeek: 'Fri', periodNumber: 4, subjectId: 'sub-math', subjectName: 'Mathematics', teacherUid: 'usr-demo-tch-math', teacherName: 'Rituparna Ghosh', roomLabel: 'Room 204' },
+        { dayOfWeek: 'Fri', periodNumber: 5, subjectId: 'sub-eng', subjectName: 'English Literature', teacherUid: 'usr-demo-tch-eng', teacherName: 'Sandeep Mukherjee', roomLabel: 'Room 204' },
+      ],
+      publishedAtIso: nowIso,
+      publishedByName: 'System Seed (Synthetic Demo)',
+      updatedAtIso: nowIso,
+      updatedByName: 'System Seed (Synthetic Demo)',
+    };
+    store.timetables.set(`${DEMO_SCHOOL.id}:cls-8a`, tt8a);
+
+    const tt5b: TimetableDTO = {
+      id: 'cls-5b',
+      schoolId: DEMO_SCHOOL.id,
+      classId: 'cls-5b',
+      classDisplayName: 'Class V - Section B',
+      gradeName: 'Class V',
+      sectionName: 'Section B',
+      academicYearId: defaultYearId,
+      academicYearLabel: '2026-27',
+      status: 'published',
+      version: 1,
+      entries: [
+        { dayOfWeek: 'Mon', periodNumber: 1, subjectId: 'sub-evs', subjectName: 'Environmental Studies', teacherUid: 'usr-demo-tch-evs', teacherName: 'Moumita Pal', roomLabel: 'Room 108' },
+        { dayOfWeek: 'Mon', periodNumber: 2, subjectId: 'sub-math', subjectName: 'Mathematics', teacherUid: 'usr-demo-tch-math', teacherName: 'Rituparna Ghosh', roomLabel: 'Room 108' },
+        { dayOfWeek: 'Mon', periodNumber: 4, subjectId: 'sub-eng', subjectName: 'English Literature', teacherUid: 'usr-demo-tch-eng', teacherName: 'Sandeep Mukherjee', roomLabel: 'Room 108' },
+        { dayOfWeek: 'Tue', periodNumber: 1, subjectId: 'sub-ben', subjectName: 'Bengali', teacherUid: 'usr-demo-tch-ben', teacherName: 'Kaushik Das', roomLabel: 'Room 108' },
+        { dayOfWeek: 'Tue', periodNumber: 2, subjectId: 'sub-evs', subjectName: 'Environmental Studies', teacherUid: 'usr-demo-tch-evs', teacherName: 'Moumita Pal', roomLabel: 'Room 108' },
+        { dayOfWeek: 'Wed', periodNumber: 1, subjectId: 'sub-math', subjectName: 'Mathematics', teacherUid: 'usr-demo-tch-math', teacherName: 'Rituparna Ghosh', roomLabel: 'Room 108' },
+        { dayOfWeek: 'Wed', periodNumber: 2, subjectId: 'sub-eng', subjectName: 'English Literature', teacherUid: 'usr-demo-tch-eng', teacherName: 'Sandeep Mukherjee', roomLabel: 'Room 108' },
+        { dayOfWeek: 'Thu', periodNumber: 1, subjectId: 'sub-evs', subjectName: 'Environmental Studies', teacherUid: 'usr-demo-tch-evs', teacherName: 'Moumita Pal', roomLabel: 'Room 108' },
+        { dayOfWeek: 'Thu', periodNumber: 2, subjectId: 'sub-ben', subjectName: 'Bengali', teacherUid: 'usr-demo-tch-ben', teacherName: 'Kaushik Das', roomLabel: 'Room 108' },
+        { dayOfWeek: 'Fri', periodNumber: 1, subjectId: 'sub-eng', subjectName: 'English Literature', teacherUid: 'usr-demo-tch-eng', teacherName: 'Sandeep Mukherjee', roomLabel: 'Room 108' },
+        { dayOfWeek: 'Fri', periodNumber: 2, subjectId: 'sub-math', subjectName: 'Mathematics', teacherUid: 'usr-demo-tch-math', teacherName: 'Rituparna Ghosh', roomLabel: 'Room 108' },
+      ],
+      publishedAtIso: nowIso,
+      publishedByName: 'System Seed (Synthetic Demo)',
+      updatedAtIso: nowIso,
+      updatedByName: 'System Seed (Synthetic Demo)',
+    };
+    store.timetables.set(`${DEMO_SCHOOL.id}:cls-5b`, tt5b);
+
+    const demoEvents: CalendarEventDTO[] = [
+      {
+        id: 'cal-demo-holiday-1',
+        schoolId: DEMO_SCHOOL.id,
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        title: 'Winter Recess (Demo Holiday)',
+        description: 'School remains closed for annual winter break. Regular classes resume on 4 January.',
+        eventType: 'holiday',
+        status: 'published',
+        startDateIso: '2026-12-25',
+        endDateIso: '2027-01-03',
+        isAllClasses: true,
+        targetClassIds: [],
+        isAdminVerified: true,
+        verifiedByRole: 'school_admin',
+        version: 1,
+        publishedAtIso: nowIso,
+        publishedByName: 'System Seed (Synthetic Demo)',
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      },
+      {
+        id: 'cal-demo-exam-1',
+        schoolId: DEMO_SCHOOL.id,
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        title: 'Winter Term Assessment — Mathematics (Demo)',
+        description: 'Administrator-verified written examination for Class VIII Section A.',
+        eventType: 'exam',
+        status: 'published',
+        startDateIso: '2027-01-12',
+        endDateIso: '2027-01-12',
+        startTime: '09:30',
+        endTime: '11:30',
+        location: 'Examination Hall A',
+        isAllClasses: false,
+        targetClassIds: ['cls-8a'],
+        targetClassNames: ['Class VIII - Section A'],
+        isAdminVerified: true,
+        verifiedByRole: 'school_admin',
+        version: 1,
+        publishedAtIso: nowIso,
+        publishedByName: 'System Seed (Synthetic Demo)',
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      },
+      {
+        id: 'cal-demo-event-1',
+        schoolId: DEMO_SCHOOL.id,
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        title: 'Annual Science Exhibition (Demo Event)',
+        description: 'Student project showcase across Science Lab and Auditorium. Parents welcome from 10:00 AM.',
+        eventType: 'event',
+        status: 'published',
+        startDateIso: '2027-01-20',
+        endDateIso: '2027-01-20',
+        startTime: '10:00',
+        endTime: '14:00',
+        location: 'Main Auditorium',
+        isAllClasses: true,
+        targetClassIds: [],
+        isAdminVerified: true,
+        verifiedByRole: 'school_admin',
+        version: 1,
+        publishedAtIso: nowIso,
+        publishedByName: 'System Seed (Synthetic Demo)',
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      },
+      {
+        id: 'cal-demo-imp-1',
+        schoolId: DEMO_SCHOOL.id,
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        title: 'Term 3 Progress Report Distribution (Demo)',
+        description: 'Important academic date for parent-teacher progress review and report collection.',
+        eventType: 'important_date',
+        status: 'published',
+        startDateIso: '2027-01-28',
+        endDateIso: '2027-01-28',
+        startTime: '09:00',
+        endTime: '12:30',
+        location: 'Respective Classrooms',
+        isAllClasses: true,
+        targetClassIds: [],
+        isAdminVerified: true,
+        verifiedByRole: 'school_admin',
+        version: 1,
+        publishedAtIso: nowIso,
+        publishedByName: 'System Seed (Synthetic Demo)',
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      },
+    ];
+    for (const ev of demoEvents) {
+      store.calendarEvents.set(`${DEMO_SCHOOL.id}:${ev.id}`, ev);
+    }
   }
 
   // If server-side bootstrap password is configured via process.env, provision initial school_admin

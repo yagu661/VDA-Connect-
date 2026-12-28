@@ -203,6 +203,8 @@ export interface NotificationPreferences {
   homeworkRemindersEnabled: boolean;
   attendanceUpdatesEnabled: boolean;
   feeRemindersEnabled: boolean;
+  timetableUpdatesEnabled?: boolean;
+  calendarEventsEnabled?: boolean;
   quietHoursEnabled: boolean;
   quietHoursStart: string; // "21:30"
   quietHoursEnd: string;   // "06:30"
@@ -243,7 +245,9 @@ export interface AuditLogEntry {
     | 'class_structure'
     | 'student_profile'
     | 'student_lifecycle'
-    | 'teacher_assignment';
+    | 'teacher_assignment'
+    | 'timetable'
+    | 'calendar_event';
   timestampLabel: string;
   summary: string;
 }
@@ -748,3 +752,166 @@ export interface StudentSelfProfileDTO {
   passwordPolicyNotice: string;
 }
 
+/** Phase 3A — Timetable & Academic Calendar Types */
+
+export type DayOfWeek = 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri' | 'Sat';
+
+export interface PeriodSlotDTO {
+  periodNumber: number;
+  label: string;
+  startTime: string; // "HH:MM" 24-hour
+  endTime: string;   // "HH:MM" 24-hour
+  isBreak: boolean;
+}
+
+export interface ScheduleConfigDTO {
+  schoolId: string;
+  academicYearId: string;
+  academicYearLabel: string;
+  schoolDays: DayOfWeek[];
+  periods: PeriodSlotDTO[];
+  updatedAtIso: string;
+  updatedByUid?: string;
+  updatedByName?: string;
+}
+
+export interface TimetableEntryDTO {
+  dayOfWeek: DayOfWeek;
+  periodNumber: number;
+  subjectId: string;
+  subjectName: string;
+  teacherUid: string;
+  teacherName: string;
+  roomLabel: string;
+  notes?: string;
+}
+
+export type TimetableStatus = 'draft' | 'published';
+
+export interface TimetableDTO {
+  id: string; // same as classId
+  schoolId: string;
+  classId: string;
+  classDisplayName: string;
+  gradeName: string;
+  sectionName: string;
+  academicYearId: string;
+  academicYearLabel: string;
+  status: TimetableStatus;
+  version: number;
+  entries: TimetableEntryDTO[];
+  publishedAtIso?: string;
+  publishedByUid?: string;
+  publishedByName?: string;
+  updatedAtIso: string;
+  updatedByUid?: string;
+  updatedByName?: string;
+}
+
+export type TimetableConflictType =
+  | 'teacher_conflict'
+  | 'room_conflict'
+  | 'duplicate_slot'
+  | 'invalid_day'
+  | 'invalid_period'
+  | 'break_slot_assigned';
+
+export interface TimetableConflictDTO {
+  type: TimetableConflictType;
+  dayOfWeek: DayOfWeek;
+  periodNumber: number;
+  message: string;
+  teacherUid?: string;
+  roomLabel?: string;
+  conflictingClassId?: string;
+  conflictingClassDisplayName?: string;
+  conflictingPeriodNumber?: number;
+}
+
+export interface TimetableHistoryEntryDTO {
+  id: string;
+  schoolId: string;
+  classId: string;
+  classDisplayName: string;
+  academicYearId: string;
+  version: number;
+  action: 'saved_draft' | 'published';
+  summary: string;
+  entryCount: number;
+  entries: TimetableEntryDTO[];
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+  createdAtIso: string;
+}
+
+export type CalendarEventType = 'holiday' | 'exam' | 'event' | 'important_date';
+
+export type CalendarEventStatus = 'draft' | 'published';
+
+export interface CalendarEventDTO {
+  id: string;
+  schoolId: string;
+  academicYearId: string;
+  academicYearLabel: string;
+  title: string;
+  description: string;
+  eventType: CalendarEventType;
+  status: CalendarEventStatus;
+  startDateIso: string; // YYYY-MM-DD
+  endDateIso: string;   // YYYY-MM-DD
+  startTime?: string;   // HH:MM
+  endTime?: string;     // HH:MM
+  location?: string;
+  isAllClasses: boolean;
+  targetClassIds: string[];
+  targetClassNames?: string[];
+  isAdminVerified: boolean;
+  verifiedByRole?: 'school_admin' | 'super_admin';
+  version: number;
+  publishedAtIso?: string;
+  publishedByUid?: string;
+  publishedByName?: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+  updatedByUid?: string;
+  updatedByName?: string;
+}
+
+export interface PersistedNotificationDTO {
+  id: string;
+  schoolId: string;
+  recipientUid: string;
+  recipientRole: UserRole;
+  category: NotificationCategory;
+  title: string;
+  body: string;
+  entityType: 'timetable' | 'calendar_event' | 'system';
+  entityId: string;
+  dedupeKey: string;
+  relatedStudentId?: string;
+  relatedClassId?: string;
+  destinationRoute: string;
+  suppressedByQuietHours: boolean;
+  isRead: boolean;
+  readAt?: string;
+  createdAtIso: string;
+  isSyntheticDemo: boolean;
+}
+
+export interface ParentChildTimetableResponse {
+  student: {
+    studentId: string;
+    displayName: string;
+    admissionCode: string;
+    classId: string;
+    className: string;
+    sectionName: string;
+    rollNumber: number;
+    academicYear: string;
+    enrollmentStatus: StudentEnrollmentStatus;
+  };
+  scheduleConfig: ScheduleConfigDTO | null;
+  timetable: TimetableDTO | null;
+  selectedDay?: DayOfWeek;
+}

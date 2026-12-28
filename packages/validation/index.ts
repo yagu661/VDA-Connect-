@@ -563,4 +563,197 @@ export const teacherAssignmentsUpdateSchema = z.object({
     .max(30),
 });
 
+/** Phase 3A — Timetable & Academic Calendar Validation Schemas */
 
+export const dayOfWeekSchema = z.enum(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']);
+
+function hhmmToMinutes(value: string): number {
+  const [h, m] = value.split(':').map(Number);
+  return h * 60 + m;
+}
+
+export const periodSlotSchema = z
+  .object({
+    periodNumber: z.coerce.number().int().min(1).max(16),
+    label: z.string().trim().min(1, 'Period label is required.').max(40),
+    startTime: timeHHMMSchema,
+    endTime: timeHHMMSchema,
+    isBreak: z.boolean().default(false),
+  })
+  .refine((p) => hhmmToMinutes(p.endTime) > hhmmToMinutes(p.startTime), {
+    message: 'Period end time must be after start time.',
+    path: ['endTime'],
+  });
+
+export const scheduleConfigUpsertSchema = z
+  .object({
+    academicYearId: z.string().trim().min(2, 'Academic year is required.').max(80),
+    schoolDays: z
+      .array(dayOfWeekSchema)
+      .min(1, 'Select at least one school day.')
+      .max(6)
+      .refine((days) => new Set(days).size === days.length, {
+        message: 'School days must not contain duplicates.',
+      }),
+    periods: z
+      .array(periodSlotSchema)
+      .min(1, 'Define at least one period or break slot.')
+      .max(16),
+  })
+  .superRefine((cfg, ctx) => {
+    const seenNumbers = new Set<number>();
+    for (const p of cfg.periods) {
+      if (seenNumbers.has(p.periodNumber)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Duplicate period number ${p.periodNumber}.`,
+          path: ['periods'],
+        });
+        break;
+      }
+      seenNumbers.add(p.periodNumber);
+    }
+
+    const sorted = [...cfg.periods].sort(
+      (a, b) => hhmmToMinutes(a.startTime) - hhmmToMinutes(b.startTime)
+    );
+    for (let i = 1; i < sorted.length; i += 1) {
+      const prev = sorted[i - 1];
+      const curr = sorted[i];
+      if (hhmmToMinutes(curr.startTime) < hhmmToMinutes(prev.endTime)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Period "${curr.label}" (${curr.startTime}–${curr.endTime}) overlaps with "${prev.label}" (${prev.startTime}–${prev.endTime}).`,
+          path: ['periods'],
+        });
+        break;
+      }
+    }
+  });
+
+export const timetableEntrySchema = z.object({
+  dayOfWeek: dayOfWeekSchema,
+  periodNumber: z.coerce.number().int().min(1).max(16),
+  subjectId: z.string().trim().min(1, 'Select a subject.').max(80),
+  subjectName: z.string().trim().min(1).max(80),
+  teacherUid: z.string().trim().min(1, 'Select a teacher.').max(80),
+  teacherName: z.string().trim().min(1).max(80),
+  roomLabel: z.string().trim().min(1, 'Enter a classroom or lab.').max(40),
+  notes: z.string().trim().max(160).optional(),
+});
+
+export const timetableUpsertSchema = z
+  .object({
+    entries: z.array(timetableEntrySchema).max(96),
+  })
+  .superRefine((data, ctx) => {
+    const seen = new Set<string>();
+    for (const entry of data.entries) {
+      const key = `${entry.dayOfWeek}::${entry.periodNumber}`;
+      if (seen.has(key)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Duplicate entry for ${entry.dayOfWeek} Period ${entry.periodNumber}.`,
+          path: ['entries'],
+        });
+        break;
+      }
+      seen.add(key);
+    }
+  });
+
+export const timetablePublishSchema = z.object({
+  summary: z.string().trim().max(240).optional(),
+  notifyParents: z.boolean().default(true),
+});
+
+export const calendarEventTypeSchema = z.enum([
+  'holiday',
+  'exam',
+  'event',
+  'important_date',
+]);
+
+export const calendarEventCreateSchema = z
+  .object({
+    academicYearId: z.string().trim().min(2, 'Select an academic year.').max(80),
+    title: z.string().trim().min(3, 'Event title must be at least 3 characters.').max(120),
+    description: z.string().trim().max(800).default(''),
+    eventType: calendarEventTypeSchema,
+    startDateIso: isoCalendarDateSchema,
+    endDateIso: isoCalendarDateSchema,
+    startTime: timeHHMMSchema.optional(),
+    endTime: timeHHMMSchema.optional(),
+    location: z.string().trim().max(120).optional(),
+    isAllClasses: z.boolean().default(true),
+    targetClassIds: z.array(z.string().trim().min(1).max(80)).max(100).default([]),
+    isAdminVerified: z.boolean().default(true),
+    publishImmediately: z.boolean().default(false),
+    notifyParents: z.boolean().default(true),
+  })
+  .superRefine((data, ctx) => {
+    if (data.endDateIso < data.startDateIso) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'End date cannot be before start date.',
+        path: ['endDateIso'],
+      });
+    }
+    if (data.startTime && data.endTime && data.startDateIso === data.endDateIso) {
+      if (hhmmToMinutes(data.endTime) <= hhmmToMinutes(data.startTime)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'End time must be after start time on the same day.',
+          path: ['endTime'],
+        });
+      }
+    }
+    if (!data.isAllClasses && data.targetClassIds.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Select at least one target class or apply to all classes.',
+        path: ['targetClassIds'],
+      });
+    }
+  });
+
+export const calendarEventUpdateSchema = z
+  .object({
+    title: z.string().trim().min(3).max(120).optional(),
+    description: z.string().trim().max(800).optional(),
+    eventType: calendarEventTypeSchema.optional(),
+    startDateIso: isoCalendarDateSchema.optional(),
+    endDateIso: isoCalendarDateSchema.optional(),
+    startTime: timeHHMMSchema.nullable().optional(),
+    endTime: timeHHMMSchema.nullable().optional(),
+    location: z.string().trim().max(120).nullable().optional(),
+    isAllClasses: z.boolean().optional(),
+    targetClassIds: z.array(z.string().trim().min(1).max(80)).max(100).optional(),
+    isAdminVerified: z.boolean().optional(),
+  })
+  .refine((d) => Object.keys(d).length > 0, {
+    message: 'Provide at least one calendar event field to update.',
+  });
+
+export const calendarEventPublishSchema = z.object({
+  notifyParents: z.boolean().default(true),
+});
+
+export const notificationPreferencesUpdateSchema = z
+  .object({
+    pushEnabledPlanned: z.boolean().optional(),
+    greetingsEnabled: z.boolean().optional(),
+    examCountdownsEnabled: z.boolean().optional(),
+    homeworkRemindersEnabled: z.boolean().optional(),
+    attendanceUpdatesEnabled: z.boolean().optional(),
+    feeRemindersEnabled: z.boolean().optional(),
+    timetableUpdatesEnabled: z.boolean().optional(),
+    calendarEventsEnabled: z.boolean().optional(),
+    quietHoursEnabled: z.boolean().optional(),
+    quietHoursStart: timeHHMMSchema.optional(),
+    quietHoursEnd: timeHHMMSchema.optional(),
+    countdownIntervalsDays: z.array(z.number().int().positive().max(90)).max(6).optional(),
+  })
+  .refine((d) => Object.keys(d).length > 0, {
+    message: 'Provide at least one notification preference to update.',
+  });

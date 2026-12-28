@@ -188,7 +188,7 @@ export default function App() {
                 </span>
               </div>
               <div className="hidden lg:flex items-center gap-2 text-sm text-ink-secondary whitespace-nowrap">
-                <span>Phase 2C-2</span>
+                <span>Phase 3A</span>
                 <span aria-hidden="true" className="text-ink-muted">/</span>
                 <span className="font-medium text-ink">{currentNav.label}</span>
               </div>
@@ -291,7 +291,7 @@ export default function App() {
             <footer className="pt-6 border-t border-line text-xs text-ink-muted flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <p className="max-w-2xl leading-relaxed">{SCHOOL_IDENTITY.disclaimer}</p>
               <span className="whitespace-nowrap shrink-0">
-                VDA Connect · Phase 2C-1 School Admin & Auth
+                VDA Connect · Phase 3A Timetable & Calendar
               </span>
             </footer>
           </main>

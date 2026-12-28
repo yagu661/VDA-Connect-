@@ -1,11 +1,19 @@
 import type {
   AcademicYearStatus,
   AuditLogEntry,
+  CalendarEventDTO,
+  CalendarEventStatus,
+  CalendarEventType,
+  NotificationPreferences,
   ParentChildLink,
+  PersistedNotificationDTO,
+  ScheduleConfigDTO,
   StaffAccountStatus,
   StudentCredentialMeta,
   StudentEnrollmentStatus,
   StudentHistoryEventType,
+  TimetableDTO,
+  TimetableHistoryEntryDTO,
   UserRole,
 } from '../packages/types';
 import type {
@@ -727,6 +735,72 @@ export interface AuthRepository {
     targetUid: string;
     audit: AuditLogWithTimestamp;
   }): Promise<AtomicOutcome<{ revoked: true }>>;
+
+  // Phase 3A — Schedule Configs, Timetables, Revision History, Calendar Events & Notifications
+  getScheduleConfig(schoolId: string, academicYearId: string): Promise<ScheduleConfigDTO | null>;
+  saveScheduleConfigAtomic(
+    config: ScheduleConfigDTO,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<ScheduleConfigDTO>>;
+
+  listTimetables(schoolId: string, academicYearId?: string): Promise<TimetableDTO[]>;
+  getTimetable(schoolId: string, classId: string): Promise<TimetableDTO | null>;
+  saveTimetableAtomic(params: {
+    timetable: TimetableDTO;
+    historyEntry: TimetableHistoryEntryDTO;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<TimetableDTO>>;
+  listTimetableHistory(
+    schoolId: string,
+    classId: string,
+    limit?: number
+  ): Promise<TimetableHistoryEntryDTO[]>;
+
+  listCalendarEvents(params: {
+    schoolId: string;
+    academicYearId?: string;
+    status?: CalendarEventStatus;
+    eventType?: CalendarEventType;
+  }): Promise<CalendarEventDTO[]>;
+  getCalendarEvent(schoolId: string, eventId: string): Promise<CalendarEventDTO | null>;
+  saveCalendarEventAtomic(
+    event: CalendarEventDTO,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<CalendarEventDTO>>;
+  deleteCalendarEventAtomic(
+    schoolId: string,
+    eventId: string,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<{ deleted: true }>>;
+
+  // Phase 3A — Deduplicated Notifications & User Notification Preferences
+  listApprovedParentsForClasses(
+    schoolId: string,
+    classIds: string[]
+  ): Promise<Array<{ parentUid: string; studentIds: string[] }>>;
+  getNotificationPreferences(
+    schoolId: string,
+    uid: string
+  ): Promise<NotificationPreferences | null>;
+  saveNotificationPreferences(
+    schoolId: string,
+    uid: string,
+    prefs: NotificationPreferences
+  ): Promise<NotificationPreferences>;
+  createNotificationsDeduplicated(
+    notifications: PersistedNotificationDTO[]
+  ): Promise<{ createdCount: number; skippedDuplicates: number }>;
+  listNotificationsForUser(
+    schoolId: string,
+    recipientUid: string,
+    limit?: number
+  ): Promise<PersistedNotificationDTO[]>;
+  markNotificationRead(
+    schoolId: string,
+    recipientUid: string,
+    notificationId: string,
+    readAtIso: string
+  ): Promise<PersistedNotificationDTO | null>;
 
   // Non-production synthetic demo seed helper (idempotent)
   seedSyntheticDemo?(): Promise<void>;

@@ -32,6 +32,7 @@ import {
 } from './authApi';
 import { AdminAccountsPanel } from './AdminAccountsPanel';
 import { TeacherWorkspacePanel } from './TeacherWorkspacePanel';
+import { ParentTimetableCalendarPanel } from './ParentTimetableCalendarPanel';
 
 type AuthTab = 'login' | 'register' | 'forgot' | 'admin';
 type LoginMode = 'parent' | 'staff';
@@ -548,7 +549,7 @@ export function AuthPortalView() {
           >
             <Card
               elevated
-              className={`${sessionUser?.role === 'teacher' ? 'lg:col-span-12' : 'lg:col-span-7'} p-6 space-y-5`}
+              className={`${sessionUser?.role === 'teacher' || sessionUser?.role === 'parent' ? 'lg:col-span-12' : 'lg:col-span-7'} p-6 space-y-5`}
             >
               {!sessionUser ? (
                 <>
@@ -768,6 +769,14 @@ export function AuthPortalView() {
                           </div>
                         );
                       })}
+                    </div>
+                  )}
+                  {accessToken && linkedChildren.length > 0 && (
+                    <div className="pt-3">
+                      <ParentTimetableCalendarPanel
+                        accessToken={accessToken}
+                        childrenList={linkedChildren}
+                      />
                     </div>
                   )}
                 </div>

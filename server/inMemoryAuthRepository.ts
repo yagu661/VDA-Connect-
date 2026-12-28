@@ -1,5 +1,16 @@
 import crypto from 'crypto';
-import type { AuditLogEntry, StudentCredentialMeta } from '../packages/types';
+import type {
+  AuditLogEntry,
+  CalendarEventDTO,
+  CalendarEventStatus,
+  CalendarEventType,
+  NotificationPreferences,
+  PersistedNotificationDTO,
+  ScheduleConfigDTO,
+  StudentCredentialMeta,
+  TimetableDTO,
+  TimetableHistoryEntryDTO,
+} from '../packages/types';
 import {
   DEFAULT_PAGE_SIZE,
   IMPORT_CHUNK_SIZE,
@@ -2804,5 +2815,212 @@ export class InMemoryAuthRepository implements AuthRepository {
       summary: `Approved link ${updated.id} (${parent.displayName} → ${student.admissionCode}).${input.note ? ` Note: ${input.note}` : ''}`,
     });
     return { ok: true, value: { ...updated } };
+  }
+
+  // --- Phase 3A: Schedule Configs, Timetables, Revision History, Calendar Events & Notifications ---
+
+  async getScheduleConfig(
+    schoolId: string,
+    academicYearId: string
+  ): Promise<ScheduleConfigDTO | null> {
+    const found = this.store.scheduleConfigs.get(`${schoolId}:${academicYearId}`);
+    return found ? structuredClone(found) : null;
+  }
+
+  async saveScheduleConfigAtomic(
+    config: ScheduleConfigDTO,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<ScheduleConfigDTO>> {
+    this.store.scheduleConfigs.set(`${config.schoolId}:${config.academicYearId}`, structuredClone(config));
+    await this.appendAuditLog(audit);
+    return { ok: true, value: structuredClone(config) };
+  }
+
+  async listTimetables(schoolId: string, academicYearId?: string): Promise<TimetableDTO[]> {
+    return Array.from(this.store.timetables.values())
+      .filter((t) => t.schoolId === schoolId && (!academicYearId || t.academicYearId === academicYearId))
+      .sort((a, b) => a.classDisplayName.localeCompare(b.classDisplayName))
+      .map((t) => structuredClone(t));
+  }
+
+  async getTimetable(schoolId: string, classId: string): Promise<TimetableDTO | null> {
+    const found = this.store.timetables.get(`${schoolId}:${classId}`);
+    return found ? structuredClone(found) : null;
+  }
+
+  async saveTimetableAtomic(params: {
+    timetable: TimetableDTO;
+    historyEntry: TimetableHistoryEntryDTO;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<TimetableDTO>> {
+    const key = `${params.timetable.schoolId}:${params.timetable.classId}`;
+    this.store.timetables.set(key, structuredClone(params.timetable));
+    this.store.timetableHistory.unshift(structuredClone(params.historyEntry));
+    await this.appendAuditLog(params.audit);
+    return { ok: true, value: structuredClone(params.timetable) };
+  }
+
+  async listTimetableHistory(
+    schoolId: string,
+    classId: string,
+    limit = 25
+  ): Promise<TimetableHistoryEntryDTO[]> {
+    const safeLimit = Math.min(Math.max(1, limit), MAX_PAGE_SIZE);
+    return this.store.timetableHistory
+      .filter((h) => h.schoolId === schoolId && h.classId === classId)
+      .sort((a, b) => b.version - a.version)
+      .slice(0, safeLimit)
+      .map((h) => structuredClone(h));
+  }
+
+  async listCalendarEvents(params: {
+    schoolId: string;
+    academicYearId?: string;
+    status?: CalendarEventStatus;
+    eventType?: CalendarEventType;
+  }): Promise<CalendarEventDTO[]> {
+    return Array.from(this.store.calendarEvents.values())
+      .filter((ev) => {
+        if (ev.schoolId !== params.schoolId) return false;
+        if (params.academicYearId && ev.academicYearId !== params.academicYearId) return false;
+        if (params.status && ev.status !== params.status) return false;
+        if (params.eventType && ev.eventType !== params.eventType) return false;
+        return true;
+      })
+      .sort((a, b) => a.startDateIso.localeCompare(b.startDateIso))
+      .map((ev) => structuredClone(ev));
+  }
+
+  async getCalendarEvent(schoolId: string, eventId: string): Promise<CalendarEventDTO | null> {
+    const found = this.store.calendarEvents.get(`${schoolId}:${eventId}`);
+    return found ? structuredClone(found) : null;
+  }
+
+  async saveCalendarEventAtomic(
+    event: CalendarEventDTO,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<CalendarEventDTO>> {
+    this.store.calendarEvents.set(`${event.schoolId}:${event.id}`, structuredClone(event));
+    await this.appendAuditLog(audit);
+    return { ok: true, value: structuredClone(event) };
+  }
+
+  async deleteCalendarEventAtomic(
+    schoolId: string,
+    eventId: string,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<{ deleted: true }>> {
+    const key = `${schoolId}:${eventId}`;
+    if (!this.store.calendarEvents.has(key)) {
+      return {
+        ok: false,
+        code: 'EVENT_NOT_FOUND',
+        statusCode: 404,
+        message: 'Calendar event was not found.',
+      };
+    }
+    this.store.calendarEvents.delete(key);
+    await this.appendAuditLog(audit);
+    return { ok: true, value: { deleted: true } };
+  }
+
+  async listApprovedParentsForClasses(
+    schoolId: string,
+    classIds: string[]
+  ): Promise<Array<{ parentUid: string; studentIds: string[] }>> {
+    const classSet = new Set(classIds);
+    const activeStudentIds = new Set<string>();
+    for (const stu of this.store.students.values()) {
+      if (stu.schoolId !== schoolId) continue;
+      if ((stu.enrollmentStatus ?? 'active') !== 'active') continue;
+      if (classSet.size === 0 || classSet.has(stu.classId)) {
+        activeStudentIds.add(stu.studentId);
+      }
+    }
+
+    const byParent = new Map<string, Set<string>>();
+    for (const link of this.store.parentChildLinks.values()) {
+      if (link.schoolId !== schoolId) continue;
+      if (link.verificationStatus !== 'school_approved') continue;
+      if (!activeStudentIds.has(link.studentId)) continue;
+      const parent = this.store.users.get(link.parentUid);
+      if (!parent || parent.schoolId !== schoolId || parent.role !== 'parent' || !parent.isActive) {
+        continue;
+      }
+      if (!byParent.has(link.parentUid)) {
+        byParent.set(link.parentUid, new Set());
+      }
+      byParent.get(link.parentUid)!.add(link.studentId);
+    }
+
+    return Array.from(byParent.entries()).map(([parentUid, studentSet]) => ({
+      parentUid,
+      studentIds: Array.from(studentSet),
+    }));
+  }
+
+  async getNotificationPreferences(
+    schoolId: string,
+    uid: string
+  ): Promise<NotificationPreferences | null> {
+    const found = this.store.notificationPreferences.get(`${schoolId}:${uid}`);
+    return found ? structuredClone(found) : null;
+  }
+
+  async saveNotificationPreferences(
+    schoolId: string,
+    uid: string,
+    prefs: NotificationPreferences
+  ): Promise<NotificationPreferences> {
+    this.store.notificationPreferences.set(`${schoolId}:${uid}`, structuredClone(prefs));
+    return structuredClone(prefs);
+  }
+
+  async createNotificationsDeduplicated(
+    notifications: PersistedNotificationDTO[]
+  ): Promise<{ createdCount: number; skippedDuplicates: number }> {
+    let createdCount = 0;
+    let skippedDuplicates = 0;
+    for (const notif of notifications) {
+      const key = `${notif.schoolId}:${notif.id}`;
+      if (this.store.notifications.has(key)) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      this.store.notifications.set(key, structuredClone(notif));
+      createdCount += 1;
+    }
+    return { createdCount, skippedDuplicates };
+  }
+
+  async listNotificationsForUser(
+    schoolId: string,
+    recipientUid: string,
+    limit = 50
+  ): Promise<PersistedNotificationDTO[]> {
+    const safeLimit = Math.min(Math.max(1, limit), MAX_PAGE_SIZE);
+    return Array.from(this.store.notifications.values())
+      .filter((n) => n.schoolId === schoolId && n.recipientUid === recipientUid)
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+      .slice(0, safeLimit)
+      .map((n) => structuredClone(n));
+  }
+
+  async markNotificationRead(
+    schoolId: string,
+    recipientUid: string,
+    notificationId: string,
+    readAtIso: string
+  ): Promise<PersistedNotificationDTO | null> {
+    const key = `${schoolId}:${notificationId}`;
+    const existing = this.store.notifications.get(key);
+    if (!existing || existing.recipientUid !== recipientUid) return null;
+    const updated: PersistedNotificationDTO = {
+      ...existing,
+      isRead: true,
+      readAt: existing.readAt ?? readAtIso,
+    };
+    this.store.notifications.set(key, updated);
+    return structuredClone(updated);
   }
 }

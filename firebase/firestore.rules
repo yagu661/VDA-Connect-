@@ -324,6 +324,40 @@ service cloud.firestore {
         allow create, delete: if false; // Server-side dispatch only
       }
 
+      // Phase 3A — Bell schedule, timetables, revision history, academic calendar & notification preferences.
+      // All mutations execute strictly via authenticated, conflict-checked server Admin SDK routes.
+      match /scheduleConfigs/{yearId} {
+        allow read: if belongsToSchool(schoolId);
+        allow write: if false;
+      }
+
+      // Direct client timetable reads restricted to admins & assigned teachers;
+      // parents read linked children's published timetables strictly via server-verified API.
+      match /timetables/{classId} {
+        allow read: if isAdmin(schoolId) || isTeacherAssignedToClass(schoolId, classId);
+        allow write: if false;
+      }
+
+      match /timetableHistory/{eventId} {
+        allow read: if isAdmin(schoolId);
+        allow write: if false;
+      }
+
+      // Published school-wide calendar events are readable by school members; drafts are admin-only.
+      // Class-targeted events are delivered via server-verified API after checking links/assignments.
+      match /calendarEvents/{eventId} {
+        allow read: if belongsToSchool(schoolId) && (
+          isAdmin(schoolId)
+          || (resource.data.status == 'published' && resource.data.isAllClasses == true)
+        );
+        allow write: if false;
+      }
+
+      match /notificationPreferences/{userId} {
+        allow read: if belongsToSchool(schoolId) && (request.auth.uid == userId || isAdmin(schoolId));
+        allow write: if false;
+      }
+
       // Immutable audit log
       match /auditLogs/{logId} {
         allow read: if isAdmin(schoolId) || isAccountant(schoolId);

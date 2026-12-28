@@ -160,5 +160,54 @@ describe('Draft Firebase security rules & index consistency audit', () => {
         ['sectionName', 'ASCENDING'],
       ])
     ).toBe(true);
+
+    // Phase 3A composite indexes
+    expect(
+      hasIndex('timetables', [
+        ['academicYearId', 'ASCENDING'],
+        ['status', 'ASCENDING'],
+        ['classDisplayName', 'ASCENDING'],
+      ])
+    ).toBe(true);
+    expect(
+      hasIndex('timetableHistory', [
+        ['classId', 'ASCENDING'],
+        ['version', 'DESCENDING'],
+      ])
+    ).toBe(true);
+    expect(
+      hasIndex('calendarEvents', [
+        ['academicYearId', 'ASCENDING'],
+        ['status', 'ASCENDING'],
+        ['startDateIso', 'ASCENDING'],
+      ])
+    ).toBe(true);
+    expect(
+      hasIndex('calendarEvents', [
+        ['status', 'ASCENDING'],
+        ['startDateIso', 'ASCENDING'],
+      ])
+    ).toBe(true);
+  });
+
+  it('keeps Phase 3A scheduleConfigs, timetables, timetableHistory, calendarEvents, and notificationPreferences server-write-only', () => {
+    for (const collection of [
+      'scheduleConfigs',
+      'timetables',
+      'timetableHistory',
+      'calendarEvents',
+      'notificationPreferences',
+    ]) {
+      const re = new RegExp(`match \\/${collection}\\/\\{[^}]+\\} \\{[\\s\\S]*?\\}`);
+      const match = firestoreRules.match(re);
+      expect(match).not.toBeNull();
+      expect(match![0]).toContain('allow write: if false;');
+    }
+
+    const timetableBlock = firestoreRules.match(/match \/timetables\/\{classId\} \{[\s\S]*?\}/);
+    expect(timetableBlock![0]).toContain('isAdmin(schoolId) || isTeacherAssignedToClass(schoolId, classId)');
+
+    const historyBlock = firestoreRules.match(/match \/timetableHistory\/\{eventId\} \{[\s\S]*?\}/);
+    expect(historyBlock![0]).toContain('allow read: if isAdmin(schoolId);');
   });
 });
