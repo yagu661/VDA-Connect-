@@ -64,5 +64,11 @@ service firebase.storage {
         && isAllowedBrandingImageType();
       allow delete: if isAdmin(schoolId);
     }
+
+    // Phase 3B — Homework attachments are strictly server-mediated (class/subject/draft checks
+    // and magic-byte validation happen server-side; direct client Storage access is denied).
+    match /schools/{schoolId}/homework-attachments/{homeworkId}/{fileName} {
+      allow read, write: if false;
+    }
   }
 }

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   BookOpen,
   ChevronRight,
+  ClipboardList,
   GraduationCap,
   RefreshCw,
   ShieldCheck,
@@ -16,12 +17,14 @@ import type {
   TeacherWorkspaceProfileDTO,
 } from '@packages/types';
 import { authApi } from './authApi';
+import { TeacherHomeworkTab } from './TeacherHomeworkTab';
 
 interface TeacherWorkspacePanelProps {
   accessToken: string;
 }
 
 export function TeacherWorkspacePanel({ accessToken }: TeacherWorkspacePanelProps) {
+  const [workspaceTab, setWorkspaceTab] = useState<'roster' | 'homework'>('roster');
   const [profile, setProfile] = useState<TeacherWorkspaceProfileDTO | null>(null);
   const [assignments, setAssignments] = useState<TeacherWorkspaceAssignmentDTO[]>([]);
   const [selectedClassId, setSelectedClassId] = useState<string | null>(null);
@@ -159,7 +162,7 @@ export function TeacherWorkspacePanel({ accessToken }: TeacherWorkspacePanelProp
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-xs font-medium text-primary">
             <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Read-only assigned class workspace</span>
+            <span>Assigned class workspace</span>
           </div>
           <h2 className="font-display text-lg font-semibold text-ink">
             {profile ? `Welcome, ${profile.displayName}` : 'Teacher Workspace'}
@@ -200,6 +203,45 @@ export function TeacherWorkspacePanel({ accessToken }: TeacherWorkspacePanelProp
           </p>
         </div>
       ) : (
+        <div className="space-y-4">
+          <div
+            role="tablist"
+            aria-label="Teacher workspace sections"
+            className="inline-flex flex-wrap items-center p-1 rounded-xl bg-surface-subtle gap-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={workspaceTab === 'roster'}
+              onClick={() => setWorkspaceTab('roster')}
+              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium cursor-pointer transition-colors min-h-[36px] ${
+                workspaceTab === 'roster'
+                  ? 'bg-surface text-ink shadow-sm'
+                  : 'text-ink-secondary hover:text-ink'
+              }`}
+            >
+              <Users className="h-3.5 w-3.5" aria-hidden="true" />
+              Class Roster
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={workspaceTab === 'homework'}
+              onClick={() => setWorkspaceTab('homework')}
+              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium cursor-pointer transition-colors min-h-[36px] ${
+                workspaceTab === 'homework'
+                  ? 'bg-surface text-ink shadow-sm'
+                  : 'text-ink-secondary hover:text-ink'
+              }`}
+            >
+              <ClipboardList className="h-3.5 w-3.5" aria-hidden="true" />
+              Homework & Assignments
+            </button>
+          </div>
+
+          {workspaceTab === 'homework' ? (
+            <TeacherHomeworkTab accessToken={accessToken} assignments={assignments} />
+          ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           {/* Assigned Class Selector */}
           <div className="lg:col-span-4 space-y-2.5" aria-label="Your assigned classes">
@@ -370,6 +412,8 @@ export function TeacherWorkspacePanel({ accessToken }: TeacherWorkspacePanelProp
               </div>
             ) : null}
           </div>
+        </div>
+          )}
         </div>
       )}
     </div>

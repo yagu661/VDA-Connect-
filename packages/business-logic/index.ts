@@ -1,6 +1,8 @@
 import type {
   DayOfWeek,
   ExamSchedule,
+  HomeworkDueState,
+  HomeworkStatus,
   NotificationCategory,
   NotificationPreferences,
   ParentChildLink,
@@ -40,7 +42,10 @@ export type PermissionAction =
   | 'publish_timetables'
   | 'manage_calendar_events'
   | 'view_child_timetable'
-  | 'view_school_calendar';
+  | 'view_school_calendar'
+  | 'manage_own_homework'
+  | 'manage_all_homework'
+  | 'view_child_homework';
 
 export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[]> = {
   super_admin: [
@@ -54,6 +59,7 @@ export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[
     'publish_timetables',
     'manage_calendar_events',
     'view_school_calendar',
+    'manage_all_homework',
     'manage_fees',
     'view_audit_logs',
   ],
@@ -67,6 +73,7 @@ export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[
     'publish_timetables',
     'manage_calendar_events',
     'view_school_calendar',
+    'manage_all_homework',
     'manage_fees',
     'view_audit_logs',
   ],
@@ -76,11 +83,13 @@ export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[
     'view_school_calendar',
     'take_class_attendance',
     'publish_homework',
+    'manage_own_homework',
     'enter_marks',
   ],
   parent: [
     'view_child_dashboard',
     'view_child_timetable',
+    'view_child_homework',
     'view_school_calendar',
     'reset_linked_student_password',
   ],
@@ -725,6 +734,13 @@ export function evaluateNotificationDispatch(params: {
       reason: 'Parent disabled timetable change notifications.',
     };
   }
+  if (params.category === 'homework' && prefs.homeworkRemindersEnabled === false) {
+    return {
+      shouldCreate: false,
+      suppressedByQuietHours: false,
+      reason: 'Parent disabled homework reminder notifications.',
+    };
+  }
   if (
     (params.category === 'event' || params.category === 'exam_countdown') &&
     (params.category === 'event'
@@ -744,3 +760,158 @@ export function evaluateNotificationDispatch(params: {
     suppressedByQuietHours: suppressed,
   };
 }
+
+/**
+ * Phase 3B — Homework Attachment Security & Due-State Pure Helpers
+ */
+
+export const MAX_HOMEWORK_ATTACHMENT_BYTES = 5 * 1024 * 1024; // 5 MB
+
+export const ALLOWED_HOMEWORK_ATTACHMENT_MIMES: readonly string[] = [
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'text/plain',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+];
+
+const MIME_EXTENSIONS: Record<string, readonly string[]> = {
+  'application/pdf': ['.pdf'],
+  'image/png': ['.png'],
+  'image/jpeg': ['.jpg', '.jpeg'],
+  'image/webp': ['.webp'],
+  'text/plain': ['.txt'],
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
+};
+
+/** Strips path traversal, control chars, and unsafe characters from uploaded filenames. */
+export function sanitizeAttachmentFileName(rawName: string): string {
+  const withoutControls = rawName.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  const baseName = withoutControls.split(/[\\/]/).pop() || 'attachment';
+  const cleaned = baseName
+    .replace(/[^A-Za-z0-9._\-\s()]/g, '_')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^\.+/, '')
+    .trim();
+  return (cleaned || 'attachment').slice(0, 120);
+}
+
+/**
+ * Verifies uploaded bytes match the declared safe MIME type using magic bytes
+ * (blocking SVG, HTML, scripts, executables, and spoofed content types).
+ */
+export function validateHomeworkAttachment(params: {
+  fileName: string;
+  mimeType: string;
+  bytes: Uint8Array;
+}): { valid: boolean; sanitizedFileName: string; reason?: string } {
+  const sanitizedFileName = sanitizeAttachmentFileName(params.fileName);
+  const mime = params.mimeType.trim().toLowerCase();
+
+  if (!ALLOWED_HOMEWORK_ATTACHMENT_MIMES.includes(mime)) {
+    return {
+      valid: false,
+      sanitizedFileName,
+      reason: 'Only PDF, PNG, JPEG, WebP, DOCX, and plain-text (.txt) attachments are allowed.',
+    };
+  }
+
+  if (/\.(svg|html|htm|js|mjs|cjs|exe|bat|cmd|sh|php|jsp|xml)(\.[a-z0-9]+)?$/i.test(sanitizedFileName)) {
+    return {
+      valid: false,
+      sanitizedFileName,
+      reason: 'Active or executable file extensions are not permitted.',
+    };
+  }
+
+  const allowedExts = MIME_EXTENSIONS[mime] ?? [];
+  const lowerName = sanitizedFileName.toLowerCase();
+  if (!allowedExts.some((ext) => lowerName.endsWith(ext))) {
+    return {
+      valid: false,
+      sanitizedFileName,
+      reason: `File extension does not match declared file type (${mime}).`,
+    };
+  }
+
+  if (params.bytes.byteLength === 0) {
+    return { valid: false, sanitizedFileName, reason: 'Attachment file is empty.' };
+  }
+  if (params.bytes.byteLength > MAX_HOMEWORK_ATTACHMENT_BYTES) {
+    return {
+      valid: false,
+      sanitizedFileName,
+      reason: 'Attachment exceeds the 5 MB limit.',
+    };
+  }
+
+  const b = params.bytes;
+  if (mime === 'application/pdf') {
+    const isPdf = b.length >= 5 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46 && b[4] === 0x2d; // %PDF-
+    return isPdf
+      ? { valid: true, sanitizedFileName }
+      : { valid: false, sanitizedFileName, reason: 'File content does not match a valid PDF header.' };
+  }
+  if (mime === 'image/png') {
+    const isPng =
+      b.length >= 8 &&
+      b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 &&
+      b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a;
+    return isPng
+      ? { valid: true, sanitizedFileName }
+      : { valid: false, sanitizedFileName, reason: 'File content does not match a valid PNG signature.' };
+  }
+  if (mime === 'image/jpeg') {
+    const isJpeg = b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+    return isJpeg
+      ? { valid: true, sanitizedFileName }
+      : { valid: false, sanitizedFileName, reason: 'File content does not match a valid JPEG signature.' };
+  }
+  if (mime === 'image/webp') {
+    const isWebp =
+      b.length >= 12 &&
+      b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+      b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50;
+    return isWebp
+      ? { valid: true, sanitizedFileName }
+      : { valid: false, sanitizedFileName, reason: 'File content does not match a valid WebP signature.' };
+  }
+  if (mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+    const isZip = b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04;
+    return isZip
+      ? { valid: true, sanitizedFileName }
+      : { valid: false, sanitizedFileName, reason: 'File content does not match a valid DOCX archive.' };
+  }
+  // text/plain: reject binary NUL bytes
+  const sampleLen = Math.min(b.length, 4096);
+  for (let i = 0; i < sampleLen; i += 1) {
+    if (b[i] === 0x00) {
+      return { valid: false, sanitizedFileName, reason: 'Plain-text attachment contains invalid binary bytes.' };
+    }
+  }
+  return { valid: true, sanitizedFileName };
+}
+
+/** Computes a clear parent/teacher due-state badge label from dueDateIso and todayIso. */
+export function evaluateHomeworkDueState(
+  dueDateIso: string,
+  todayIso: string,
+  status: HomeworkStatus
+): HomeworkDueState {
+  if (status === 'closed' || status === 'archived') {
+    return 'closed';
+  }
+  if (!isValidIsoCalendarDate(dueDateIso) || !isValidIsoCalendarDate(todayIso)) {
+    return 'upcoming';
+  }
+  const diffDays = Math.round(
+    (Date.parse(`${dueDateIso}T00:00:00Z`) - Date.parse(`${todayIso}T00:00:00Z`)) /
+      (1000 * 60 * 60 * 24)
+  );
+  if (diffDays < 0) return 'overdue';
+  if (diffDays === 0) return 'due_today';
+  if (diffDays <= 2) return 'due_soon';
+  return 'upcoming';
+}
+

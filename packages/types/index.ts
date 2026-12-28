@@ -247,7 +247,8 @@ export interface AuditLogEntry {
     | 'student_lifecycle'
     | 'teacher_assignment'
     | 'timetable'
-    | 'calendar_event';
+    | 'calendar_event'
+    | 'homework';
   timestampLabel: string;
   summary: string;
 }
@@ -886,7 +887,7 @@ export interface PersistedNotificationDTO {
   category: NotificationCategory;
   title: string;
   body: string;
-  entityType: 'timetable' | 'calendar_event' | 'system';
+  entityType: 'timetable' | 'calendar_event' | 'homework' | 'system';
   entityId: string;
   dedupeKey: string;
   relatedStudentId?: string;
@@ -915,3 +916,108 @@ export interface ParentChildTimetableResponse {
   timetable: TimetableDTO | null;
   selectedDay?: DayOfWeek;
 }
+
+/** Phase 3B — Homework & Assignments Types */
+
+export type HomeworkStatus = 'draft' | 'published' | 'closed' | 'archived';
+
+export type HomeworkTrackingStatus = 'pending' | 'in_progress' | 'completed';
+
+export type HomeworkDueState = 'overdue' | 'due_today' | 'due_soon' | 'upcoming' | 'closed';
+
+export type HomeworkHistoryAction =
+  | 'created_draft'
+  | 'updated'
+  | 'published'
+  | 'closed'
+  | 'archived'
+  | 'attachment_added'
+  | 'attachment_removed';
+
+export interface HomeworkAttachmentDTO {
+  id: string;
+  homeworkId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  uploadedByUid: string;
+  uploadedByName: string;
+  uploadedAtIso: string;
+  downloadPath: string;
+}
+
+export interface HomeworkDTO {
+  id: string;
+  schoolId: string;
+  academicYearId: string;
+  academicYearLabel: string;
+  classId: string;
+  classDisplayName: string;
+  gradeName: string;
+  sectionName: string;
+  subjectId: string;
+  subjectName: string;
+  teacherUid: string;
+  teacherName: string;
+  title: string;
+  instructions: string;
+  dueDateIso: string; // YYYY-MM-DD
+  dueTime?: string;   // HH:MM
+  status: HomeworkStatus;
+  version: number;
+  attachments: HomeworkAttachmentDTO[];
+  publishedAtIso?: string;
+  publishedByUid?: string;
+  publishedByName?: string;
+  closedAtIso?: string;
+  archivedAtIso?: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+  updatedByUid?: string;
+  updatedByName?: string;
+}
+
+export interface HomeworkHistoryEntryDTO {
+  id: string;
+  schoolId: string;
+  homeworkId: string;
+  classId: string;
+  version: number;
+  action: HomeworkHistoryAction;
+  summary: string;
+  snapshotTitle: string;
+  snapshotDueDateIso: string;
+  snapshotStatus: HomeworkStatus;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+  createdAtIso: string;
+}
+
+export interface ParentHomeworkTrackingDTO {
+  homeworkId: string;
+  studentId: string;
+  status: HomeworkTrackingStatus;
+  parentNote?: string;
+  updatedAtIso: string;
+  updatedByUid: string;
+}
+
+export interface HomeworkFeedItemDTO {
+  homework: HomeworkDTO;
+  studentId: string;
+  studentName: string;
+  classDisplayName: string;
+  tracking: ParentHomeworkTrackingDTO | null;
+  dueState: HomeworkDueState;
+}
+
+export interface HomeworkReminderRunResult {
+  evaluatedHomeworkCount: number;
+  createdCount: number;
+  skippedDuplicates: number;
+  skippedByPreference: number;
+  skippedCompleted: number;
+}
+

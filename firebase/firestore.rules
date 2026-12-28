@@ -209,17 +209,30 @@ service cloud.firestore {
         allow write: if false;
       }
 
-      // Homework: readable inside school; create/update restricted to assigned class teacher or admin
+      // Phase 3B — Homework & assignments: server-write-only so class, section, subject,
+      // attachment validation, and revision history are strictly enforced server-side.
+      // Direct client reads restricted to admins & assigned teachers; parents use server API.
       match /homework/{homeworkId} {
-        allow read: if belongsToSchool(schoolId) && (
-          isAdmin(schoolId)
-          || isTeacherAssignedToClass(schoolId, resource.data.classId)
-          || authRole() == 'student'
-          || authRole() == 'parent'
-        );
-        allow create, update: if (isAdmin(schoolId) || isTeacherAssignedToClass(schoolId, request.resource.data.classId))
-          && hasMatchingSchoolId(schoolId);
-        allow delete: if false;
+        allow read: if isAdmin(schoolId) || isTeacherAssignedToClass(schoolId, resource.data.classId);
+        allow write: if false;
+      }
+
+      match /homeworkHistory/{eventId} {
+        allow read: if isAdmin(schoolId);
+        allow write: if false;
+      }
+
+      match /homeworkTracking/{trackingId} {
+        allow read: if isAdmin(schoolId) || isApprovedParentOf(schoolId, resource.data.studentId);
+        allow write: if false;
+      }
+
+      match /homeworkAttachmentBlobs/{attachmentId} {
+        allow read, write: if false;
+
+        match /chunks/{chunkIndex} {
+          allow read, write: if false;
+        }
       }
 
       // Exam schedules (countdown notifications require isAdminVerified == true)

@@ -8,6 +8,13 @@ import type {
   CalendarEventType,
   ClassSectionDTO,
   DayOfWeek,
+  HomeworkAttachmentDTO,
+  HomeworkDTO,
+  HomeworkFeedItemDTO,
+  HomeworkHistoryEntryDTO,
+  HomeworkReminderRunResult,
+  HomeworkStatus,
+  HomeworkTrackingStatus,
   NotificationPreferences,
   OneTimeStudentCredential,
   OtpVerifyResponse,
@@ -15,6 +22,7 @@ import type {
   ParentChildTimetableResponse,
   ParentDetailDTO,
   ParentDirectoryItemDTO,
+  ParentHomeworkTrackingDTO,
   ParentRegistrationCompleteResponse,
   ParentRegistrationInitResponse,
   PeriodSlotDTO,
@@ -975,4 +983,214 @@ export const authApi = {
       token,
       body,
     }),
+
+  // Phase 3B: Teacher homework & assignments (assigned class & subject scoped)
+  listTeacherHomework: (
+    token: string,
+    params: { classId?: string; status?: HomeworkStatus; limit?: number } = {}
+  ) =>
+    apiRequest<{ homework: HomeworkDTO[] }>(
+      `/api/teacher/homework${buildQuery(params)}`,
+      { token }
+    ),
+
+  createTeacherHomework: (
+    token: string,
+    body: {
+      classId: string;
+      subjectId: string;
+      title: string;
+      instructions: string;
+      dueDateIso: string;
+      dueTime?: string;
+      publishImmediately?: boolean;
+      notifyParents?: boolean;
+    }
+  ) =>
+    apiRequest<{
+      homework: HomeworkDTO;
+      notifications: { createdCount: number; skippedDuplicates: number; skippedByPreference: number };
+    }>('/api/teacher/homework', { method: 'POST', token, body }),
+
+  updateTeacherHomework: (
+    token: string,
+    homeworkId: string,
+    body: {
+      subjectId?: string;
+      title?: string;
+      instructions?: string;
+      dueDateIso?: string;
+      dueTime?: string | null;
+    }
+  ) =>
+    apiRequest<{ homework: HomeworkDTO }>(
+      `/api/teacher/homework/${encodeURIComponent(homeworkId)}`,
+      { method: 'PATCH', token, body }
+    ),
+
+  publishTeacherHomework: (
+    token: string,
+    homeworkId: string,
+    body: { notifyParents?: boolean; summary?: string } = {}
+  ) =>
+    apiRequest<{
+      homework: HomeworkDTO;
+      notifications: { createdCount: number; skippedDuplicates: number; skippedByPreference: number };
+    }>(`/api/teacher/homework/${encodeURIComponent(homeworkId)}/publish`, {
+      method: 'POST',
+      token,
+      body,
+    }),
+
+  closeTeacherHomework: (token: string, homeworkId: string) =>
+    apiRequest<{ homework: HomeworkDTO }>(
+      `/api/teacher/homework/${encodeURIComponent(homeworkId)}/close`,
+      { method: 'POST', token }
+    ),
+
+  listTeacherHomeworkHistory: (token: string, homeworkId: string, limit = 50) =>
+    apiRequest<{ history: HomeworkHistoryEntryDTO[] }>(
+      `/api/teacher/homework/${encodeURIComponent(homeworkId)}/history${buildQuery({ limit })}`,
+      { token }
+    ),
+
+  // Phase 3B: Admin homework oversight, history, archiving & reminders
+  listAdminHomework: (
+    token: string,
+    params: {
+      schoolId?: string;
+      classId?: string;
+      subjectId?: string;
+      teacherUid?: string;
+      status?: HomeworkStatus;
+      limit?: number;
+    } = {}
+  ) =>
+    apiRequest<{ homework: HomeworkDTO[] }>(
+      `/api/admin/homework${buildQuery(params)}`,
+      { token }
+    ),
+
+  publishAdminHomework: (
+    token: string,
+    homeworkId: string,
+    schoolId: string,
+    body: { notifyParents?: boolean; summary?: string } = {}
+  ) =>
+    apiRequest<{
+      homework: HomeworkDTO;
+      notifications: { createdCount: number; skippedDuplicates: number; skippedByPreference: number };
+    }>(
+      `/api/admin/homework/${encodeURIComponent(homeworkId)}/publish${buildQuery({ schoolId })}`,
+      { method: 'POST', token, body }
+    ),
+
+  archiveAdminHomework: (token: string, homeworkId: string, schoolId: string) =>
+    apiRequest<{ homework: HomeworkDTO }>(
+      `/api/admin/homework/${encodeURIComponent(homeworkId)}/archive${buildQuery({ schoolId })}`,
+      { method: 'POST', token }
+    ),
+
+  listAdminHomeworkHistory: (
+    token: string,
+    homeworkId: string,
+    params: { schoolId?: string; limit?: number } = {}
+  ) =>
+    apiRequest<{ history: HomeworkHistoryEntryDTO[] }>(
+      `/api/admin/homework/${encodeURIComponent(homeworkId)}/history${buildQuery(params)}`,
+      { token }
+    ),
+
+  sendHomeworkReminders: (
+    token: string,
+    schoolId: string,
+    body: { daysAhead?: number } = {}
+  ) =>
+    apiRequest<HomeworkReminderRunResult>(
+      `/api/admin/homework/send-reminders${buildQuery({ schoolId })}`,
+      { method: 'POST', token, body }
+    ),
+
+  // Phase 3B: Secure server-mediated homework attachments
+  uploadHomeworkAttachment: (
+    token: string,
+    homeworkId: string,
+    body: { fileName: string; mimeType: string; contentBase64: string },
+    schoolId?: string
+  ) =>
+    apiRequest<{ attachment: HomeworkAttachmentDTO; homework: HomeworkDTO }>(
+      `/api/homework/${encodeURIComponent(homeworkId)}/attachments${buildQuery({ schoolId })}`,
+      { method: 'POST', token, body }
+    ),
+
+  deleteHomeworkAttachment: (
+    token: string,
+    homeworkId: string,
+    attachmentId: string,
+    schoolId?: string
+  ) =>
+    apiRequest<{ homework: HomeworkDTO }>(
+      `/api/homework/${encodeURIComponent(homeworkId)}/attachments/${encodeURIComponent(attachmentId)}${buildQuery({ schoolId })}`,
+      { method: 'DELETE', token }
+    ),
+
+  /** Fetches attachment via Authorization Bearer header (never query string token) and triggers download. */
+  downloadHomeworkAttachment: async (
+    token: string,
+    attachment: Pick<HomeworkAttachmentDTO, 'downloadPath' | 'fileName'>
+  ): Promise<void> => {
+    const res = await fetch(attachment.downloadPath, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Requested-With': 'VDA-Connect',
+      },
+      credentials: 'same-origin',
+    });
+    if (!res.ok) {
+      let message = 'Unable to download attachment right now.';
+      let code = 'DOWNLOAD_FAILED';
+      try {
+        const errObj = (await res.json()) as Record<string, unknown>;
+        if (typeof errObj.error === 'string') message = errObj.error;
+        if (typeof errObj.code === 'string') code = errObj.code;
+      } catch {
+        // non-JSON error body
+      }
+      throw new ApiClientError(res.status, code, message);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = attachment.fileName;
+      a.rel = 'noopener';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  },
+
+  // Phase 3B: Parent multi-child homework feed & tracking
+  listParentHomework: (
+    token: string,
+    params: { studentId?: string; status?: HomeworkTrackingStatus; limit?: number } = {}
+  ) =>
+    apiRequest<{ feed: HomeworkFeedItemDTO[] }>(
+      `/api/parent/homework${buildQuery(params)}`,
+      { token }
+    ),
+
+  updateParentHomeworkTracking: (
+    token: string,
+    homeworkId: string,
+    body: { studentId: string; status: HomeworkTrackingStatus; parentNote?: string }
+  ) =>
+    apiRequest<{ tracking: ParentHomeworkTrackingDTO }>(
+      `/api/parent/homework/${encodeURIComponent(homeworkId)}/tracking`,
+      { method: 'PUT', token, body }
+    ),
 };

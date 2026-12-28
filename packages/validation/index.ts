@@ -757,3 +757,58 @@ export const notificationPreferencesUpdateSchema = z
   .refine((d) => Object.keys(d).length > 0, {
     message: 'Provide at least one notification preference to update.',
   });
+
+/** Phase 3B — Homework & Assignments Validation Schemas */
+
+export const homeworkStatusSchema = z.enum(['draft', 'published', 'closed', 'archived']);
+
+export const homeworkTrackingStatusSchema = z.enum(['pending', 'in_progress', 'completed']);
+
+export const homeworkCreateSchema = z.object({
+  classId: z.string().trim().min(2, 'Select a class.').max(80),
+  subjectId: z.string().trim().min(2, 'Select a subject.').max(80),
+  title: z.string().trim().min(3, 'Homework title must be at least 3 characters.').max(140),
+  instructions: z
+    .string()
+    .trim()
+    .min(5, 'Add clear instructions (at least 5 characters).')
+    .max(3000),
+  dueDateIso: isoCalendarDateSchema,
+  dueTime: timeHHMMSchema.optional(),
+  publishImmediately: z.boolean().default(false),
+  notifyParents: z.boolean().default(true),
+});
+
+export const homeworkUpdateSchema = z
+  .object({
+    subjectId: z.string().trim().min(2).max(80).optional(),
+    title: z.string().trim().min(3).max(140).optional(),
+    instructions: z.string().trim().min(5).max(3000).optional(),
+    dueDateIso: isoCalendarDateSchema.optional(),
+    dueTime: timeHHMMSchema.nullable().optional(),
+  })
+  .refine((d) => Object.keys(d).length > 0, {
+    message: 'Provide at least one homework field to update.',
+  });
+
+export const homeworkPublishSchema = z.object({
+  notifyParents: z.boolean().default(true),
+  summary: z.string().trim().max(240).optional(),
+});
+
+export const homeworkAttachmentUploadSchema = z.object({
+  fileName: z.string().trim().min(1, 'File name is required.').max(180),
+  mimeType: z.string().trim().min(3, 'File type is required.').max(120),
+  contentBase64: z.string().min(1, 'File content is empty.').max(7_000_000, 'File exceeds 5 MB upload limit.'),
+});
+
+export const homeworkTrackingUpdateSchema = z.object({
+  studentId: z.string().trim().min(2, 'Student ID is required.').max(100),
+  status: homeworkTrackingStatusSchema,
+  parentNote: z.string().trim().max(300).optional(),
+});
+
+export const homeworkReminderRunSchema = z.object({
+  daysAhead: z.coerce.number().int().min(0).max(7).default(1),
+});
+

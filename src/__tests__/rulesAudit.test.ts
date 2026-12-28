@@ -210,4 +210,83 @@ describe('Draft Firebase security rules & index consistency audit', () => {
     const historyBlock = firestoreRules.match(/match \/timetableHistory\/\{eventId\} \{[\s\S]*?\}/);
     expect(historyBlock![0]).toContain('allow read: if isAdmin(schoolId);');
   });
+
+  it('locks Phase 3B homework, history, tracking, attachment blobs, and Storage attachment path cleanly', () => {
+    const hwBlock = firestoreRules.match(/match \/homework\/\{homeworkId\} \{[\s\S]*?\}/);
+    expect(hwBlock).not.toBeNull();
+    expect(hwBlock![0]).toContain('isAdmin(schoolId) || isTeacherAssignedToClass(schoolId, resource.data.classId)');
+    expect(hwBlock![0]).toContain('allow write: if false;');
+
+    const hwHistoryBlock = firestoreRules.match(/match \/homeworkHistory\/\{eventId\} \{[\s\S]*?\}/);
+    expect(hwHistoryBlock).not.toBeNull();
+    expect(hwHistoryBlock![0]).toContain('allow read: if isAdmin(schoolId);');
+    expect(hwHistoryBlock![0]).toContain('allow write: if false;');
+
+    const trackingBlock = firestoreRules.match(/match \/homeworkTracking\/\{trackingId\} \{[\s\S]*?\}/);
+    expect(trackingBlock).not.toBeNull();
+    expect(trackingBlock![0]).toContain('isApprovedParentOf(schoolId, resource.data.studentId)');
+    expect(trackingBlock![0]).toContain('allow write: if false;');
+
+    const blobBlock = firestoreRules.match(
+      /match \/homeworkAttachmentBlobs\/\{attachmentId\} \{[\s\S]*?\n      \}/
+    );
+    expect(blobBlock).not.toBeNull();
+    expect(blobBlock![0]).toContain('allow read, write: if false;');
+
+    const storageHwBlock = storageRules.match(
+      /match \/schools\/\{schoolId\}\/homework-attachments\/\{homeworkId\}\/\{fileName\} \{[\s\S]*?\}/
+    );
+    expect(storageHwBlock).not.toBeNull();
+    expect(storageHwBlock![0]).toContain('allow read, write: if false;');
+
+    const hasIndex = (
+      collectionGroup: string,
+      fields: Array<[string, 'ASCENDING' | 'DESCENDING']>
+    ) =>
+      firestoreIndexes.indexes.some(
+        (idx) =>
+          idx.collectionGroup === collectionGroup &&
+          idx.fields.length === fields.length &&
+          fields.every(([fp, order], i) => idx.fields[i].fieldPath === fp && idx.fields[i].order === order)
+      );
+
+    expect(
+      hasIndex('homework', [
+        ['classId', 'ASCENDING'],
+        ['status', 'ASCENDING'],
+        ['dueDateIso', 'ASCENDING'],
+      ])
+    ).toBe(true);
+    expect(
+      hasIndex('homework', [
+        ['status', 'ASCENDING'],
+        ['dueDateIso', 'ASCENDING'],
+      ])
+    ).toBe(true);
+    expect(
+      hasIndex('homework', [
+        ['teacherUid', 'ASCENDING'],
+        ['dueDateIso', 'ASCENDING'],
+      ])
+    ).toBe(true);
+    expect(
+      hasIndex('homework', [
+        ['subjectId', 'ASCENDING'],
+        ['status', 'ASCENDING'],
+        ['dueDateIso', 'ASCENDING'],
+      ])
+    ).toBe(true);
+    expect(
+      hasIndex('homeworkHistory', [
+        ['homeworkId', 'ASCENDING'],
+        ['version', 'DESCENDING'],
+      ])
+    ).toBe(true);
+    expect(
+      hasIndex('homeworkTracking', [
+        ['studentId', 'ASCENDING'],
+        ['updatedAtIso', 'DESCENDING'],
+      ])
+    ).toBe(true);
+  });
 });

@@ -4,7 +4,11 @@ import type {
   CalendarEventDTO,
   CalendarEventStatus,
   CalendarEventType,
+  HomeworkDTO,
+  HomeworkHistoryEntryDTO,
+  HomeworkStatus,
   NotificationPreferences,
+  ParentHomeworkTrackingDTO,
   ParentChildLink,
   PersistedNotificationDTO,
   ScheduleConfigDTO,
@@ -801,6 +805,54 @@ export interface AuthRepository {
     notificationId: string,
     readAtIso: string
   ): Promise<PersistedNotificationDTO | null>;
+
+  // Phase 3B — Homework & Assignments, Revision History, Tracking & Secure Attachment Blobs
+  listHomework(params: {
+    schoolId: string;
+    classId?: string;
+    classIds?: string[];
+    subjectId?: string;
+    teacherUid?: string;
+    status?: HomeworkStatus;
+    statuses?: HomeworkStatus[];
+    limit?: number;
+  }): Promise<HomeworkDTO[]>;
+  getHomework(schoolId: string, homeworkId: string): Promise<HomeworkDTO | null>;
+  saveHomeworkAtomic(params: {
+    homework: HomeworkDTO;
+    historyEntry: HomeworkHistoryEntryDTO;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<HomeworkDTO>>;
+  listHomeworkHistory(
+    schoolId: string,
+    homeworkId: string,
+    limit?: number
+  ): Promise<HomeworkHistoryEntryDTO[]>;
+  saveHomeworkAttachmentBlob(params: {
+    schoolId: string;
+    attachmentId: string;
+    homeworkId: string;
+    mimeType: string;
+    bytes: Buffer;
+  }): Promise<void>;
+  getHomeworkAttachmentBlob(
+    schoolId: string,
+    attachmentId: string
+  ): Promise<Buffer | null>;
+  deleteHomeworkAttachmentBlob(schoolId: string, attachmentId: string): Promise<void>;
+  upsertHomeworkTracking(
+    schoolId: string,
+    tracking: ParentHomeworkTrackingDTO
+  ): Promise<ParentHomeworkTrackingDTO>;
+  listHomeworkTrackingForStudent(
+    schoolId: string,
+    studentId: string
+  ): Promise<ParentHomeworkTrackingDTO[]>;
+  getHomeworkTracking(
+    schoolId: string,
+    studentId: string,
+    homeworkId: string
+  ): Promise<ParentHomeworkTrackingDTO | null>;
 
   // Non-production synthetic demo seed helper (idempotent)
   seedSyntheticDemo?(): Promise<void>;

@@ -11,7 +11,11 @@ import type {
   CalendarEventDTO,
   CalendarEventStatus,
   CalendarEventType,
+  HomeworkDTO,
+  HomeworkHistoryEntryDTO,
+  HomeworkStatus,
   NotificationPreferences,
+  ParentHomeworkTrackingDTO,
   PersistedNotificationDTO,
   ScheduleConfigDTO,
   StudentCredentialMeta,
@@ -4670,5 +4674,218 @@ export class FirestoreAuthRepository implements AuthRepository {
       tx.update(ref, { isRead: true, readAt: next.readAt });
       return next;
     });
+  }
+
+  // --- Phase 3B: Homework & Assignments ---
+
+  async listHomework(params: {
+    schoolId: string;
+    classId?: string;
+    classIds?: string[];
+    subjectId?: string;
+    teacherUid?: string;
+    status?: HomeworkStatus;
+    statuses?: HomeworkStatus[];
+    limit?: number;
+  }): Promise<HomeworkDTO[]> {
+    const safeLimit = Math.min(Math.max(1, params.limit ?? 100), MAX_PAGE_SIZE);
+    const col = this.schoolRef(params.schoolId).collection('homework');
+    const results: HomeworkDTO[] = [];
+
+    if (params.classIds && params.classIds.length > 0) {
+      const uniqueClasses = Array.from(new Set(params.classIds));
+      for (let i = 0; i < uniqueClasses.length; i += 30) {
+        const chunk = uniqueClasses.slice(i, i + 30);
+        let q: FirebaseFirestore.Query = col.where('classId', 'in', chunk);
+        if (params.status) q = q.where('status', '==', params.status);
+        else if (params.statuses && params.statuses.length > 0) {
+          q = q.where('status', 'in', params.statuses.slice(0, 10));
+        }
+        const snap = await q.orderBy('dueDateIso', 'asc').limit(safeLimit).get();
+        for (const doc of snap.docs) results.push(doc.data() as HomeworkDTO);
+      }
+    } else {
+      let q: FirebaseFirestore.Query = col;
+      if (params.classId) {
+        q = q.where('classId', '==', params.classId);
+        if (params.status) q = q.where('status', '==', params.status);
+        else if (params.statuses && params.statuses.length > 0) {
+          q = q.where('status', 'in', params.statuses.slice(0, 10));
+        }
+      } else if (params.subjectId) {
+        q = q.where('subjectId', '==', params.subjectId);
+        if (params.status) q = q.where('status', '==', params.status);
+        else if (params.statuses && params.statuses.length > 0) {
+          q = q.where('status', 'in', params.statuses.slice(0, 10));
+        }
+      } else if (params.teacherUid) {
+        q = q.where('teacherUid', '==', params.teacherUid);
+      } else if (params.status) {
+        q = q.where('status', '==', params.status);
+      } else if (params.statuses && params.statuses.length > 0) {
+        q = q.where('status', 'in', params.statuses.slice(0, 10));
+      }
+      const snap = await q.orderBy('dueDateIso', 'asc').limit(safeLimit).get();
+      for (const doc of snap.docs) results.push(doc.data() as HomeworkDTO);
+    }
+
+    return results
+      .filter((hw) => {
+        if (params.subjectId && hw.subjectId !== params.subjectId) return false;
+        if (params.teacherUid && hw.teacherUid !== params.teacherUid) return false;
+        if (params.status && hw.status !== params.status) return false;
+        if (params.statuses && !params.statuses.includes(hw.status)) return false;
+        return true;
+      })
+      .sort((a, b) => a.dueDateIso.localeCompare(b.dueDateIso) || b.updatedAtIso.localeCompare(a.updatedAtIso))
+      .slice(0, safeLimit);
+  }
+
+  async getHomework(schoolId: string, homeworkId: string): Promise<HomeworkDTO | null> {
+    const snap = await this.schoolRef(schoolId).collection('homework').doc(homeworkId).get();
+    return snap.exists ? (snap.data() as HomeworkDTO) : null;
+  }
+
+  async saveHomeworkAtomic(params: {
+    homework: HomeworkDTO;
+    historyEntry: HomeworkHistoryEntryDTO;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<HomeworkDTO>> {
+    const school = this.schoolRef(params.homework.schoolId);
+    const hwRef = school.collection('homework').doc(params.homework.id);
+    const histRef = school.collection('homeworkHistory').doc(params.historyEntry.id);
+    const audRef = this.auditLogRef(params.homework.schoolId, params.audit.id);
+    await this.db.runTransaction(async (tx) => {
+      tx.set(hwRef, stripUndefined({ ...params.homework }));
+      tx.set(histRef, stripUndefined({ ...params.historyEntry }));
+      tx.set(audRef, stripUndefined({ ...params.audit, createdAtMs: params.audit.createdAtMs ?? Date.now() }));
+    });
+    return { ok: true, value: params.homework };
+  }
+
+  async listHomeworkHistory(
+    schoolId: string,
+    homeworkId: string,
+    limit = 50
+  ): Promise<HomeworkHistoryEntryDTO[]> {
+    const safeLimit = Math.min(Math.max(1, limit), MAX_PAGE_SIZE);
+    const snap = await this.schoolRef(schoolId)
+      .collection('homeworkHistory')
+      .where('homeworkId', '==', homeworkId)
+      .orderBy('version', 'desc')
+      .limit(safeLimit)
+      .get();
+    return snap.docs.map((d) => d.data() as HomeworkHistoryEntryDTO);
+  }
+
+  async saveHomeworkAttachmentBlob(params: {
+    schoolId: string;
+    attachmentId: string;
+    homeworkId: string;
+    mimeType: string;
+    bytes: Buffer;
+  }): Promise<void> {
+    // Store verified binary in <= 480 KB base64 chunks (stays well beneath Firestore's 1 MiB doc limit)
+    const CHUNK_BYTES = 360 * 1024;
+    const totalChunks = Math.max(1, Math.ceil(params.bytes.byteLength / CHUNK_BYTES));
+    const metaRef = this.schoolRef(params.schoolId)
+      .collection('homeworkAttachmentBlobs')
+      .doc(params.attachmentId);
+    const batch = this.db.batch();
+    batch.set(metaRef, {
+      attachmentId: params.attachmentId,
+      homeworkId: params.homeworkId,
+      mimeType: params.mimeType,
+      sizeBytes: params.bytes.byteLength,
+      totalChunks,
+    });
+    for (let i = 0; i < totalChunks; i += 1) {
+      const slice = params.bytes.subarray(i * CHUNK_BYTES, (i + 1) * CHUNK_BYTES);
+      batch.set(metaRef.collection('chunks').doc(String(i)), {
+        index: i,
+        dataBase64: slice.toString('base64'),
+      });
+    }
+    await batch.commit();
+  }
+
+  async getHomeworkAttachmentBlob(
+    schoolId: string,
+    attachmentId: string
+  ): Promise<Buffer | null> {
+    const metaRef = this.schoolRef(schoolId)
+      .collection('homeworkAttachmentBlobs')
+      .doc(attachmentId);
+    const metaSnap = await metaRef.get();
+    if (!metaSnap.exists) return null;
+    const chunksSnap = await metaRef.collection('chunks').orderBy('index', 'asc').get();
+    if (chunksSnap.empty) return null;
+    const parts = chunksSnap.docs.map((d) => Buffer.from(String(d.data().dataBase64 || ''), 'base64'));
+    return Buffer.concat(parts);
+  }
+
+  async deleteHomeworkAttachmentBlob(schoolId: string, attachmentId: string): Promise<void> {
+    const metaRef = this.schoolRef(schoolId)
+      .collection('homeworkAttachmentBlobs')
+      .doc(attachmentId);
+    const chunksSnap = await metaRef.collection('chunks').get();
+    const batch = this.db.batch();
+    for (const d of chunksSnap.docs) batch.delete(d.ref);
+    batch.delete(metaRef);
+    await batch.commit();
+  }
+
+  async upsertHomeworkTracking(
+    schoolId: string,
+    tracking: ParentHomeworkTrackingDTO
+  ): Promise<ParentHomeworkTrackingDTO> {
+    const docId = `${tracking.studentId}_${tracking.homeworkId}`;
+    await this.schoolRef(schoolId)
+      .collection('homeworkTracking')
+      .doc(docId)
+      .set(stripUndefined({ ...tracking, schoolId }));
+    return tracking;
+  }
+
+  async listHomeworkTrackingForStudent(
+    schoolId: string,
+    studentId: string
+  ): Promise<ParentHomeworkTrackingDTO[]> {
+    const snap = await this.schoolRef(schoolId)
+      .collection('homeworkTracking')
+      .where('studentId', '==', studentId)
+      .orderBy('updatedAtIso', 'desc')
+      .limit(MAX_PAGE_SIZE)
+      .get();
+    return snap.docs.map((d) => {
+      const data = d.data() as ParentHomeworkTrackingDTO;
+      return {
+        homeworkId: data.homeworkId,
+        studentId: data.studentId,
+        status: data.status,
+        parentNote: data.parentNote,
+        updatedAtIso: data.updatedAtIso,
+        updatedByUid: data.updatedByUid,
+      };
+    });
+  }
+
+  async getHomeworkTracking(
+    schoolId: string,
+    studentId: string,
+    homeworkId: string
+  ): Promise<ParentHomeworkTrackingDTO | null> {
+    const docId = `${studentId}_${homeworkId}`;
+    const snap = await this.schoolRef(schoolId).collection('homeworkTracking').doc(docId).get();
+    if (!snap.exists) return null;
+    const data = snap.data() as ParentHomeworkTrackingDTO;
+    return {
+      homeworkId: data.homeworkId,
+      studentId: data.studentId,
+      status: data.status,
+      parentNote: data.parentNote,
+      updatedAtIso: data.updatedAtIso,
+      updatedByUid: data.updatedByUid,
+    };
   }
 }

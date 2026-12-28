@@ -6,6 +6,7 @@ import {
   createNotificationDedupeKey,
   DEFAULT_NOTIFICATION_PREFERENCES,
   detectTimetableConflicts,
+  evaluateHomeworkDueState,
   evaluateNotificationDispatch,
   formatStudentUsernameForDisplay,
   getRolePermissionMatrix,
@@ -15,6 +16,7 @@ import {
   maskIndianMobile,
   normalizeIndianMobile,
   toIndianE164,
+  validateHomeworkAttachment,
 } from '../packages/business-logic';
 import {
   academicYearCreateSchema,
@@ -28,6 +30,12 @@ import {
   classUpdateSchema,
   forgotPasswordRequestSchema,
   forgotPasswordResetSchema,
+  homeworkAttachmentUploadSchema,
+  homeworkCreateSchema,
+  homeworkPublishSchema,
+  homeworkReminderRunSchema,
+  homeworkTrackingUpdateSchema,
+  homeworkUpdateSchema,
   notificationPreferencesUpdateSchema,
   otpVerifyRequestSchema,
   parentAccountStatusUpdateSchema,
@@ -61,11 +69,19 @@ import type {
   CalendarEventType,
   ClassSectionDTO,
   DayOfWeek,
+  HomeworkAttachmentDTO,
+  HomeworkDTO,
+  HomeworkFeedItemDTO,
+  HomeworkHistoryAction,
+  HomeworkHistoryEntryDTO,
+  HomeworkReminderRunResult,
+  HomeworkStatus,
   NotificationPreferences,
   OneTimeStudentCredential,
   OtpChallengePurpose,
   OtpVerifyResponse,
   ParentChildTimetableResponse,
+  ParentHomeworkTrackingDTO,
   ParentDetailDTO,
   ParentDirectoryItemDTO,
   ParentRegistrationCompleteResponse,
@@ -222,6 +238,10 @@ export class AuthService {
   private readonly publishedCalendarCache = new Map<
     string,
     { value: CalendarEventDTO[]; expiresAtMs: number }
+  >();
+  private readonly publishedHomeworkByClassCache = new Map<
+    string,
+    { value: HomeworkDTO[]; expiresAtMs: number }
   >();
 
   constructor(options: AuthServiceOptions) {
@@ -4905,5 +4925,1046 @@ export class AuthService {
       ...parsed.data,
     };
     return this.repo.saveNotificationPreferences(actor.schoolId, actor.uid, next);
+  }
+
+  // --- Phase 3B: Homework & Assignments ---
+
+  private invalidateHomeworkCache(schoolId: string, classId?: string): void {
+    if (classId) {
+      this.publishedHomeworkByClassCache.delete(`${schoolId}:${classId}`);
+      return;
+    }
+    const prefix = `${schoolId}:`;
+    for (const key of this.publishedHomeworkByClassCache.keys()) {
+      if (key.startsWith(prefix)) {
+        this.publishedHomeworkByClassCache.delete(key);
+      }
+    }
+  }
+
+  private todayIsoInSchoolTimezone(nowMs: number, timeZone?: string): string {
+    try {
+      const fmt = new Intl.DateTimeFormat('en-CA', {
+        timeZone: timeZone || 'Asia/Kolkata',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      });
+      return fmt.format(new Date(nowMs));
+    } catch {
+      return new Date(nowMs).toISOString().slice(0, 10);
+    }
+  }
+
+  private async getCachedPublishedHomeworkForClass(
+    schoolId: string,
+    classId: string
+  ): Promise<HomeworkDTO[]> {
+    const cacheKey = `${schoolId}:${classId}`;
+    const nowMs = this.now();
+    const cached = this.publishedHomeworkByClassCache.get(cacheKey);
+    if (cached && cached.expiresAtMs > nowMs) {
+      return cached.value;
+    }
+    const rows = await this.repo.listHomework({
+      schoolId,
+      classId,
+      statuses: ['published', 'closed'],
+      limit: 100,
+    });
+    this.publishedHomeworkByClassCache.set(cacheKey, {
+      value: rows,
+      expiresAtMs: nowMs + PHASE3A_CACHE_TTL_MS,
+    });
+    return rows;
+  }
+
+  private async assertTeacherAuthorizedForHomeworkSubject(
+    actor: AuthSessionUser,
+    classId: string,
+    subjectId: string
+  ) {
+    assertTeacherRole(actor, this.authzErrorFactory);
+    const [assignments, cls, subject] = await Promise.all([
+      this.repo.listTeacherAssignments(actor.schoolId, actor.uid),
+      this.repo.getClass(actor.schoolId, classId),
+      this.repo.getSubject(actor.schoolId, subjectId),
+    ]);
+    const assignment = assertTeacherAssignedToClass(
+      actor,
+      classId,
+      assignments,
+      this.authzErrorFactory
+    );
+    if (!cls || !isSameSchoolScope(actor.schoolId, cls.schoolId) || !cls.isActive) {
+      throw new AuthServiceError(404, 'CLASS_NOT_FOUND', 'Class was not found or is inactive.');
+    }
+    const year = await this.repo.getAcademicYear(actor.schoolId, cls.academicYearId);
+    if (year?.status === 'archived') {
+      throw new AuthServiceError(
+        409,
+        'ACADEMIC_YEAR_ARCHIVED',
+        'Archived academic years are read-only and cannot modify homework.'
+      );
+    }
+    if (!subject || !isSameSchoolScope(actor.schoolId, subject.schoolId) || !subject.isActive) {
+      throw new AuthServiceError(404, 'SUBJECT_NOT_FOUND', 'Subject was not found or is inactive.');
+    }
+    if (subject.classIds && subject.classIds.length > 0 && !subject.classIds.includes(cls.id)) {
+      throw new AuthServiceError(
+        400,
+        'SUBJECT_CLASS_MISMATCH',
+        `Subject "${subject.name}" is not mapped to ${cls.displayName}.`
+      );
+    }
+    if (!assignment.isClassTeacher && !assignment.subjectIds.includes(subject.id)) {
+      throw new AuthServiceError(
+        403,
+        'SUBJECT_ACCESS_DENIED',
+        `You are not assigned to teach ${subject.name} in ${cls.displayName}.`
+      );
+    }
+    return { cls, subject, year };
+  }
+
+  private async buildHomeworkHistoryEntry(params: {
+    hw: HomeworkDTO;
+    action: HomeworkHistoryAction;
+    summary: string;
+    actor: AuthSessionUser;
+    nowIso: string;
+  }): Promise<HomeworkHistoryEntryDTO> {
+    return {
+      id: generateRandomId('hwh'),
+      schoolId: params.hw.schoolId,
+      homeworkId: params.hw.id,
+      classId: params.hw.classId,
+      version: params.hw.version,
+      action: params.action,
+      summary: params.summary,
+      snapshotTitle: params.hw.title,
+      snapshotDueDateIso: params.hw.dueDateIso,
+      snapshotStatus: params.hw.status,
+      actorUid: params.actor.uid,
+      actorName: params.actor.displayName,
+      actorRole: params.actor.role,
+      createdAtIso: params.nowIso,
+    };
+  }
+
+  private async notifyParentsOfHomeworkPublished(
+    hw: HomeworkDTO,
+    nowMs: number
+  ): Promise<{ createdCount: number; skippedDuplicates: number; skippedByPreference: number }> {
+    const school = await this.repo.getSchool(hw.schoolId);
+    const currentTimeHHMM = this.currentHHMMInSchoolTime(nowMs, school?.timezone);
+    const parents = await this.repo.listApprovedParentsForClasses(hw.schoolId, [hw.classId]);
+    if (parents.length === 0) {
+      return { createdCount: 0, skippedDuplicates: 0, skippedByPreference: 0 };
+    }
+    const nowIso = new Date(nowMs).toISOString();
+    const publishDateIso = (hw.publishedAtIso ?? nowIso).slice(0, 10);
+    const toCreate: PersistedNotificationDTO[] = [];
+    let skippedByPreference = 0;
+
+    for (const parent of parents) {
+      const prefs = await this.repo.getNotificationPreferences(hw.schoolId, parent.parentUid);
+      const decision = evaluateNotificationDispatch({
+        category: 'homework',
+        preferences: prefs,
+        currentTimeHHMM,
+      });
+      if (!decision.shouldCreate) {
+        skippedByPreference += 1;
+        continue;
+      }
+      const dedupeKey = createNotificationDedupeKey({
+        schoolId: hw.schoolId,
+        recipientUserId: parent.parentUid,
+        category: 'homework',
+        entityId: `${hw.id}:v${hw.version}`,
+        dateIso: publishDateIso,
+      });
+      toCreate.push({
+        id: this.deterministicNotificationId(dedupeKey),
+        schoolId: hw.schoolId,
+        recipientUid: parent.parentUid,
+        recipientRole: 'parent',
+        category: 'homework',
+        title: `New ${hw.subjectName} homework`,
+        body: `"${hw.title}" for ${hw.classDisplayName} is due on ${hw.dueDateIso}${hw.dueTime ? ` at ${hw.dueTime}` : ''}.`,
+        entityType: 'homework',
+        entityId: hw.id,
+        dedupeKey,
+        relatedStudentId: parent.studentIds[0],
+        relatedClassId: hw.classId,
+        destinationRoute: '/auth?view=homework',
+        suppressedByQuietHours: decision.suppressedByQuietHours,
+        isRead: false,
+        createdAtIso: nowIso,
+        isSyntheticDemo: Boolean(school?.isDemoInstance),
+      });
+    }
+
+    if (toCreate.length === 0) {
+      return { createdCount: 0, skippedDuplicates: 0, skippedByPreference };
+    }
+    const result = await this.repo.createNotificationsDeduplicated(toCreate);
+    return { ...result, skippedByPreference };
+  }
+
+  async listTeacherHomework(
+    actor: AuthSessionUser,
+    filters?: { classId?: string; status?: HomeworkStatus; limit?: number }
+  ): Promise<HomeworkDTO[]> {
+    assertTeacherRole(actor, this.authzErrorFactory);
+    const assignments = await this.repo.listTeacherAssignments(actor.schoolId, actor.uid);
+    const activeAssignments = assignments.filter(
+      (a) => a.isActive && a.teacherUid === actor.uid && isSameSchoolScope(actor.schoolId, a.schoolId)
+    );
+    const allowedClassIds = activeAssignments.map((a) => a.classId);
+    if (allowedClassIds.length === 0) return [];
+    if (filters?.classId) {
+      assertTeacherAssignedToClass(actor, filters.classId, assignments, this.authzErrorFactory);
+    }
+    const targetClasses = filters?.classId ? [filters.classId] : allowedClassIds;
+    const rows = await this.repo.listHomework({
+      schoolId: actor.schoolId,
+      classIds: targetClasses,
+      status: filters?.status,
+      limit: this.clampPageLimit(filters?.limit ?? 50),
+    });
+    // Subject-level filter: class teachers see all homework in their class; subject teachers see their assigned subjects
+    const assignmentByClass = new Map(activeAssignments.map((a) => [a.classId, a]));
+    return rows.filter((hw) => {
+      const a = assignmentByClass.get(hw.classId);
+      if (!a) return false;
+      return a.isClassTeacher || a.subjectIds.includes(hw.subjectId) || hw.teacherUid === actor.uid;
+    });
+  }
+
+  async listAdminHomework(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    filters?: {
+      classId?: string;
+      subjectId?: string;
+      teacherUid?: string;
+      status?: HomeworkStatus;
+      limit?: number;
+    }
+  ): Promise<HomeworkDTO[]> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    return this.repo.listHomework({
+      schoolId: scopedSchoolId,
+      classId: filters?.classId,
+      subjectId: filters?.subjectId,
+      teacherUid: filters?.teacherUid,
+      status: filters?.status,
+      limit: this.clampPageLimit(filters?.limit ?? 100),
+    });
+  }
+
+  async createHomework(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    rawInput: unknown
+  ): Promise<{
+    homework: HomeworkDTO;
+    notifications: { createdCount: number; skippedDuplicates: number; skippedByPreference: number };
+  }> {
+    const isAdminActor = actor.role === 'school_admin' || actor.role === 'super_admin';
+    const isTeacherActor = actor.role === 'teacher';
+    if (!isAdminActor && !isTeacherActor) {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'Only teachers or administrators can create homework.');
+    }
+
+    const parsed = homeworkCreateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid homework details.'
+      );
+    }
+
+    let scopedSchoolId = actor.schoolId;
+    let cls;
+    let subject;
+    let year;
+
+    if (isAdminActor) {
+      scopedSchoolId = this.assertAdmin(actor, schoolId);
+      [cls, subject] = await Promise.all([
+        this.repo.getClass(scopedSchoolId, parsed.data.classId),
+        this.repo.getSubject(scopedSchoolId, parsed.data.subjectId),
+      ]);
+      if (!cls || !isSameSchoolScope(scopedSchoolId, cls.schoolId) || !cls.isActive) {
+        throw new AuthServiceError(404, 'CLASS_NOT_FOUND', 'Class was not found or is inactive.');
+      }
+      year = await this.repo.getAcademicYear(scopedSchoolId, cls.academicYearId);
+      if (year?.status === 'archived') {
+        throw new AuthServiceError(409, 'ACADEMIC_YEAR_ARCHIVED', 'Archived academic years are read-only.');
+      }
+      if (!subject || !isSameSchoolScope(scopedSchoolId, subject.schoolId) || !subject.isActive) {
+        throw new AuthServiceError(404, 'SUBJECT_NOT_FOUND', 'Subject was not found or is inactive.');
+      }
+    } else {
+      const checked = await this.assertTeacherAuthorizedForHomeworkSubject(
+        actor,
+        parsed.data.classId,
+        parsed.data.subjectId
+      );
+      cls = checked.cls;
+      subject = checked.subject;
+      year = checked.year;
+    }
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const status: HomeworkStatus = parsed.data.publishImmediately ? 'published' : 'draft';
+    const homework: HomeworkDTO = {
+      id: generateRandomId('hw'),
+      schoolId: scopedSchoolId,
+      academicYearId: cls.academicYearId,
+      academicYearLabel: year?.label ?? cls.academicYearLabel,
+      classId: cls.id,
+      classDisplayName: cls.displayName,
+      gradeName: cls.gradeName,
+      sectionName: cls.sectionName,
+      subjectId: subject.id,
+      subjectName: subject.name,
+      teacherUid: actor.uid,
+      teacherName: actor.displayName,
+      title: parsed.data.title,
+      instructions: parsed.data.instructions,
+      dueDateIso: parsed.data.dueDateIso,
+      dueTime: parsed.data.dueTime,
+      status,
+      version: 1,
+      attachments: [],
+      publishedAtIso: status === 'published' ? nowIso : undefined,
+      publishedByUid: status === 'published' ? actor.uid : undefined,
+      publishedByName: status === 'published' ? actor.displayName : undefined,
+      createdAtIso: nowIso,
+      updatedAtIso: nowIso,
+      updatedByUid: actor.uid,
+      updatedByName: actor.displayName,
+    };
+    const historyEntry = await this.buildHomeworkHistoryEntry({
+      hw: homework,
+      action: status === 'published' ? 'published' : 'created_draft',
+      summary:
+        status === 'published'
+          ? `Created and published "${homework.title}" for ${homework.classDisplayName} (${homework.subjectName}).`
+          : `Created draft "${homework.title}" for ${homework.classDisplayName} (${homework.subjectName}).`,
+      actor,
+      nowIso,
+    });
+    const outcome = await this.repo.saveHomeworkAtomic({
+      homework,
+      historyEntry,
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: scopedSchoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: status === 'published' ? 'Published homework assignment' : 'Created draft homework',
+        entityType: 'homework',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: historyEntry.summary,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateHomeworkCache(scopedSchoolId, cls.id);
+    const notifications =
+      status === 'published' && parsed.data.notifyParents
+        ? await this.notifyParentsOfHomeworkPublished(outcome.value, nowMs)
+        : { createdCount: 0, skippedDuplicates: 0, skippedByPreference: 0 };
+    return { homework: outcome.value, notifications };
+  }
+
+  private async assertCanManageExistingHomework(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    homeworkId: string,
+    targetSubjectId?: string
+  ): Promise<HomeworkDTO> {
+    const isAdminActor = actor.role === 'school_admin' || actor.role === 'super_admin';
+    const isTeacherActor = actor.role === 'teacher';
+    if (!isAdminActor && !isTeacherActor) {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'Only teachers or administrators can manage homework.');
+    }
+    const scopedSchoolId = isAdminActor ? this.assertAdmin(actor, schoolId) : actor.schoolId;
+    const hw = await this.repo.getHomework(scopedSchoolId, homeworkId);
+    if (!hw || !isSameSchoolScope(scopedSchoolId, hw.schoolId)) {
+      throw new AuthServiceError(404, 'HOMEWORK_NOT_FOUND', 'Homework assignment was not found.');
+    }
+    if (isTeacherActor) {
+      await this.assertTeacherAuthorizedForHomeworkSubject(
+        actor,
+        hw.classId,
+        targetSubjectId ?? hw.subjectId
+      );
+      if (hw.teacherUid !== actor.uid) {
+        const assignments = await this.repo.listTeacherAssignments(actor.schoolId, actor.uid);
+        const assignment = assignments.find((a) => a.isActive && a.classId === hw.classId);
+        if (!assignment?.isClassTeacher) {
+          throw new AuthServiceError(
+            403,
+            'HOMEWORK_OWNER_ONLY',
+            'Only the creating teacher, the class teacher, or a school administrator can modify this assignment.'
+          );
+        }
+      }
+    }
+    return hw;
+  }
+
+  async getHomeworkDetailForStaff(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    homeworkId: string
+  ): Promise<HomeworkDTO> {
+    return this.assertCanManageExistingHomework(actor, schoolId, homeworkId);
+  }
+
+  async updateHomework(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    homeworkId: string,
+    rawInput: unknown
+  ): Promise<HomeworkDTO> {
+    const parsed = homeworkUpdateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid homework update.'
+      );
+    }
+    const existing = await this.assertCanManageExistingHomework(
+      actor,
+      schoolId,
+      homeworkId,
+      parsed.data.subjectId
+    );
+    if (existing.status === 'archived') {
+      throw new AuthServiceError(409, 'HOMEWORK_ARCHIVED', 'Archived assignments are read-only.');
+    }
+    let subjectId = existing.subjectId;
+    let subjectName = existing.subjectName;
+    if (parsed.data.subjectId && parsed.data.subjectId !== existing.subjectId) {
+      const sub = await this.repo.getSubject(existing.schoolId, parsed.data.subjectId);
+      if (!sub || !isSameSchoolScope(existing.schoolId, sub.schoolId) || !sub.isActive) {
+        throw new AuthServiceError(404, 'SUBJECT_NOT_FOUND', 'Subject was not found or is inactive.');
+      }
+      subjectId = sub.id;
+      subjectName = sub.name;
+    }
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const updated: HomeworkDTO = {
+      ...existing,
+      subjectId,
+      subjectName,
+      title: parsed.data.title ?? existing.title,
+      instructions: parsed.data.instructions ?? existing.instructions,
+      dueDateIso: parsed.data.dueDateIso ?? existing.dueDateIso,
+      dueTime: parsed.data.dueTime === null ? undefined : parsed.data.dueTime ?? existing.dueTime,
+      version: existing.version + 1,
+      updatedAtIso: nowIso,
+      updatedByUid: actor.uid,
+      updatedByName: actor.displayName,
+    };
+    const historyEntry = await this.buildHomeworkHistoryEntry({
+      hw: updated,
+      action: 'updated',
+      summary: `Updated "${updated.title}" (v${updated.version}, due ${updated.dueDateIso}).`,
+      actor,
+      nowIso,
+    });
+    const outcome = await this.repo.saveHomeworkAtomic({
+      homework: updated,
+      historyEntry,
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: existing.schoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: 'Updated homework assignment',
+        entityType: 'homework',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: historyEntry.summary,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateHomeworkCache(existing.schoolId, existing.classId);
+    return outcome.value;
+  }
+
+  async publishHomework(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    homeworkId: string,
+    rawInput: unknown
+  ): Promise<{
+    homework: HomeworkDTO;
+    notifications: { createdCount: number; skippedDuplicates: number; skippedByPreference: number };
+  }> {
+    const parsed = homeworkPublishSchema.safeParse(rawInput ?? {});
+    if (!parsed.success) {
+      throw new AuthServiceError(400, 'VALIDATION_ERROR', 'Invalid publish options.');
+    }
+    const existing = await this.assertCanManageExistingHomework(actor, schoolId, homeworkId);
+    if (existing.status === 'archived') {
+      throw new AuthServiceError(409, 'HOMEWORK_ARCHIVED', 'Archived assignments cannot be published.');
+    }
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const alreadySamePublished = existing.status === 'published' && Boolean(existing.publishedAtIso);
+    const published: HomeworkDTO = alreadySamePublished
+      ? existing
+      : {
+          ...existing,
+          status: 'published',
+          publishedAtIso: nowIso,
+          publishedByUid: actor.uid,
+          publishedByName: actor.displayName,
+          updatedAtIso: nowIso,
+          updatedByUid: actor.uid,
+          updatedByName: actor.displayName,
+        };
+    if (!alreadySamePublished) {
+      const historyEntry = await this.buildHomeworkHistoryEntry({
+        hw: published,
+        action: 'published',
+        summary:
+          parsed.data.summary ||
+          `Published "${published.title}" (v${published.version}) to ${published.classDisplayName}.`,
+        actor,
+        nowIso,
+      });
+      const outcome = await this.repo.saveHomeworkAtomic({
+        homework: published,
+        historyEntry,
+        audit: {
+          id: generateRandomId('aud'),
+          schoolId: existing.schoolId,
+          actorRole: actor.role,
+          actorName: actor.displayName,
+          action: 'Published homework assignment',
+          entityType: 'homework',
+          timestampLabel: formatShortTimestamp(nowMs),
+          summary: historyEntry.summary,
+          createdAtMs: nowMs,
+        },
+      });
+      if (!outcome.ok) {
+        throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+      }
+      this.invalidateHomeworkCache(existing.schoolId, existing.classId);
+    }
+
+    const notifications = parsed.data.notifyParents
+      ? await this.notifyParentsOfHomeworkPublished(published, nowMs)
+      : { createdCount: 0, skippedDuplicates: 0, skippedByPreference: 0 };
+
+    return { homework: published, notifications };
+  }
+
+  async transitionHomeworkStatus(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    homeworkId: string,
+    nextStatus: 'closed' | 'archived'
+  ): Promise<HomeworkDTO> {
+    if (nextStatus === 'archived' && actor.role !== 'school_admin' && actor.role !== 'super_admin') {
+      throw new AuthServiceError(403, 'ADMIN_ONLY', 'Only school administrators can archive homework.');
+    }
+    const existing = await this.assertCanManageExistingHomework(actor, schoolId, homeworkId);
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const updated: HomeworkDTO = {
+      ...existing,
+      status: nextStatus,
+      version: existing.version + 1,
+      closedAtIso: nextStatus === 'closed' ? nowIso : existing.closedAtIso,
+      archivedAtIso: nextStatus === 'archived' ? nowIso : existing.archivedAtIso,
+      updatedAtIso: nowIso,
+      updatedByUid: actor.uid,
+      updatedByName: actor.displayName,
+    };
+    const historyEntry = await this.buildHomeworkHistoryEntry({
+      hw: updated,
+      action: nextStatus,
+      summary: `${nextStatus === 'closed' ? 'Closed' : 'Archived'} "${updated.title}" (v${updated.version}).`,
+      actor,
+      nowIso,
+    });
+    const outcome = await this.repo.saveHomeworkAtomic({
+      homework: updated,
+      historyEntry,
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: existing.schoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: nextStatus === 'closed' ? 'Closed homework assignment' : 'Archived homework assignment',
+        entityType: 'homework',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: historyEntry.summary,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateHomeworkCache(existing.schoolId, existing.classId);
+    return outcome.value;
+  }
+
+  async listHomeworkHistoryForStaff(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    homeworkId: string,
+    limit?: number
+  ): Promise<HomeworkHistoryEntryDTO[]> {
+    const hw = await this.assertCanManageExistingHomework(actor, schoolId, homeworkId);
+    return this.repo.listHomeworkHistory(hw.schoolId, hw.id, this.clampPageLimit(limit ?? 50));
+  }
+
+  async uploadHomeworkAttachment(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    homeworkId: string,
+    rawInput: unknown
+  ): Promise<{ homework: HomeworkDTO; attachment: HomeworkAttachmentDTO }> {
+    const existing = await this.assertCanManageExistingHomework(actor, schoolId, homeworkId);
+    if (existing.status === 'archived') {
+      throw new AuthServiceError(409, 'HOMEWORK_ARCHIVED', 'Cannot attach files to archived homework.');
+    }
+    if (existing.attachments.length >= 5) {
+      throw new AuthServiceError(400, 'ATTACHMENT_LIMIT', 'Maximum 5 attachments allowed per assignment.');
+    }
+    const parsed = homeworkAttachmentUploadSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid attachment payload.'
+      );
+    }
+    const cleanBase64 = parsed.data.contentBase64.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+    const bytes = Buffer.from(cleanBase64, 'base64');
+    const check = validateHomeworkAttachment({
+      fileName: parsed.data.fileName,
+      mimeType: parsed.data.mimeType,
+      bytes,
+    });
+    if (!check.valid) {
+      throw new AuthServiceError(400, 'INVALID_ATTACHMENT', check.reason || 'Attachment rejected.');
+    }
+
+    const attachmentId = generateRandomId('hwa');
+    const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const mimeType = parsed.data.mimeType.trim().toLowerCase();
+
+    await this.repo.saveHomeworkAttachmentBlob({
+      schoolId: existing.schoolId,
+      attachmentId,
+      homeworkId: existing.id,
+      mimeType,
+      bytes,
+    });
+
+    const attachment: HomeworkAttachmentDTO = {
+      id: attachmentId,
+      homeworkId: existing.id,
+      fileName: check.sanitizedFileName,
+      mimeType,
+      sizeBytes: bytes.byteLength,
+      sha256,
+      uploadedByUid: actor.uid,
+      uploadedByName: actor.displayName,
+      uploadedAtIso: nowIso,
+      downloadPath: `/api/homework/${existing.id}/attachments/${attachmentId}/download`,
+    };
+    const updated: HomeworkDTO = {
+      ...existing,
+      attachments: [...existing.attachments, attachment],
+      version: existing.version + 1,
+      updatedAtIso: nowIso,
+      updatedByUid: actor.uid,
+      updatedByName: actor.displayName,
+    };
+    const historyEntry = await this.buildHomeworkHistoryEntry({
+      hw: updated,
+      action: 'attachment_added',
+      summary: `Attached "${attachment.fileName}" (${attachment.sizeBytes} bytes) to "${updated.title}".`,
+      actor,
+      nowIso,
+    });
+    const outcome = await this.repo.saveHomeworkAtomic({
+      homework: updated,
+      historyEntry,
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: existing.schoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: 'Uploaded homework attachment',
+        entityType: 'homework',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: historyEntry.summary,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!outcome.ok) {
+      await this.repo.deleteHomeworkAttachmentBlob(existing.schoolId, attachmentId);
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateHomeworkCache(existing.schoolId, existing.classId);
+    return { homework: outcome.value, attachment };
+  }
+
+  async deleteHomeworkAttachment(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    homeworkId: string,
+    attachmentId: string
+  ): Promise<HomeworkDTO> {
+    const existing = await this.assertCanManageExistingHomework(actor, schoolId, homeworkId);
+    if (existing.status === 'archived') {
+      throw new AuthServiceError(409, 'HOMEWORK_ARCHIVED', 'Cannot modify attachments on archived homework.');
+    }
+    const target = existing.attachments.find((a) => a.id === attachmentId);
+    if (!target) {
+      throw new AuthServiceError(404, 'ATTACHMENT_NOT_FOUND', 'Attachment was not found.');
+    }
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const updated: HomeworkDTO = {
+      ...existing,
+      attachments: existing.attachments.filter((a) => a.id !== attachmentId),
+      version: existing.version + 1,
+      updatedAtIso: nowIso,
+      updatedByUid: actor.uid,
+      updatedByName: actor.displayName,
+    };
+    const historyEntry = await this.buildHomeworkHistoryEntry({
+      hw: updated,
+      action: 'attachment_removed',
+      summary: `Removed attachment "${target.fileName}" from "${updated.title}".`,
+      actor,
+      nowIso,
+    });
+    const outcome = await this.repo.saveHomeworkAtomic({
+      homework: updated,
+      historyEntry,
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: existing.schoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: 'Removed homework attachment',
+        entityType: 'homework',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: historyEntry.summary,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    await this.repo.deleteHomeworkAttachmentBlob(existing.schoolId, attachmentId);
+    this.invalidateHomeworkCache(existing.schoolId, existing.classId);
+    return outcome.value;
+  }
+
+  async downloadHomeworkAttachment(
+    actor: AuthSessionUser,
+    homeworkId: string,
+    attachmentId: string
+  ): Promise<{ fileName: string; mimeType: string; bytes: Buffer }> {
+    const hw = await this.repo.getHomework(actor.schoolId, homeworkId);
+    if (!hw || !isSameSchoolScope(actor.schoolId, hw.schoolId)) {
+      throw new AuthServiceError(404, 'HOMEWORK_NOT_FOUND', 'Homework assignment was not found.');
+    }
+
+    if (actor.role === 'school_admin' || actor.role === 'super_admin') {
+      // Authorized inside same school
+    } else if (actor.role === 'teacher') {
+      const assignments = await this.repo.listTeacherAssignments(actor.schoolId, actor.uid);
+      assertTeacherAssignedToClass(actor, hw.classId, assignments, this.authzErrorFactory);
+    } else if (actor.role === 'parent') {
+      if (hw.status !== 'published' && hw.status !== 'closed') {
+        throw new AuthServiceError(403, 'FORBIDDEN', 'This assignment is not published.');
+      }
+      const links = await this.repo.listApprovedParentLinks(actor.schoolId, actor.uid);
+      let hasChildInClass = false;
+      for (const link of links) {
+        if (link.verificationStatus !== 'school_approved') continue;
+        const stu = await this.repo.getStudent(link.studentId, actor.schoolId);
+        if (stu && isSameSchoolScope(actor.schoolId, stu.schoolId) && stu.classId === hw.classId) {
+          hasChildInClass = true;
+          break;
+        }
+      }
+      if (!hasChildInClass) {
+        throw new AuthServiceError(403, 'FORBIDDEN', 'You are not authorized to access this attachment.');
+      }
+    } else {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'Access denied.');
+    }
+
+    const meta = hw.attachments.find((a) => a.id === attachmentId);
+    if (!meta) {
+      throw new AuthServiceError(404, 'ATTACHMENT_NOT_FOUND', 'Attachment was not found.');
+    }
+    const bytes = await this.repo.getHomeworkAttachmentBlob(hw.schoolId, attachmentId);
+    if (!bytes) {
+      throw new AuthServiceError(404, 'ATTACHMENT_MISSING', 'Attachment content could not be retrieved.');
+    }
+    return {
+      fileName: meta.fileName,
+      mimeType: meta.mimeType,
+      bytes,
+    };
+  }
+
+  async listParentHomeworkFeed(
+    actor: AuthSessionUser,
+    filters?: { studentId?: string; status?: 'pending' | 'in_progress' | 'completed'; limit?: number }
+  ): Promise<HomeworkFeedItemDTO[]> {
+    if (actor.role !== 'parent') {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'Only parents can access the child homework feed.');
+    }
+    const links = await this.repo.listApprovedParentLinks(actor.schoolId, actor.uid);
+    let approved = links.filter((l) => l.verificationStatus === 'school_approved');
+    if (filters?.studentId) {
+      approved = approved.filter((l) => l.studentId === filters.studentId);
+      if (approved.length === 0) {
+        throw new AuthServiceError(
+          403,
+          'FORBIDDEN',
+          'You do not have an approved school link for this student.'
+        );
+      }
+    }
+    const school = await this.repo.getSchool(actor.schoolId);
+    const todayIso = this.todayIsoInSchoolTimezone(this.now(), school?.timezone);
+    const feed: HomeworkFeedItemDTO[] = [];
+
+    for (const link of approved) {
+      const stu = await this.repo.getStudent(link.studentId, actor.schoolId);
+      if (!stu || !isSameSchoolScope(actor.schoolId, stu.schoolId)) continue;
+      const [hwList, trackingList] = await Promise.all([
+        this.getCachedPublishedHomeworkForClass(actor.schoolId, stu.classId),
+        this.repo.listHomeworkTrackingForStudent(actor.schoolId, stu.studentId),
+      ]);
+      const trackingMap = new Map(trackingList.map((t) => [t.homeworkId, t]));
+      for (const hw of hwList) {
+        const tracking = trackingMap.get(hw.id) ?? null;
+        const effectiveStatus = tracking?.status ?? 'pending';
+        if (filters?.status && effectiveStatus !== filters.status) continue;
+        feed.push({
+          homework: hw,
+          studentId: stu.studentId,
+          studentName: stu.displayName,
+          classDisplayName: `${stu.className} - ${stu.sectionName}`,
+          tracking,
+          dueState: evaluateHomeworkDueState(hw.dueDateIso, todayIso, hw.status),
+        });
+      }
+    }
+
+    feed.sort((a, b) => a.homework.dueDateIso.localeCompare(b.homework.dueDateIso));
+    return feed.slice(0, this.clampPageLimit(filters?.limit ?? 100));
+  }
+
+  async updateParentHomeworkTracking(
+    actor: AuthSessionUser,
+    homeworkId: string,
+    rawInput: unknown
+  ): Promise<ParentHomeworkTrackingDTO> {
+    if (actor.role !== 'parent') {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'Only parents can update child homework tracking.');
+    }
+    const parsed = homeworkTrackingUpdateSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid tracking update.'
+      );
+    }
+    const links = await this.repo.listApprovedParentLinks(actor.schoolId, actor.uid);
+    const hasLink = links.some(
+      (l) => l.studentId === parsed.data.studentId && l.verificationStatus === 'school_approved'
+    );
+    if (!hasLink) {
+      throw new AuthServiceError(
+        403,
+        'FORBIDDEN',
+        'You do not have an approved school link for this student.'
+      );
+    }
+    const [student, hw] = await Promise.all([
+      this.repo.getStudent(parsed.data.studentId, actor.schoolId),
+      this.repo.getHomework(actor.schoolId, homeworkId),
+    ]);
+    if (!student || !isSameSchoolScope(actor.schoolId, student.schoolId)) {
+      throw new AuthServiceError(404, 'STUDENT_NOT_FOUND', 'Linked student was not found.');
+    }
+    if (!hw || !isSameSchoolScope(actor.schoolId, hw.schoolId)) {
+      throw new AuthServiceError(404, 'HOMEWORK_NOT_FOUND', 'Homework assignment was not found.');
+    }
+    if (hw.status !== 'published' && hw.status !== 'closed') {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'This homework assignment is not published.');
+    }
+    if (hw.classId !== student.classId) {
+      throw new AuthServiceError(
+        403,
+        'FORBIDDEN',
+        'This homework assignment is not assigned to the selected child class.'
+      );
+    }
+
+    const tracking: ParentHomeworkTrackingDTO = {
+      homeworkId: hw.id,
+      studentId: student.studentId,
+      status: parsed.data.status,
+      parentNote: parsed.data.parentNote,
+      updatedAtIso: new Date(this.now()).toISOString(),
+      updatedByUid: actor.uid,
+    };
+    return this.repo.upsertHomeworkTracking(actor.schoolId, tracking);
+  }
+
+  async sendHomeworkDeadlineReminders(
+    actor: AuthSessionUser,
+    schoolId: string | undefined,
+    rawInput: unknown
+  ): Promise<HomeworkReminderRunResult> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = homeworkReminderRunSchema.safeParse(rawInput ?? {});
+    if (!parsed.success) {
+      throw new AuthServiceError(400, 'VALIDATION_ERROR', 'Invalid reminder options.');
+    }
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const school = await this.repo.getSchool(scopedSchoolId);
+    const todayIso = this.todayIsoInSchoolTimezone(nowMs, school?.timezone);
+    const currentTimeHHMM = this.currentHHMMInSchoolTime(nowMs, school?.timezone);
+    const maxDueMs = Date.parse(`${todayIso}T00:00:00Z`) + parsed.data.daysAhead * 86_400_000;
+    const maxDueIso = new Date(maxDueMs).toISOString().slice(0, 10);
+
+    const published = await this.repo.listHomework({
+      schoolId: scopedSchoolId,
+      status: 'published',
+      limit: 100,
+    });
+    const dueSoon = published.filter(
+      (hw) => hw.dueDateIso >= todayIso && hw.dueDateIso <= maxDueIso
+    );
+
+    const toCreate: PersistedNotificationDTO[] = [];
+    let skippedByPreference = 0;
+    let skippedCompleted = 0;
+
+    for (const hw of dueSoon) {
+      const parents = await this.repo.listApprovedParentsForClasses(scopedSchoolId, [hw.classId]);
+      for (const parent of parents) {
+        // Check whether all of this parent's children in this class already completed the assignment
+        let anyIncomplete = false;
+        let firstIncompleteStudentId = parent.studentIds[0];
+        for (const studentId of parent.studentIds) {
+          const tracking = await this.repo.getHomeworkTracking(scopedSchoolId, studentId, hw.id);
+          if (tracking?.status !== 'completed') {
+            anyIncomplete = true;
+            firstIncompleteStudentId = studentId;
+            break;
+          }
+        }
+        if (!anyIncomplete) {
+          skippedCompleted += 1;
+          continue;
+        }
+        const prefs = await this.repo.getNotificationPreferences(scopedSchoolId, parent.parentUid);
+        const decision = evaluateNotificationDispatch({
+          category: 'homework',
+          preferences: prefs,
+          currentTimeHHMM,
+        });
+        if (!decision.shouldCreate) {
+          skippedByPreference += 1;
+          continue;
+        }
+        const dedupeKey = createNotificationDedupeKey({
+          schoolId: scopedSchoolId,
+          recipientUserId: parent.parentUid,
+          category: 'homework',
+          entityId: `${hw.id}:due:${hw.dueDateIso}`,
+          dateIso: todayIso,
+        });
+        const isDueToday = hw.dueDateIso === todayIso;
+        toCreate.push({
+          id: this.deterministicNotificationId(dedupeKey),
+          schoolId: scopedSchoolId,
+          recipientUid: parent.parentUid,
+          recipientRole: 'parent',
+          category: 'homework',
+          title: isDueToday
+            ? `Due today: ${hw.subjectName}`
+            : `Reminder: ${hw.subjectName} due ${hw.dueDateIso}`,
+          body: `"${hw.title}" (${hw.classDisplayName}) is due ${isDueToday ? 'today' : `on ${hw.dueDateIso}`}${hw.dueTime ? ` at ${hw.dueTime}` : ''}.`,
+          entityType: 'homework',
+          entityId: hw.id,
+          dedupeKey,
+          relatedStudentId: firstIncompleteStudentId,
+          relatedClassId: hw.classId,
+          destinationRoute: '/auth?view=homework',
+          suppressedByQuietHours: decision.suppressedByQuietHours,
+          isRead: false,
+          createdAtIso: nowIso,
+          isSyntheticDemo: Boolean(school?.isDemoInstance),
+        });
+      }
+    }
+
+    const created =
+      toCreate.length > 0
+        ? await this.repo.createNotificationsDeduplicated(toCreate)
+        : { createdCount: 0, skippedDuplicates: 0 };
+
+    await this.repo.appendAuditLog({
+      id: generateRandomId('aud'),
+      schoolId: scopedSchoolId,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      action: 'Sent homework deadline reminders',
+      entityType: 'homework',
+      timestampLabel: formatShortTimestamp(nowMs),
+      summary: `Evaluated ${dueSoon.length} due assignment(s); created ${created.createdCount} reminder(s), skipped ${created.skippedDuplicates} duplicates, ${skippedCompleted} completed, ${skippedByPreference} opted-out.`,
+      createdAtMs: nowMs,
+    });
+
+    return {
+      evaluatedHomeworkCount: dueSoon.length,
+      createdCount: created.createdCount,
+      skippedDuplicates: created.skippedDuplicates,
+      skippedByPreference,
+      skippedCompleted,
+    };
   }
 }

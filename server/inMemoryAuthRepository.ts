@@ -4,7 +4,11 @@ import type {
   CalendarEventDTO,
   CalendarEventStatus,
   CalendarEventType,
+  HomeworkDTO,
+  HomeworkHistoryEntryDTO,
+  HomeworkStatus,
   NotificationPreferences,
+  ParentHomeworkTrackingDTO,
   PersistedNotificationDTO,
   ScheduleConfigDTO,
   StudentCredentialMeta,
@@ -3022,5 +3026,122 @@ export class InMemoryAuthRepository implements AuthRepository {
     };
     this.store.notifications.set(key, updated);
     return structuredClone(updated);
+  }
+
+  // --- Phase 3B: Homework & Assignments ---
+
+  async listHomework(params: {
+    schoolId: string;
+    classId?: string;
+    classIds?: string[];
+    subjectId?: string;
+    teacherUid?: string;
+    status?: HomeworkStatus;
+    statuses?: HomeworkStatus[];
+    limit?: number;
+  }): Promise<HomeworkDTO[]> {
+    const safeLimit = Math.min(Math.max(1, params.limit ?? 100), MAX_PAGE_SIZE);
+    const classSet = params.classIds ? new Set(params.classIds) : null;
+    const statusSet = params.statuses ? new Set(params.statuses) : null;
+    return Array.from(this.store.homework.values())
+      .filter((hw) => {
+        if (hw.schoolId !== params.schoolId) return false;
+        if (params.classId && hw.classId !== params.classId) return false;
+        if (classSet && !classSet.has(hw.classId)) return false;
+        if (params.subjectId && hw.subjectId !== params.subjectId) return false;
+        if (params.teacherUid && hw.teacherUid !== params.teacherUid) return false;
+        if (params.status && hw.status !== params.status) return false;
+        if (statusSet && !statusSet.has(hw.status)) return false;
+        return true;
+      })
+      .sort((a, b) => a.dueDateIso.localeCompare(b.dueDateIso) || b.updatedAtIso.localeCompare(a.updatedAtIso))
+      .slice(0, safeLimit)
+      .map((hw) => structuredClone(hw));
+  }
+
+  async getHomework(schoolId: string, homeworkId: string): Promise<HomeworkDTO | null> {
+    const found = this.store.homework.get(`${schoolId}:${homeworkId}`);
+    return found ? structuredClone(found) : null;
+  }
+
+  async saveHomeworkAtomic(params: {
+    homework: HomeworkDTO;
+    historyEntry: HomeworkHistoryEntryDTO;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<HomeworkDTO>> {
+    this.store.homework.set(`${params.homework.schoolId}:${params.homework.id}`, structuredClone(params.homework));
+    this.store.homeworkHistory.unshift(structuredClone(params.historyEntry));
+    await this.appendAuditLog(params.audit);
+    return { ok: true, value: structuredClone(params.homework) };
+  }
+
+  async listHomeworkHistory(
+    schoolId: string,
+    homeworkId: string,
+    limit = 50
+  ): Promise<HomeworkHistoryEntryDTO[]> {
+    const safeLimit = Math.min(Math.max(1, limit), MAX_PAGE_SIZE);
+    return this.store.homeworkHistory
+      .filter((h) => h.schoolId === schoolId && h.homeworkId === homeworkId)
+      .sort((a, b) => b.version - a.version || b.createdAtIso.localeCompare(a.createdAtIso))
+      .slice(0, safeLimit)
+      .map((h) => structuredClone(h));
+  }
+
+  async saveHomeworkAttachmentBlob(params: {
+    schoolId: string;
+    attachmentId: string;
+    homeworkId: string;
+    mimeType: string;
+    bytes: Buffer;
+  }): Promise<void> {
+    this.store.homeworkAttachmentBlobs.set(
+      `${params.schoolId}:${params.attachmentId}`,
+      Buffer.from(params.bytes)
+    );
+  }
+
+  async getHomeworkAttachmentBlob(
+    schoolId: string,
+    attachmentId: string
+  ): Promise<Buffer | null> {
+    const buf = this.store.homeworkAttachmentBlobs.get(`${schoolId}:${attachmentId}`);
+    return buf ? Buffer.from(buf) : null;
+  }
+
+  async deleteHomeworkAttachmentBlob(schoolId: string, attachmentId: string): Promise<void> {
+    this.store.homeworkAttachmentBlobs.delete(`${schoolId}:${attachmentId}`);
+  }
+
+  async upsertHomeworkTracking(
+    schoolId: string,
+    tracking: ParentHomeworkTrackingDTO
+  ): Promise<ParentHomeworkTrackingDTO> {
+    const key = `${schoolId}:${tracking.studentId}:${tracking.homeworkId}`;
+    this.store.homeworkTracking.set(key, structuredClone(tracking));
+    return structuredClone(tracking);
+  }
+
+  async listHomeworkTrackingForStudent(
+    schoolId: string,
+    studentId: string
+  ): Promise<ParentHomeworkTrackingDTO[]> {
+    const prefix = `${schoolId}:${studentId}:`;
+    const items: ParentHomeworkTrackingDTO[] = [];
+    for (const [k, v] of this.store.homeworkTracking.entries()) {
+      if (k.startsWith(prefix)) {
+        items.push(structuredClone(v));
+      }
+    }
+    return items.sort((a, b) => b.updatedAtIso.localeCompare(a.updatedAtIso));
+  }
+
+  async getHomeworkTracking(
+    schoolId: string,
+    studentId: string,
+    homeworkId: string
+  ): Promise<ParentHomeworkTrackingDTO | null> {
+    const found = this.store.homeworkTracking.get(`${schoolId}:${studentId}:${homeworkId}`);
+    return found ? structuredClone(found) : null;
   }
 }

@@ -4,8 +4,11 @@ import {
   CalendarDays,
   Check,
   CheckCircle2,
+  ClipboardList,
   Clock,
+  Download,
   MapPin,
+  Paperclip,
   RefreshCw,
   User,
 } from 'lucide-react';
@@ -15,6 +18,10 @@ import type {
   CalendarEventDTO,
   CalendarEventType,
   DayOfWeek,
+  HomeworkAttachmentDTO,
+  HomeworkDueState,
+  HomeworkFeedItemDTO,
+  HomeworkTrackingStatus,
   NotificationPreferences,
   ParentChildTimetableResponse,
   PersistedNotificationDTO,
@@ -26,7 +33,7 @@ interface ParentTimetableCalendarPanelProps {
   childrenList: LinkedChildSummary[];
 }
 
-type ParentSectionTab = 'timetable' | 'calendar' | 'alerts';
+type ParentSectionTab = 'timetable' | 'calendar' | 'homework' | 'alerts';
 type TimetableMode = 'today' | 'weekly';
 
 const EVENT_META: Record<
@@ -55,6 +62,26 @@ const EVENT_META: Record<
   },
 };
 
+const DUE_STATE_META: Record<HomeworkDueState, { label: string; badgeClass: string }> = {
+  overdue: { label: 'Overdue', badgeClass: 'bg-danger-soft text-danger' },
+  due_today: { label: 'Due today', badgeClass: 'bg-warning-soft text-warning' },
+  due_soon: { label: 'Due soon', badgeClass: 'bg-primary-soft text-primary-soft-ink' },
+  upcoming: { label: 'Upcoming', badgeClass: 'bg-surface-subtle text-ink-secondary' },
+  closed: { label: 'Closed', badgeClass: 'bg-surface-subtle text-ink-muted' },
+};
+
+const TRACKING_OPTIONS: Array<{ value: HomeworkTrackingStatus; label: string }> = [
+  { value: 'pending', label: 'Pending' },
+  { value: 'in_progress', label: 'In Progress' },
+  { value: 'completed', label: 'Completed' },
+];
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 export function ParentTimetableCalendarPanel({
   accessToken,
   childrenList,
@@ -69,10 +96,17 @@ export function ParentTimetableCalendarPanel({
 
   const [timetableData, setTimetableData] = useState<ParentChildTimetableResponse | null>(null);
   const [calendarEvents, setCalendarEvents] = useState<CalendarEventDTO[]>([]);
+  const [homeworkFeed, setHomeworkFeed] = useState<HomeworkFeedItemDTO[]>([]);
+  const [homeworkFilter, setHomeworkFilter] = useState<'' | HomeworkTrackingStatus>('');
+  const [homeworkScopeAll, setHomeworkScopeAll] = useState(false);
+  const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
+  const [trackingBusyKey, setTrackingBusyKey] = useState<string | null>(null);
+  const [hwBanner, setHwBanner] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
   const [notifications, setNotifications] = useState<PersistedNotificationDTO[]>([]);
   const [prefs, setPrefs] = useState<NotificationPreferences | null>(null);
 
   const [loading, setLoading] = useState(false);
+  const [homeworkLoading, setHomeworkLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [prefsBusy, setPrefsBusy] = useState(false);
   const [prefsSavedBanner, setPrefsSavedBanner] = useState(false);
@@ -121,9 +155,43 @@ export function ParentTimetableCalendarPanel({
     }
   }, [accessToken]);
 
+  const loadHomework = useCallback(async () => {
+    setHomeworkLoading(true);
+    setHwBanner(null);
+    try {
+      const res = await authApi.listParentHomework(accessToken, {
+        studentId: homeworkScopeAll ? undefined : selectedStudentId || undefined,
+        status: homeworkFilter || undefined,
+        limit: 80,
+      });
+      setHomeworkFeed(res.feed);
+      setNoteDrafts((prev) => {
+        const next = { ...prev };
+        for (const item of res.feed) {
+          const key = `${item.homework.id}::${item.studentId}`;
+          if (next[key] === undefined) {
+            next[key] = item.tracking?.parentNote ?? '';
+          }
+        }
+        return next;
+      });
+    } catch (err) {
+      setHwBanner({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Unable to load homework assignments.',
+      });
+    } finally {
+      setHomeworkLoading(false);
+    }
+  }, [accessToken, homeworkScopeAll, selectedStudentId, homeworkFilter]);
+
   useEffect(() => {
     void loadChildSchedule();
   }, [loadChildSchedule]);
+
+  useEffect(() => {
+    void loadHomework();
+  }, [loadHomework]);
 
   useEffect(() => {
     void loadAlertsAndPrefs();
@@ -195,6 +263,7 @@ export function ParentTimetableCalendarPanel({
           leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
           onClick={() => {
             void loadChildSchedule();
+            void loadHomework();
             void loadAlertsAndPrefs();
           }}
         >
@@ -236,6 +305,7 @@ export function ParentTimetableCalendarPanel({
           [
             { id: 'timetable', label: 'Timetable', icon: Clock },
             { id: 'calendar', label: 'Academic Calendar', icon: CalendarDays },
+            { id: 'homework', label: 'Homework', icon: ClipboardList },
             {
               id: 'alerts',
               label: unreadCount > 0 ? `Alerts (${unreadCount})` : 'Alerts & Preferences',
@@ -549,6 +619,235 @@ export function ParentTimetableCalendarPanel({
           </div>
         )}
 
+        {/* HOMEWORK TAB */}
+        {sectionTab === 'homework' && (
+          <div className="space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { id: '', label: 'All' },
+                    { id: 'pending', label: 'Pending' },
+                    { id: 'in_progress', label: 'In Progress' },
+                    { id: 'completed', label: 'Completed' },
+                  ] as const
+                ).map((chip) => (
+                  <button
+                    key={chip.id || 'all'}
+                    type="button"
+                    onClick={() => setHomeworkFilter(chip.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors ${
+                      homeworkFilter === chip.id
+                        ? 'bg-primary text-white border-primary'
+                        : 'bg-surface border-line text-ink-secondary hover:text-ink'
+                    }`}
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+              {childrenList.length > 1 && (
+                <label className="inline-flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={homeworkScopeAll}
+                    onChange={(e) => setHomeworkScopeAll(e.target.checked)}
+                    className="accent-primary"
+                  />
+                  Show all children together
+                </label>
+              )}
+            </div>
+
+            {hwBanner && (
+              <div
+                role={hwBanner.kind === 'error' ? 'alert' : 'status'}
+                className={`rounded-xl px-3.5 py-2.5 text-xs ${
+                  hwBanner.kind === 'error'
+                    ? 'bg-danger-soft text-danger'
+                    : 'bg-success-soft text-success'
+                }`}
+              >
+                {hwBanner.text}
+              </div>
+            )}
+
+            <BookLoader
+              isLoading={homeworkLoading && homeworkFeed.length === 0}
+              size="sm"
+              label="Loading homework"
+            >
+              {homeworkFeed.length === 0 ? (
+                <EmptyState
+                  title="No homework assignments"
+                  description="Published homework for your linked children will appear here with due dates, worksheets, and progress tracking."
+                />
+              ) : (
+                <div className="space-y-3">
+                  {homeworkFeed.map((item) => {
+                    const key = `${item.homework.id}::${item.studentId}`;
+                    const dueMeta = DUE_STATE_META[item.dueState];
+                    const currentStatus: HomeworkTrackingStatus =
+                      item.tracking?.status ?? 'pending';
+                    const isBusy = trackingBusyKey === key;
+
+                    const updateTracking = async (status: HomeworkTrackingStatus) => {
+                      setTrackingBusyKey(key);
+                      setHwBanner(null);
+                      try {
+                        const res = await authApi.updateParentHomeworkTracking(
+                          accessToken,
+                          item.homework.id,
+                          {
+                            studentId: item.studentId,
+                            status,
+                            parentNote: noteDrafts[key]?.trim() || undefined,
+                          }
+                        );
+                        setHomeworkFeed((prev) =>
+                          prev.map((entry) =>
+                            entry.homework.id === item.homework.id &&
+                            entry.studentId === item.studentId
+                              ? { ...entry, tracking: res.tracking }
+                              : entry
+                          )
+                        );
+                        setHwBanner({
+                          kind: 'success',
+                          text: `Updated "${item.homework.title}" to ${status.replace('_', ' ')}.`,
+                        });
+                      } catch (err) {
+                        setHwBanner({
+                          kind: 'error',
+                          text:
+                            err instanceof Error
+                              ? err.message
+                              : 'Unable to update assignment status.',
+                        });
+                      } finally {
+                        setTrackingBusyKey(null);
+                      }
+                    };
+
+                    const downloadAttachment = async (att: HomeworkAttachmentDTO) => {
+                      try {
+                        await authApi.downloadHomeworkAttachment(accessToken, att);
+                      } catch (err) {
+                        setHwBanner({
+                          kind: 'error',
+                          text:
+                            err instanceof Error
+                              ? err.message
+                              : 'Unable to download attachment.',
+                        });
+                      }
+                    };
+
+                    return (
+                      <div
+                        key={key}
+                        className="rounded-xl border border-line bg-surface p-4 space-y-3"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span
+                                className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${dueMeta.badgeClass}`}
+                              >
+                                {dueMeta.label}
+                              </span>
+                              <span className="text-[11px] font-medium text-ink-secondary">
+                                {item.homework.subjectName}
+                              </span>
+                              <span className="text-[11px] text-ink-muted">
+                                {item.studentName} · {item.classDisplayName}
+                              </span>
+                            </div>
+                            <h4 className="text-sm font-semibold text-ink">
+                              {item.homework.title}
+                            </h4>
+                            <p className="text-xs text-ink-secondary whitespace-pre-line leading-relaxed">
+                              {item.homework.instructions}
+                            </p>
+                            <p className="text-[11px] font-mono text-ink-muted">
+                              Due {item.homework.dueDateIso}
+                              {item.homework.dueTime ? ` at ${item.homework.dueTime}` : ''} ·{' '}
+                              {item.homework.teacherName}
+                            </p>
+                          </div>
+                        </div>
+
+                        {item.homework.attachments.length > 0 && (
+                          <div className="flex flex-wrap gap-2">
+                            {item.homework.attachments.map((att) => (
+                              <button
+                                key={att.id}
+                                type="button"
+                                onClick={() => void downloadAttachment(att)}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface-subtle/60 px-2.5 py-1 text-[11px] text-ink hover:border-primary/50 cursor-pointer"
+                              >
+                                <Paperclip className="h-3 w-3 text-ink-muted" aria-hidden="true" />
+                                <span className="max-w-[180px] truncate">{att.fileName}</span>
+                                <span className="text-ink-muted font-mono">
+                                  {formatFileSize(att.sizeBytes)}
+                                </span>
+                                <Download className="h-3 w-3 text-primary" aria-hidden="true" />
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="pt-2.5 border-t border-line/70 flex flex-col sm:flex-row sm:items-center gap-2.5 justify-between">
+                          <div className="inline-flex flex-wrap p-0.5 rounded-lg bg-surface-subtle gap-0.5">
+                            {TRACKING_OPTIONS.map((opt) => (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void updateTracking(opt.value)}
+                                className={`px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors disabled:opacity-60 ${
+                                  currentStatus === opt.value
+                                    ? opt.value === 'completed'
+                                      ? 'bg-success text-white shadow-sm'
+                                      : 'bg-surface text-ink shadow-sm'
+                                    : 'text-ink-secondary hover:text-ink'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="flex items-center gap-2 flex-1 sm:max-w-xs">
+                            <input
+                              type="text"
+                              aria-label={`Optional parent note for ${item.homework.title}`}
+                              value={noteDrafts[key] ?? ''}
+                              maxLength={300}
+                              onChange={(e) =>
+                                setNoteDrafts((prev) => ({ ...prev, [key]: e.target.value }))
+                              }
+                              placeholder="Optional note (e.g. needs chart paper)"
+                              className="h-8 flex-1 rounded-lg border border-line bg-surface px-2.5 text-[11px] text-ink"
+                            />
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={isBusy}
+                              onClick={() => void updateTracking(currentStatus)}
+                            >
+                              Save
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </BookLoader>
+          </div>
+        )}
+
         {/* ALERTS & PREFERENCES TAB */}
         {sectionTab === 'alerts' && (
           <div className="space-y-5">
@@ -601,6 +900,18 @@ export function ParentTimetableCalendarPanel({
                       className="accent-primary"
                     />
                     Verified exam notices
+                  </label>
+                  <label className="inline-flex items-center gap-2 cursor-pointer text-ink-secondary">
+                    <input
+                      type="checkbox"
+                      checked={prefs.homeworkRemindersEnabled !== false}
+                      disabled={prefsBusy}
+                      onChange={(e) =>
+                        void handleUpdatePrefs({ homeworkRemindersEnabled: e.target.checked })
+                      }
+                      className="accent-primary"
+                    />
+                    Homework & due-date reminders
                   </label>
                   <label className="inline-flex items-center gap-2 cursor-pointer text-ink-secondary">
                     <input

@@ -7,10 +7,13 @@ import {
 import type {
   AuditLogEntry,
   CalendarEventDTO,
+  HomeworkDTO,
+  HomeworkHistoryEntryDTO,
   ImportJobStatus,
   NotificationPreferences,
   OtpChallengePurpose,
   ParentChildLink,
+  ParentHomeworkTrackingDTO,
   PersistedNotificationDTO,
   ScheduleConfigDTO,
   StudentCredentialMeta,
@@ -322,6 +325,11 @@ export interface AuthDataStore {
   calendarEvents: Map<string, CalendarEventDTO>;
   notifications: Map<string, PersistedNotificationDTO>;
   notificationPreferences: Map<string, NotificationPreferences>;
+  // Phase 3B — Homework & Assignments, Revision History, Parent Tracking & Verified Attachment Blobs
+  homework: Map<string, HomeworkDTO>;
+  homeworkHistory: HomeworkHistoryEntryDTO[];
+  homeworkTracking: Map<string, ParentHomeworkTrackingDTO>;
+  homeworkAttachmentBlobs: Map<string, Buffer>;
 }
 
 /**
@@ -366,6 +374,10 @@ export function createSeededAuthStore(options?: { seedSyntheticDemo?: boolean })
     calendarEvents: new Map(),
     notifications: new Map(),
     notificationPreferences: new Map(),
+    homework: new Map(),
+    homeworkHistory: [],
+    homeworkTracking: new Map(),
+    homeworkAttachmentBlobs: new Map(),
   };
 
   if (seedDemo) {
@@ -699,6 +711,106 @@ export function createSeededAuthStore(options?: { seedSyntheticDemo?: boolean })
     ];
     for (const ev of demoEvents) {
       store.calendarEvents.set(`${DEMO_SCHOOL.id}:${ev.id}`, ev);
+    }
+
+    // Phase 3B — Seed synthetic demo homework assignments for multi-child parent feed
+    const addDaysIso = (days: number): string => {
+      const dt = new Date(Date.now() + days * 86_400_000);
+      return dt.toISOString().slice(0, 10);
+    };
+    const demoHomework: HomeworkDTO[] = [
+      {
+        id: 'hw-demo-8a-math',
+        schoolId: DEMO_SCHOOL.id,
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        classId: 'cls-8a',
+        classDisplayName: 'Class VIII - Section A',
+        gradeName: 'Class VIII',
+        sectionName: 'Section A',
+        subjectId: 'sub-math',
+        subjectName: 'Mathematics',
+        teacherUid: 'usr-demo-tch-math',
+        teacherName: 'Rituparna Ghosh',
+        title: 'Linear Equations — Practice Set 4.2 (Demo)',
+        instructions: 'Solve questions 1 to 10 in your mathematics notebook and show every algebraic step clearly.',
+        dueDateIso: addDaysIso(1),
+        dueTime: '08:30',
+        status: 'published',
+        version: 1,
+        attachments: [],
+        publishedAtIso: nowIso,
+        publishedByName: 'Rituparna Ghosh',
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      },
+      {
+        id: 'hw-demo-8a-sci',
+        schoolId: DEMO_SCHOOL.id,
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        classId: 'cls-8a',
+        classDisplayName: 'Class VIII - Section A',
+        gradeName: 'Class VIII',
+        sectionName: 'Section A',
+        subjectId: 'sub-sci',
+        subjectName: 'Physical Science',
+        teacherUid: 'usr-demo-tch-sci',
+        teacherName: 'Nandini Bose',
+        title: 'Force & Pressure — Lab Reflection Sheet (Demo)',
+        instructions: 'Write a short one-paragraph observation comparing atmospheric pressure across two everyday examples.',
+        dueDateIso: addDaysIso(4),
+        status: 'published',
+        version: 1,
+        attachments: [],
+        publishedAtIso: nowIso,
+        publishedByName: 'Nandini Bose',
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      },
+      {
+        id: 'hw-demo-5b-evs',
+        schoolId: DEMO_SCHOOL.id,
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        classId: 'cls-5b',
+        classDisplayName: 'Class V - Section B',
+        gradeName: 'Class V',
+        sectionName: 'Section B',
+        subjectId: 'sub-evs',
+        subjectName: 'Environmental Studies',
+        teacherUid: 'usr-demo-tch-evs',
+        teacherName: 'Moumita Pal',
+        title: 'Water Conservation Poster Sketch (Demo)',
+        instructions: 'Draw three practical ways your family saves water at home on one A4 sheet with brief captions.',
+        dueDateIso: addDaysIso(2),
+        status: 'published',
+        version: 1,
+        attachments: [],
+        publishedAtIso: nowIso,
+        publishedByName: 'Moumita Pal',
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      },
+    ];
+    for (const hw of demoHomework) {
+      store.homework.set(`${DEMO_SCHOOL.id}:${hw.id}`, hw);
+      store.homeworkHistory.push({
+        id: `hwh-seed-${hw.id}`,
+        schoolId: DEMO_SCHOOL.id,
+        homeworkId: hw.id,
+        classId: hw.classId,
+        version: 1,
+        action: 'published',
+        summary: `Seeded synthetic demo assignment "${hw.title}".`,
+        snapshotTitle: hw.title,
+        snapshotDueDateIso: hw.dueDateIso,
+        snapshotStatus: hw.status,
+        actorUid: hw.teacherUid,
+        actorName: hw.teacherName,
+        actorRole: 'teacher',
+        createdAtIso: nowIso,
+      });
     }
   }
 

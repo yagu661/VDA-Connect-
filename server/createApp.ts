@@ -1315,6 +1315,303 @@ export function createApiRouter(options?: CreateAppOptions) {
     })
   );
 
+  // ===========================================================================
+  // Phase 3B — Homework & Assignments (Teacher, Admin, Parent & Attachments)
+  // ===========================================================================
+
+  const validHomeworkStatuses = new Set(['draft', 'published', 'closed', 'archived']);
+  const parseHomeworkStatus = (raw: unknown) =>
+    typeof raw === 'string' && validHomeworkStatuses.has(raw)
+      ? (raw as 'draft' | 'published' | 'closed' | 'archived')
+      : undefined;
+
+  // Teacher homework management (strictly assigned class & subject)
+  router.get(
+    '/teacher/homework',
+    withAuth(async (req, res) => {
+      const classId =
+        typeof req.query.classId === 'string' && req.query.classId.trim()
+          ? req.query.classId.trim()
+          : undefined;
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const homework = await service.listTeacherHomework(req.authUser!, {
+        classId,
+        status: parseHomeworkStatus(req.query.status),
+        limit: Number.isFinite(limitRaw) ? limitRaw : undefined,
+      });
+      res.json({ homework });
+    })
+  );
+
+  router.post(
+    '/teacher/homework',
+    withAuth(async (req, res) => {
+      const result = await service.createHomework(req.authUser!, req.authUser!.schoolId, req.body);
+      res.status(201).json(result);
+    })
+  );
+
+  router.get(
+    '/teacher/homework/:homeworkId',
+    withAuth(async (req, res) => {
+      const homework = await service.getHomeworkDetailForStaff(
+        req.authUser!,
+        req.authUser!.schoolId,
+        String(req.params.homeworkId)
+      );
+      res.json({ homework });
+    })
+  );
+
+  router.patch(
+    '/teacher/homework/:homeworkId',
+    withAuth(async (req, res) => {
+      const homework = await service.updateHomework(
+        req.authUser!,
+        req.authUser!.schoolId,
+        String(req.params.homeworkId),
+        req.body
+      );
+      res.json({ homework });
+    })
+  );
+
+  router.post(
+    '/teacher/homework/:homeworkId/publish',
+    withAuth(async (req, res) => {
+      const result = await service.publishHomework(
+        req.authUser!,
+        req.authUser!.schoolId,
+        String(req.params.homeworkId),
+        req.body
+      );
+      res.json(result);
+    })
+  );
+
+  router.post(
+    '/teacher/homework/:homeworkId/close',
+    withAuth(async (req, res) => {
+      const homework = await service.transitionHomeworkStatus(
+        req.authUser!,
+        req.authUser!.schoolId,
+        String(req.params.homeworkId),
+        'closed'
+      );
+      res.json({ homework });
+    })
+  );
+
+  router.get(
+    '/teacher/homework/:homeworkId/history',
+    withAuth(async (req, res) => {
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const history = await service.listHomeworkHistoryForStaff(
+        req.authUser!,
+        req.authUser!.schoolId,
+        String(req.params.homeworkId),
+        Number.isFinite(limitRaw) ? limitRaw : undefined
+      );
+      res.json({ history });
+    })
+  );
+
+  // Admin homework oversight, history, archiving & deduplicated deadline reminders
+  router.get(
+    '/admin/homework',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const classId =
+        typeof req.query.classId === 'string' && req.query.classId.trim()
+          ? req.query.classId.trim()
+          : undefined;
+      const subjectId =
+        typeof req.query.subjectId === 'string' && req.query.subjectId.trim()
+          ? req.query.subjectId.trim()
+          : undefined;
+      const teacherUid =
+        typeof req.query.teacherUid === 'string' && req.query.teacherUid.trim()
+          ? req.query.teacherUid.trim()
+          : undefined;
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const homework = await service.listAdminHomework(req.authUser!, schoolId, {
+        classId,
+        subjectId,
+        teacherUid,
+        status: parseHomeworkStatus(req.query.status),
+        limit: Number.isFinite(limitRaw) ? limitRaw : undefined,
+      });
+      res.json({ homework });
+    })
+  );
+
+  router.post(
+    '/admin/homework',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const result = await service.createHomework(req.authUser!, schoolId, req.body);
+      res.status(201).json(result);
+    })
+  );
+
+  router.patch(
+    '/admin/homework/:homeworkId',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const homework = await service.updateHomework(
+        req.authUser!,
+        schoolId,
+        String(req.params.homeworkId),
+        req.body
+      );
+      res.json({ homework });
+    })
+  );
+
+  router.post(
+    '/admin/homework/:homeworkId/publish',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const result = await service.publishHomework(
+        req.authUser!,
+        schoolId,
+        String(req.params.homeworkId),
+        req.body
+      );
+      res.json(result);
+    })
+  );
+
+  router.post(
+    '/admin/homework/:homeworkId/archive',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const homework = await service.transitionHomeworkStatus(
+        req.authUser!,
+        schoolId,
+        String(req.params.homeworkId),
+        'archived'
+      );
+      res.json({ homework });
+    })
+  );
+
+  router.get(
+    '/admin/homework/:homeworkId/history',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const history = await service.listHomeworkHistoryForStaff(
+        req.authUser!,
+        schoolId,
+        String(req.params.homeworkId),
+        Number.isFinite(limitRaw) ? limitRaw : undefined
+      );
+      res.json({ history });
+    })
+  );
+
+  router.post(
+    '/admin/homework/send-reminders',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const result = await service.sendHomeworkDeadlineReminders(req.authUser!, schoolId, req.body);
+      res.json(result);
+    })
+  );
+
+  // Secure server-mediated homework attachments
+  router.post(
+    '/homework/:homeworkId/attachments',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const result = await service.uploadHomeworkAttachment(
+        req.authUser!,
+        schoolId,
+        String(req.params.homeworkId),
+        req.body
+      );
+      res.status(201).json(result);
+    })
+  );
+
+  router.delete(
+    '/homework/:homeworkId/attachments/:attachmentId',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const homework = await service.deleteHomeworkAttachment(
+        req.authUser!,
+        schoolId,
+        String(req.params.homeworkId),
+        String(req.params.attachmentId)
+      );
+      res.json({ homework });
+    })
+  );
+
+  router.get(
+    '/homework/:homeworkId/attachments/:attachmentId/download',
+    withAuth(async (req, res) => {
+      const file = await service.downloadHomeworkAttachment(
+        req.authUser!,
+        String(req.params.homeworkId),
+        String(req.params.attachmentId)
+      );
+      res.setHeader('Content-Type', file.mimeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${file.fileName.replace(/["\\\r\n]/g, '_')}"`
+      );
+      res.send(file.bytes);
+    })
+  );
+
+  // Parent multi-child homework feed & tracking
+  router.get(
+    '/parent/homework',
+    withAuth(async (req, res) => {
+      const studentId =
+        typeof req.query.studentId === 'string' && req.query.studentId.trim()
+          ? req.query.studentId.trim()
+          : undefined;
+      const statusRaw = req.query.status;
+      const status =
+        statusRaw === 'pending' || statusRaw === 'in_progress' || statusRaw === 'completed'
+          ? statusRaw
+          : undefined;
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const feed = await service.listParentHomeworkFeed(req.authUser!, {
+        studentId,
+        status,
+        limit: Number.isFinite(limitRaw) ? limitRaw : undefined,
+      });
+      res.json({ feed });
+    })
+  );
+
+  router.put(
+    '/parent/homework/:homeworkId/tracking',
+    withAuth(async (req, res) => {
+      const tracking = await service.updateParentHomeworkTracking(
+        req.authUser!,
+        String(req.params.homeworkId),
+        req.body
+      );
+      res.json({ tracking });
+    })
+  );
+
   // Centralized error responder (never leaks stack traces or secrets)
   router.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof AuthServiceError) {
