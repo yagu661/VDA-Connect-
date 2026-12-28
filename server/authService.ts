@@ -1188,7 +1188,13 @@ export class AuthService {
     };
   }
 
-  /** Parent-only atomic student password reset (blocked while independentStudentLoginEnabled is false). */
+  /**
+   * Safely retired under the final parent-only authentication policy.
+   * Independent student login is disabled (`INDEPENDENT_STUDENT_LOGIN_ENABLED = false`),
+   * so issuing one-time student passwords is blocked with `403 STUDENT_LOGIN_DISABLED`.
+   * Historical student user records, credential metadata, and `VDA-XXXXXX` username locks
+   * are preserved without granting student authentication access.
+   */
   async resetStudentPasswordByParent(
     actor: AuthSessionUser,
     studentId: string
@@ -2076,9 +2082,57 @@ export class AuthService {
       records: params.records,
     });
 
-    const existingJob = requestedImportId
-      ? await this.repo.getImportBatch(params.schoolId, requestedImportId)
-      : null;
+    // Atomically acquire the processing lease BEFORE expensive validation, username allocation,
+    // and synchronous scrypt hashing so concurrent resumes immediately return 409 IMPORT_IN_PROGRESS.
+    let acquiredLeaseOwner: string | undefined;
+    let leasePreviousStatus: StoredImportBatch['status'] | undefined;
+    let existingJob: StoredImportBatch | null = null;
+
+    if (requestedImportId) {
+      const candidateLeaseOwner = generateRandomId('lease');
+      const leaseResult = await this.repo.acquireImportLeaseAtomic({
+        schoolId: params.schoolId,
+        batchId: requestedImportId,
+        contentFingerprint,
+        leaseOwner: candidateLeaseOwner,
+      });
+      if (leaseResult.kind === 'error') {
+        throw new AuthServiceError(
+          leaseResult.statusCode,
+          leaseResult.code,
+          leaseResult.message,
+          leaseResult.batch ? { importJob: this.toImportJobSummary(leaseResult.batch) } : undefined
+        );
+      }
+      if (leaseResult.kind === 'already_completed') {
+        const done = leaseResult.batch;
+        return {
+          importId: done.batchId,
+          batchId: done.batchId,
+          schoolId: done.schoolId,
+          academicYear: done.academicYear,
+          status: done.status,
+          contentFingerprint: done.contentFingerprint,
+          totalRows: done.totalRows,
+          importedCount: done.importedCount,
+          failedRowsCount: 0,
+          remainingRowsCount: done.remainingRowsCount,
+          lastCommittedChunkIndex: done.lastCommittedChunkIndex,
+          totalChunks: done.totalChunks,
+          linkedParentsCount: done.linkedParentsCount,
+          committedAtIso: done.committedAtIso,
+          auditLogId: done.auditLogId,
+          chunksCommitted: 0,
+          chunksSkipped: done.totalChunks,
+          provisionedStudents: [],
+        };
+      }
+      if (leaseResult.kind === 'acquired') {
+        existingJob = leaseResult.batch;
+        acquiredLeaseOwner = candidateLeaseOwner;
+        leasePreviousStatus = leaseResult.previousStatus;
+      }
+    }
 
     if (params.resume && !existingJob) {
       throw new AuthServiceError(
@@ -2088,195 +2142,179 @@ export class AuthService {
       );
     }
 
-    if (existingJob) {
-      if (existingJob.contentFingerprint !== contentFingerprint) {
-        throw new AuthServiceError(
-          409,
-          'IMPORT_FINGERPRINT_MISMATCH',
-          'This import ID is already bound to different file contents. Start a new import for a modified file.',
-          { importJob: this.toImportJobSummary(existingJob) }
-        );
+    let commitCalled = false;
+    try {
+      const committedChunkSet = new Set<number>(existingJob?.committedChunks ?? []);
+      const isResumingWithCommittedChunks = committedChunkSet.size > 0;
+
+      if (!isResumingWithCommittedChunks) {
+        const report = await this.validateStudentImport(params);
+        if (!report.canCommit) {
+          throw new AuthServiceError(
+            422,
+            'IMPORT_VALIDATION_FAILED',
+            `Import blocked: resolve ${report.errorCount} validation error(s) before committing.`
+          );
+        }
+      } else {
+        // On resume, validate the entire roster structurally while ignoring
+        // duplicate-admission errors ONLY for rows whose chunk checkpoint already committed.
+        const report = await this.validateStudentImport(params);
+        const blockingIssues = report.issues.filter((issue) => {
+          if (issue.severity !== 'error') return false;
+          if (issue.code !== 'DUPLICATE_ADMISSION_EXISTING') return true;
+          const rowIndex = params.records.findIndex((r) => r.rowNumber === issue.rowNumber);
+          if (rowIndex === -1) return true;
+          const chunkIndex = Math.floor(rowIndex / IMPORT_CHUNK_SIZE);
+          return !committedChunkSet.has(chunkIndex);
+        });
+        if (blockingIssues.length > 0) {
+          throw new AuthServiceError(
+            422,
+            'IMPORT_VALIDATION_FAILED',
+            `Import resume blocked: resolve ${blockingIssues.length} validation error(s) in uncommitted rows.`
+          );
+        }
       }
-      if (existingJob.status === 'completed') {
-        return {
-          importId: existingJob.batchId,
-          batchId: existingJob.batchId,
-          schoolId: existingJob.schoolId,
-          academicYear: existingJob.academicYear,
-          status: existingJob.status,
-          contentFingerprint: existingJob.contentFingerprint,
-          totalRows: existingJob.totalRows,
-          importedCount: existingJob.importedCount,
-          failedRowsCount: 0,
-          remainingRowsCount: existingJob.remainingRowsCount,
-          lastCommittedChunkIndex: existingJob.lastCommittedChunkIndex,
-          totalChunks: existingJob.totalChunks,
-          linkedParentsCount: existingJob.linkedParentsCount,
-          committedAtIso: existingJob.committedAtIso,
-          auditLogId: existingJob.auditLogId,
-          chunksCommitted: 0,
-          chunksSkipped: existingJob.totalChunks,
-          provisionedStudents: [],
+
+      const nowMs = this.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const [allocatedUsernames, school] = await Promise.all([
+        this.allocateUniqueVdaUsernames(params.schoolId, params.records.length),
+        this.repo.getSchool(params.schoolId),
+      ]);
+
+      const rows = params.records.map((rec, rowIndex) => {
+        const parsed = studentImportRowSchema.parse({
+          admissionId: rec.data.admissionId,
+          fullName: rec.data.fullName,
+          className: rec.data.className,
+          sectionName: rec.data.sectionName,
+          rollNumber: rec.data.rollNumber,
+          parentMobile: normalizeIndianMobile(rec.data.parentMobile || '') || '',
+          academicYear: rec.data.academicYear || parsedYear.data,
+          schoolId: rec.data.schoolId || undefined,
+          parentName: rec.data.parentName || undefined,
+          relationship: rec.data.relationship
+            ? (rec.data.relationship.toLowerCase() as 'mother' | 'father' | 'guardian')
+            : undefined,
+        });
+
+        const admissionCodeLower = parsed.admissionId.toLowerCase();
+        const { rowId, studentId, provisionUserUid } = this.computeDeterministicRowIdentity(
+          params.schoolId,
+          batchId,
+          rowIndex,
+          admissionCodeLower
+        );
+        const mobileBlindIndex = computeMobileBlindIndex(
+          params.schoolId,
+          toIndianE164(parsed.parentMobile)
+        );
+        const username = allocatedUsernames[rowIndex];
+
+        const admission: StoredStudentAdmission = {
+          studentId,
+          schoolId: params.schoolId,
+          admissionCode: parsed.admissionId,
+          admissionCodeLower,
+          username,
+          displayName: parsed.fullName,
+          displayNameLower: parsed.fullName.toLowerCase(),
+          firstName: deriveFirstName(parsed.fullName),
+          classId: deriveClassId(parsed.className, parsed.sectionName),
+          className: parsed.className,
+          sectionName: parsed.sectionName,
+          rollNumber: parsed.rollNumber,
+          academicYear: parsed.academicYear,
+          enrollmentStatus: 'active',
+          parentMobileBlindIndex: mobileBlindIndex,
+          parentMobileMasked: maskIndianMobile(parsed.parentMobile),
+          parentName: parsed.parentName,
+          relationship: parsed.relationship || 'guardian',
+          isSyntheticDemo: Boolean(school?.isDemoInstance),
+          createdAtIso: nowIso,
         };
-      }
-    }
 
-    const committedChunkSet = new Set<number>(existingJob?.committedChunks ?? []);
-    const isResumingWithCommittedChunks = committedChunkSet.size > 0;
-
-    if (!isResumingWithCommittedChunks) {
-      const report = await this.validateStudentImport(params);
-      if (!report.canCommit) {
-        throw new AuthServiceError(
-          422,
-          'IMPORT_VALIDATION_FAILED',
-          `Import blocked: resolve ${report.errorCount} validation error(s) before committing.`
-        );
-      }
-    } else {
-      // On resume, validate the entire roster structurally while ignoring
-      // duplicate-admission errors ONLY for rows whose chunk checkpoint already committed.
-      const report = await this.validateStudentImport(params);
-      const blockingIssues = report.issues.filter((issue) => {
-        if (issue.severity !== 'error') return false;
-        if (issue.code !== 'DUPLICATE_ADMISSION_EXISTING') return true;
-        const rowIndex = params.records.findIndex((r) => r.rowNumber === issue.rowNumber);
-        if (rowIndex === -1) return true;
-        const chunkIndex = Math.floor(rowIndex / IMPORT_CHUNK_SIZE);
-        return !committedChunkSet.has(chunkIndex);
-      });
-      if (blockingIssues.length > 0) {
-        throw new AuthServiceError(
-          422,
-          'IMPORT_VALIDATION_FAILED',
-          `Import resume blocked: resolve ${blockingIssues.length} validation error(s) in uncommitted rows.`
-        );
-      }
-    }
-
-    const nowMs = this.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const [allocatedUsernames, school] = await Promise.all([
-      this.allocateUniqueVdaUsernames(params.schoolId, params.records.length),
-      this.repo.getSchool(params.schoolId),
-    ]);
-
-    const rows = params.records.map((rec, rowIndex) => {
-      const parsed = studentImportRowSchema.parse({
-        admissionId: rec.data.admissionId,
-        fullName: rec.data.fullName,
-        className: rec.data.className,
-        sectionName: rec.data.sectionName,
-        rollNumber: rec.data.rollNumber,
-        parentMobile: normalizeIndianMobile(rec.data.parentMobile || '') || '',
-        academicYear: rec.data.academicYear || parsedYear.data,
-        schoolId: rec.data.schoolId || undefined,
-        parentName: rec.data.parentName || undefined,
-        relationship: rec.data.relationship
-          ? (rec.data.relationship.toLowerCase() as 'mother' | 'father' | 'guardian')
-          : undefined,
+        return {
+          rowIndex,
+          rowNumber: rec.rowNumber,
+          rowId,
+          admission,
+          provisionUserUid,
+          provisionPasswordHash: hashSecret(generateSecureStudentPassword(14)),
+        };
       });
 
-      const admissionCodeLower = parsed.admissionId.toLowerCase();
-      const { rowId, studentId, provisionUserUid } = this.computeDeterministicRowIdentity(
-        params.schoolId,
-        batchId,
-        rowIndex,
-        admissionCodeLower
-      );
-      const mobileBlindIndex = computeMobileBlindIndex(
-        params.schoolId,
-        toIndianE164(parsed.parentMobile)
-      );
-      const username = allocatedUsernames[rowIndex];
-
-      const admission: StoredStudentAdmission = {
-        studentId,
+      const auditLogId = generateRandomId('aud');
+      commitCalled = true;
+      const outcome = await this.repo.commitStudentImportAtomic({
         schoolId: params.schoolId,
-        admissionCode: parsed.admissionId,
-        admissionCodeLower,
-        username,
-        displayName: parsed.fullName,
-        displayNameLower: parsed.fullName.toLowerCase(),
-        firstName: deriveFirstName(parsed.fullName),
-        classId: deriveClassId(parsed.className, parsed.sectionName),
-        className: parsed.className,
-        sectionName: parsed.sectionName,
-        rollNumber: parsed.rollNumber,
-        academicYear: parsed.academicYear,
-        enrollmentStatus: 'active',
-        parentMobileBlindIndex: mobileBlindIndex,
-        parentMobileMasked: maskIndianMobile(parsed.parentMobile),
-        parentName: parsed.parentName,
-        relationship: parsed.relationship || 'guardian',
-        isSyntheticDemo: Boolean(school?.isDemoInstance),
-        createdAtIso: nowIso,
-      };
+        academicYear: parsedYear.data,
+        fileName: params.fileName,
+        batchId,
+        contentFingerprint,
+        leaseOwner: acquiredLeaseOwner,
+        committedByUid: params.actor.uid,
+        committedByName: params.actor.displayName,
+        nowIso,
+        nowMs,
+        auditLogId,
+        auditTimestampLabel: formatShortTimestamp(nowMs),
+        failBeforeChunkIndex: params.failBeforeChunkIndex,
+        rows,
+      });
 
+      if (!outcome.ok) {
+        const errorDetails = outcome.details
+          ? {
+              importJob: this.toImportJobSummary(outcome.details.batch),
+              failedChunkIndex: outcome.details.failedChunkIndex,
+              failedRowsCount: outcome.details.failedRowsCount,
+              failedRowNumbers: outcome.details.failedRowNumbers,
+            }
+          : undefined;
+        throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message, errorDetails);
+      }
+
+      const batch = outcome.value.batch;
+      this.invalidateClassCountCache(params.schoolId);
       return {
-        rowIndex,
-        rowNumber: rec.rowNumber,
-        rowId,
-        admission,
-        provisionUserUid,
-        provisionPasswordHash: hashSecret(generateSecureStudentPassword(14)),
+        importId: batch.batchId,
+        batchId: batch.batchId,
+        schoolId: batch.schoolId,
+        academicYear: batch.academicYear,
+        status: batch.status,
+        contentFingerprint: batch.contentFingerprint,
+        totalRows: batch.totalRows,
+        importedCount: batch.importedCount,
+        failedRowsCount: batch.failedRowsCount,
+        remainingRowsCount: batch.remainingRowsCount,
+        lastCommittedChunkIndex: batch.lastCommittedChunkIndex,
+        totalChunks: batch.totalChunks,
+        linkedParentsCount: outcome.value.linkedParentsCount,
+        committedAtIso: batch.committedAtIso,
+        auditLogId: batch.auditLogId,
+        chunksCommitted: outcome.value.chunksCommitted,
+        chunksSkipped: outcome.value.chunksSkipped,
+        provisionedStudents: outcome.value.provisionedStudents.map((s) => ({
+          ...s,
+          username: formatStudentUsernameForDisplay(s.username),
+        })),
       };
-    });
-
-    const auditLogId = generateRandomId('aud');
-    const outcome = await this.repo.commitStudentImportAtomic({
-      schoolId: params.schoolId,
-      academicYear: parsedYear.data,
-      fileName: params.fileName,
-      batchId,
-      contentFingerprint,
-      committedByUid: params.actor.uid,
-      committedByName: params.actor.displayName,
-      nowIso,
-      nowMs,
-      auditLogId,
-      auditTimestampLabel: formatShortTimestamp(nowMs),
-      failBeforeChunkIndex: params.failBeforeChunkIndex,
-      rows,
-    });
-
-    if (!outcome.ok) {
-      const errorDetails = outcome.details
-        ? {
-            importJob: this.toImportJobSummary(outcome.details.batch),
-            failedChunkIndex: outcome.details.failedChunkIndex,
-            failedRowsCount: outcome.details.failedRowsCount,
-            failedRowNumbers: outcome.details.failedRowNumbers,
-          }
-        : undefined;
-      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message, errorDetails);
+    } catch (err) {
+      if (acquiredLeaseOwner && requestedImportId && !commitCalled) {
+        await this.repo
+          .releaseImportLeaseAtomic({
+            schoolId: params.schoolId,
+            batchId: requestedImportId,
+            leaseOwner: acquiredLeaseOwner,
+            previousStatus: leasePreviousStatus ?? 'partially_completed',
+          })
+          .catch(() => undefined);
+      }
+      throw err;
     }
-
-    const batch = outcome.value.batch;
-    this.invalidateClassCountCache(params.schoolId);
-    return {
-      importId: batch.batchId,
-      batchId: batch.batchId,
-      schoolId: batch.schoolId,
-      academicYear: batch.academicYear,
-      status: batch.status,
-      contentFingerprint: batch.contentFingerprint,
-      totalRows: batch.totalRows,
-      importedCount: batch.importedCount,
-      failedRowsCount: batch.failedRowsCount,
-      remainingRowsCount: batch.remainingRowsCount,
-      lastCommittedChunkIndex: batch.lastCommittedChunkIndex,
-      totalChunks: batch.totalChunks,
-      linkedParentsCount: outcome.value.linkedParentsCount,
-      committedAtIso: batch.committedAtIso,
-      auditLogId: batch.auditLogId,
-      chunksCommitted: outcome.value.chunksCommitted,
-      chunksSkipped: outcome.value.chunksSkipped,
-      provisionedStudents: outcome.value.provisionedStudents.map((s) => ({
-        ...s,
-        username: formatStudentUsernameForDisplay(s.username),
-      })),
-    };
   }
 
   async listAuditLogs(actor: AuthSessionUser, schoolId: string): Promise<AuditLogEntry[]> {

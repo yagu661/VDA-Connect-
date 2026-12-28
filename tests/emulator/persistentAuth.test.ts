@@ -179,7 +179,7 @@ describe('Phase 2B — Persistent Firestore Auth Repository (Live Emulator)', ()
     expect(expDoc.data()?.encryptedMobileDestination).toBeNull();
   });
 
-  it('persists parent registration, sessions, password hashes, and student resets across server restarts', async () => {
+  it('persists parent registration, sessions, and password hashes while enforcing parent-only access across server restarts', async () => {
     const spy = createTestSmsSpy();
     const realE164 = `+91${DEMO_SYNTHETIC_PARENT_MOBILE}`;
 
@@ -231,35 +231,74 @@ describe('Phase 2B — Persistent Firestore Auth Repository (Live Emulator)', ()
     await expect(s3.service.authenticateToken(parentLogin.accessToken)).rejects.toThrow(/expired/i);
     expect((await s3.service.authenticateToken(reg.accessToken)).uid).toBe(reg.user.uid);
 
-    // Parent resets linked student password -> persists across restart, zero plaintext stored
+    // Parent-only policy across restarts: linked children remain readable without student login
     const childId = reg.linkedStudents[0].studentId;
-    const reset1 = await s3.service.resetStudentPasswordByParent(reg.user, childId);
-    const stuDocSnap = await s3.db.collection(`schools/${DEMO_SCHOOL.id}/students`).doc(childId).get();
-    expect(JSON.stringify(stuDocSnap.data())).not.toContain(reset1.oneTimePassword);
+    const childUsername = reg.linkedStudents[0].username;
+    const childrenAfterRestart = await s3.service.listLinkedChildrenForParent(reg.user);
+    expect(childrenAfterRestart).toHaveLength(2);
+    expect(childrenAfterRestart[0].studentLoginEnabled).toBe(false);
+    expect(childrenAfterRestart[0].canResetStudentPassword).toBe(false);
 
-    // Restart #4: student signs in with issued password, cannot self-change, cross-school blocked
+    // Historical student user record and permanent username lock remain preserved safely
+    const stuDocSnap = await s3.db.collection(`schools/${DEMO_SCHOOL.id}/students`).doc(childId).get();
+    expect(stuDocSnap.exists).toBe(true);
+    const lockId = crypto
+      .createHash('sha256')
+      .update(childUsername.toLowerCase(), 'utf8')
+      .digest('hex');
+    const lockSnap = await s3.db.doc(`schools/${DEMO_SCHOOL.id}/studentUsernameLocks/${lockId}`).get();
+    expect(lockSnap.exists).toBe(true);
+
+    // Student password reset, direct student login, and student self-profile MUST be blocked
     const s4 = createFreshService({ smsProvider: spy.provider });
-    const stuLogin = await s4.service.loginStudent({
-      schoolId: DEMO_SCHOOL.id,
-      username: reset1.username,
-      password: reset1.oneTimePassword,
-    });
-    expect(stuLogin.user.role).toBe('student');
+    await expect(
+      s4.service.resetStudentPasswordByParent(reg.user, childId)
+    ).rejects.toMatchObject({ statusCode: 403, code: 'STUDENT_LOGIN_DISABLED' });
     await expect(
       s4.service.resetStudentPasswordByParent(reg.user, 'stu-northstar-01')
-    ).rejects.toThrow(/not found|not authorized/i);
+    ).rejects.toMatchObject({ statusCode: 403, code: 'STUDENT_LOGIN_DISABLED' });
+    await expect(
+      s4.service.loginStudent({
+        schoolId: DEMO_SCHOOL.id,
+        username: childUsername,
+        password: 'AnyPassword2026',
+      })
+    ).rejects.toMatchObject({ statusCode: 403, code: 'STUDENT_LOGIN_DISABLED' });
+    await expect(
+      s4.service.getStudentSelfProfile({
+        uid: 'usr-legacy-stu',
+        schoolId: DEMO_SCHOOL.id,
+        role: 'student',
+        displayName: 'Legacy Student',
+        firstName: 'Legacy',
+        studentId: childId,
+        isActive: true,
+        isSyntheticDemo: true,
+      })
+    ).rejects.toMatchObject({ statusCode: 403, code: 'STUDENT_LOGIN_DISABLED' });
 
-    // Second parent reset revokes prior student session across restart
-    const reset2 = await s4.service.resetStudentPasswordByParent(reg.user, childId);
-    expect(reset2.oneTimePassword).not.toBe(reset1.oneTimePassword);
-    const s5 = createFreshService({ smsProvider: spy.provider });
-    await expect(s5.service.authenticateToken(stuLogin.accessToken)).rejects.toThrow(/expired|no longer valid/i);
-    const stuLogin2 = await s5.service.loginStudent({
+    // Any legacy persisted student session is rejected AND deleted immediately on restart
+    const legacyRawToken = 'legacy-student-session-token-emulator-check';
+    const legacyTokenHash = crypto
+      .createHmac('sha256', TEST_SESSION_SECRET)
+      .update(legacyRawToken)
+      .digest('hex');
+    await s4.db.doc(`authSessions/${legacyTokenHash}`).set({
+      tokenHash: legacyTokenHash,
+      uid: (stuDocSnap.data() as { userId?: string }).userId || 'usr-legacy-stu',
       schoolId: DEMO_SCHOOL.id,
-      username: reset2.username,
-      password: reset2.oneTimePassword,
+      role: 'student',
+      tokenVersion: 1,
+      createdAtMs: Date.now(),
+      expiresAtMs: Date.now() + 60 * 60 * 1000,
     });
-    expect(stuLogin2.user.role).toBe('student');
+    const s5 = createFreshService({ smsProvider: spy.provider });
+    await expect(s5.service.authenticateToken(legacyRawToken)).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'STUDENT_LOGIN_DISABLED',
+    });
+    const deletedSessionSnap = await s5.db.doc(`authSessions/${legacyTokenHash}`).get();
+    expect(deletedSessionSnap.exists).toBe(false);
   });
 
   it('guarantees atomic uniqueness under concurrent parent registrations, admin bootstraps, and OTP verifications', async () => {
@@ -500,14 +539,35 @@ describe('Phase 2B — Persistent Firestore Auth Repository (Live Emulator)', ()
       [father.user.uid, mother.user.uid].sort()
     );
 
-    // Both Father and Mother can reset password for shared child; Mother is blocked from unlinked child
-    const resetByFather = await s.service.resetStudentPasswordByParent(father.user, sharedStudentId);
-    expect(resetByFather.oneTimePassword.length).toBeGreaterThanOrEqual(12);
-    const resetByMother = await s.service.resetStudentPasswordByParent(mother.user, sharedStudentId);
-    expect(resetByMother.oneTimePassword.length).toBeGreaterThanOrEqual(12);
+    // Both Father and Mother see the shared child read-only; Mother does NOT see the unlinked child
+    const fatherChildren = await s.service.listLinkedChildrenForParent(father.user);
+    const motherChildren = await s.service.listLinkedChildrenForParent(mother.user);
+    expect(fatherChildren.some((c) => c.studentId === sharedStudentId)).toBe(true);
+    expect(fatherChildren.some((c) => c.studentId === unlinkedStudentId)).toBe(true);
+    expect(motherChildren.some((c) => c.studentId === sharedStudentId)).toBe(true);
+    expect(motherChildren.some((c) => c.studentId === unlinkedStudentId)).toBe(false);
+    expect(motherChildren.every((c) => c.studentLoginEnabled === false && c.canResetStudentPassword === false)).toBe(true);
+
+    // Retired student credential reset remains blocked with 403 STUDENT_LOGIN_DISABLED for all parents
+    await expect(
+      s.service.resetStudentPasswordByParent(father.user, sharedStudentId)
+    ).rejects.toMatchObject({ statusCode: 403, code: 'STUDENT_LOGIN_DISABLED' });
+    await expect(
+      s.service.resetStudentPasswordByParent(mother.user, sharedStudentId)
+    ).rejects.toMatchObject({ statusCode: 403, code: 'STUDENT_LOGIN_DISABLED' });
     await expect(
       s.service.resetStudentPasswordByParent(mother.user, unlinkedStudentId)
-    ).rejects.toThrow(/not authorized/i);
+    ).rejects.toMatchObject({ statusCode: 403, code: 'STUDENT_LOGIN_DISABLED' });
+
+    // Revoking Mother's link removes access immediately while Father retains full read access
+    const motherLink = linkedParents.find((p) => p.parentUid === mother.user.uid)!;
+    await s.service.revokeParentLink(admin.user, DEMO_SCHOOL.id, motherLink.id, {
+      reason: 'Emulator test link revocation check',
+    });
+    const motherChildrenAfterRevoke = await s.service.listLinkedChildrenForParent(mother.user);
+    const fatherChildrenAfterRevoke = await s.service.listLinkedChildrenForParent(father.user);
+    expect(motherChildrenAfterRevoke.some((c) => c.studentId === sharedStudentId)).toBe(false);
+    expect(fatherChildrenAfterRevoke.some((c) => c.studentId === sharedStudentId)).toBe(true);
   }, 60000);
 
   it('stores and paginates 5,000 synthetic students cleanly with tenant isolation in Firestore Emulator', async () => {

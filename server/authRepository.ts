@@ -181,6 +181,39 @@ export interface ImportJobFailureDetails {
   failedRowNumbers: number[];
 }
 
+export interface AcquireImportLeaseInput {
+  schoolId: string;
+  batchId: string;
+  contentFingerprint: string;
+  leaseOwner: string;
+  nowMs?: number;
+  nowIso?: string;
+}
+
+export type AcquireImportLeaseResult =
+  | { kind: 'not_found' }
+  | {
+      kind: 'acquired';
+      batch: StoredImportBatch;
+      previousStatus: StoredImportBatch['status'];
+    }
+  | { kind: 'already_completed'; batch: StoredImportBatch }
+  | {
+      kind: 'error';
+      code: string;
+      statusCode: number;
+      message: string;
+      batch?: StoredImportBatch;
+    };
+
+export interface ReleaseImportLeaseInput {
+  schoolId: string;
+  batchId: string;
+  leaseOwner: string;
+  previousStatus: StoredImportBatch['status'];
+  nowIso?: string;
+}
+
 export interface CommitStudentImportOutput {
   batch: StoredImportBatch;
   linkedParentsCount: number;
@@ -539,6 +572,12 @@ export interface AuthRepository {
     schoolId: string,
     limit?: number
   ): Promise<StoredImportBatch[]>;
+  acquireImportLeaseAtomic(
+    input: AcquireImportLeaseInput
+  ): Promise<AcquireImportLeaseResult>;
+  releaseImportLeaseAtomic(
+    input: ReleaseImportLeaseInput
+  ): Promise<void>;
   commitStudentImportAtomic(
     input: CommitStudentImportInput
   ): Promise<

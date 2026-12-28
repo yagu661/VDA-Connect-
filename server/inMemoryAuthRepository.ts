@@ -5,6 +5,8 @@ import {
   IMPORT_CHUNK_SIZE,
   IMPORT_LEASE_TTL_MS,
   MAX_PAGE_SIZE,
+  type AcquireImportLeaseInput,
+  type AcquireImportLeaseResult,
   type AtomicFailure,
   type AtomicOutcome,
   type AtomicResult,
@@ -12,6 +14,7 @@ import {
   type AuditLogWithTimestamp,
   type AuthRepository,
   type ClaimInitialAdminInput,
+  type ReleaseImportLeaseInput,
   type CommitStudentImportInput,
   type CommitStudentImportOutput,
   type CompleteParentRegistrationInput,
@@ -638,6 +641,91 @@ export class InMemoryAuthRepository implements AuthRepository {
       .createHash('sha256')
       .update(`${input.schoolId}::${input.academicYear}::${canonical}`)
       .digest('hex');
+  }
+
+  async acquireImportLeaseAtomic(
+    input: AcquireImportLeaseInput
+  ): Promise<AcquireImportLeaseResult> {
+    const existing = this.store.importBatches.get(input.batchId);
+    if (!existing) return { kind: 'not_found' };
+    const nowMs = input.nowMs ?? Date.now();
+    const nowIso = input.nowIso ?? new Date(nowMs).toISOString();
+    if (existing.schoolId !== input.schoolId) {
+      return {
+        kind: 'error',
+        code: 'CROSS_SCHOOL_DENIED',
+        statusCode: 403,
+        message: 'Import job does not belong to this school.',
+      };
+    }
+    if (existing.contentFingerprint !== input.contentFingerprint) {
+      return {
+        kind: 'error',
+        code: 'IMPORT_FINGERPRINT_MISMATCH',
+        statusCode: 409,
+        message:
+          'This import ID is already bound to different file contents. Start a new import for a modified file.',
+        batch: { ...existing, committedChunks: [...existing.committedChunks] },
+      };
+    }
+    if (existing.status === 'completed') {
+      return {
+        kind: 'already_completed',
+        batch: { ...existing, committedChunks: [...existing.committedChunks] },
+      };
+    }
+    if (
+      existing.status === 'processing' &&
+      typeof existing.processingLeaseUntilMs === 'number' &&
+      existing.processingLeaseUntilMs > nowMs &&
+      existing.processingLeaseOwner !== input.leaseOwner
+    ) {
+      return {
+        kind: 'error',
+        code: 'IMPORT_IN_PROGRESS',
+        statusCode: 409,
+        message:
+          'This import job is currently being processed by another request. Please wait and retry.',
+      };
+    }
+    const resumed: StoredImportBatch = {
+      ...existing,
+      committedChunks: [...existing.committedChunks],
+      failedRowNumbers: existing.failedRowNumbers ? [...existing.failedRowNumbers] : undefined,
+      status: 'processing',
+      processingLeaseOwner: input.leaseOwner,
+      processingLeaseUntilMs: nowMs + IMPORT_LEASE_TTL_MS,
+      updatedAtIso: nowIso,
+    };
+    this.store.importBatches.set(input.batchId, {
+      ...resumed,
+      committedChunks: [...resumed.committedChunks],
+    });
+    return {
+      kind: 'acquired',
+      batch: resumed,
+      previousStatus: existing.status,
+    };
+  }
+
+  async releaseImportLeaseAtomic(input: ReleaseImportLeaseInput): Promise<void> {
+    const existing = this.store.importBatches.get(input.batchId);
+    if (!existing) return;
+    if (existing.processingLeaseOwner !== input.leaseOwner) return;
+    if (existing.status !== 'processing') return;
+    this.store.importBatches.set(input.batchId, {
+      ...existing,
+      committedChunks: [...existing.committedChunks],
+      status:
+        input.previousStatus === 'processing'
+          ? existing.importedCount > 0
+            ? 'partially_completed'
+            : 'failed'
+          : input.previousStatus,
+      processingLeaseOwner: undefined,
+      processingLeaseUntilMs: undefined,
+      updatedAtIso: input.nowIso ?? new Date().toISOString(),
+    });
   }
 
   async commitStudentImportAtomic(

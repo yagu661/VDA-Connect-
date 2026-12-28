@@ -17,6 +17,8 @@ import {
   IMPORT_CHUNK_SIZE,
   IMPORT_LEASE_TTL_MS,
   MAX_PAGE_SIZE,
+  type AcquireImportLeaseInput,
+  type AcquireImportLeaseResult,
   type AtomicFailure,
   type AtomicOutcome,
   type AtomicResult,
@@ -24,6 +26,7 @@ import {
   type AuditLogWithTimestamp,
   type AuthRepository,
   type ClaimInitialAdminInput,
+  type ReleaseImportLeaseInput,
   type CommitStudentImportInput,
   type CommitStudentImportOutput,
   type CompleteParentRegistrationInput,
@@ -987,6 +990,89 @@ export class FirestoreAuthRepository implements AuthRepository {
    * - Never re-processes an already committed chunk.
    * - Records exact partial/failed checkpoint state and audit log when a later chunk fails.
    */
+  async acquireImportLeaseAtomic(
+    input: AcquireImportLeaseInput
+  ): Promise<AcquireImportLeaseResult> {
+    const batchRef = this.importBatchRef(input.schoolId, input.batchId);
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(batchRef);
+      if (!snap.exists) {
+        return { kind: 'not_found' as const };
+      }
+      const nowMs = input.nowMs ?? Date.now();
+      const nowIso = input.nowIso ?? new Date(nowMs).toISOString();
+      const existing = snap.data() as StoredImportBatch;
+      if (existing.schoolId !== input.schoolId) {
+        return {
+          kind: 'error' as const,
+          code: 'CROSS_SCHOOL_DENIED',
+          statusCode: 403,
+          message: 'Import job does not belong to this school.',
+        };
+      }
+      if (existing.contentFingerprint !== input.contentFingerprint) {
+        return {
+          kind: 'error' as const,
+          code: 'IMPORT_FINGERPRINT_MISMATCH',
+          statusCode: 409,
+          message:
+            'This import ID is already bound to different file contents. Start a new import for a modified file.',
+          batch: existing,
+        };
+      }
+      if (existing.status === 'completed') {
+        return { kind: 'already_completed' as const, batch: existing };
+      }
+      if (
+        existing.status === 'processing' &&
+        typeof existing.processingLeaseUntilMs === 'number' &&
+        existing.processingLeaseUntilMs > nowMs &&
+        existing.processingLeaseOwner !== input.leaseOwner
+      ) {
+        return {
+          kind: 'error' as const,
+          code: 'IMPORT_IN_PROGRESS',
+          statusCode: 409,
+          message:
+            'This import job is currently being processed by another request. Please wait and retry.',
+        };
+      }
+      const resumed: StoredImportBatch = {
+        ...existing,
+        status: 'processing',
+        processingLeaseOwner: input.leaseOwner,
+        processingLeaseUntilMs: nowMs + IMPORT_LEASE_TTL_MS,
+        updatedAtIso: nowIso,
+      };
+      tx.set(batchRef, stripUndefined({ ...resumed }));
+      return {
+        kind: 'acquired' as const,
+        batch: resumed,
+        previousStatus: existing.status,
+      };
+    });
+  }
+
+  async releaseImportLeaseAtomic(input: ReleaseImportLeaseInput): Promise<void> {
+    const batchRef = this.importBatchRef(input.schoolId, input.batchId);
+    await this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(batchRef);
+      if (!snap.exists) return;
+      const existing = snap.data() as StoredImportBatch;
+      // Only the current lease owner may release the lease; never clear another worker's lease.
+      if (existing.processingLeaseOwner !== input.leaseOwner) return;
+      if (existing.status !== 'processing') return;
+      const restored: StoredImportBatch = {
+        ...existing,
+        status: input.previousStatus === 'processing' ? (existing.importedCount > 0 ? 'partially_completed' : 'failed') : input.previousStatus,
+        processingLeaseOwner: undefined,
+        processingLeaseUntilMs: undefined,
+        updatedAtIso: input.nowIso ?? new Date().toISOString(),
+      };
+      tx.set(batchRef, stripUndefined({ ...restored }));
+    });
+  }
+
   async commitStudentImportAtomic(
     input: CommitStudentImportInput
   ): Promise<
@@ -1125,6 +1211,15 @@ export class FirestoreAuthRepository implements AuthRepository {
       const updatedBatch = await this.db.runTransaction(async (tx) => {
         const snap = await tx.get(batchRef);
         const latest = snap.exists ? (snap.data() as StoredImportBatch) : currentBatch;
+        // Defense-in-depth: never overwrite an active lease held by another worker
+        if (
+          latest.processingLeaseOwner &&
+          latest.processingLeaseOwner !== leaseOwner &&
+          typeof latest.processingLeaseUntilMs === 'number' &&
+          latest.processingLeaseUntilMs > Date.now()
+        ) {
+          return latest;
+        }
         const nextStatus: StoredImportBatch['status'] =
           latest.importedCount > 0 ? 'partially_completed' : 'failed';
         const remainingRowsCount = Math.max(0, latest.totalRows - latest.importedCount);
@@ -1454,6 +1549,15 @@ export class FirestoreAuthRepository implements AuthRepository {
         });
 
         if (!chunkOutcome.ok) {
+          // Never wipe another concurrent worker's active lease on IMPORT_IN_PROGRESS
+          if (chunkOutcome.code === 'IMPORT_IN_PROGRESS') {
+            return {
+              ok: false,
+              code: chunkOutcome.code,
+              statusCode: chunkOutcome.statusCode,
+              message: chunkOutcome.message,
+            };
+          }
           return finalizeFailure({
             chunkIndex,
             chunkRows: chunk,
@@ -1484,12 +1588,25 @@ export class FirestoreAuthRepository implements AuthRepository {
       }
     }
 
-    // Step 3: Finalize completed import job and append audit log
+    // Step 3: Finalize completed import job and append audit log (only if we still own the lease)
     const completeNowMs = Date.now();
     const completeNowIso = new Date(completeNowMs).toISOString();
-    const finalBatch = await this.db.runTransaction(async (tx) => {
+    const completionOutcome = await this.db.runTransaction(async (tx) => {
       const snap = await tx.get(batchRef);
       const latest = snap.exists ? (snap.data() as StoredImportBatch) : currentBatch;
+      if (
+        latest.processingLeaseOwner &&
+        latest.processingLeaseOwner !== leaseOwner &&
+        typeof latest.processingLeaseUntilMs === 'number' &&
+        latest.processingLeaseUntilMs > completeNowMs
+      ) {
+        return {
+          ok: false as const,
+          code: 'IMPORT_IN_PROGRESS',
+          statusCode: 409,
+          message: 'Import lease is held by another concurrent request.',
+        };
+      }
       const done: StoredImportBatch = {
         ...latest,
         status: 'completed',
@@ -1520,14 +1637,23 @@ export class FirestoreAuthRepository implements AuthRepository {
           createdAtMs: completeNowMs,
         })
       );
-      return done;
+      return { ok: true as const, batch: done };
     });
+
+    if (!completionOutcome.ok) {
+      return {
+        ok: false,
+        code: completionOutcome.code,
+        statusCode: completionOutcome.statusCode,
+        message: completionOutcome.message,
+      };
+    }
 
     return {
       ok: true,
       value: {
-        batch: finalBatch,
-        linkedParentsCount: finalBatch.linkedParentsCount,
+        batch: completionOutcome.batch,
+        linkedParentsCount: completionOutcome.batch.linkedParentsCount,
         chunksCommitted,
         chunksSkipped,
         provisionedStudents,
