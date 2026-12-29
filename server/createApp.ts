@@ -1,12 +1,21 @@
 import crypto from 'crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import type { AuthSessionUser } from '../packages/types';
+import type { AuthSessionUser, FinanceReportType } from '../packages/types';
 import { AuthService, AuthServiceError, SESSION_TTL_MS } from './authService';
 import { createEnvSmsProvider, type SmsOtpProvider } from './smsProvider';
 import type { AuthDataStore } from './authStore';
 import type { AuthRepository } from './authRepository';
+import { InMemoryAuthRepository } from './inMemoryAuthRepository';
+import { FirestoreAuthRepository } from './firestoreAuthRepository';
 import type { AuthStorageBackend } from './firebaseAdmin';
 import { MAX_IMPORT_BYTES, parseStudentImportFile } from './importParser';
+import {
+  FirestoreFinanceRepository,
+  InMemoryFinanceRepository,
+  type FinanceRepository,
+} from './financeRepository';
+import { FinanceService } from './financeService';
+import { createPaymentGatewayFromEnv, type PaymentGatewayAdapter } from './paymentGateway';
 
 /**
  * VDA Connect — Phase 2C Express API Factory
@@ -24,6 +33,7 @@ interface AuthedRequest extends Request {
   authUser?: AuthSessionUser;
   rawToken?: string;
   authSource?: 'bearer' | 'cookie';
+  rawBody?: string;
 }
 
 export interface CreateAppOptions {
@@ -32,6 +42,8 @@ export interface CreateAppOptions {
   smsProvider?: SmsOtpProvider;
   clock?: () => number;
   storageBackend?: AuthStorageBackend;
+  financeRepository?: FinanceRepository;
+  paymentGateway?: PaymentGatewayAdapter;
 }
 
 function getBearerToken(req: Request): string | null {
@@ -112,6 +124,22 @@ export function createApiRouter(options?: CreateAppOptions) {
     smsProvider: options?.smsProvider ?? createEnvSmsProvider(),
     clock: options?.clock,
     storageBackend: options?.storageBackend,
+  });
+
+  const resolvedFinanceRepo: FinanceRepository =
+    options?.financeRepository ??
+    (service.repo instanceof FirestoreAuthRepository
+      ? new FirestoreFinanceRepository(service.repo.db)
+      : new InMemoryFinanceRepository((service.repo as InMemoryAuthRepository).store));
+
+  const paymentGateway: PaymentGatewayAdapter =
+    options?.paymentGateway ?? createPaymentGatewayFromEnv();
+
+  const financeService = new FinanceService({
+    authRepo: service.repo,
+    financeRepo: resolvedFinanceRepo,
+    gateway: paymentGateway,
+    clock: options?.clock,
   });
 
   const router = express.Router();
@@ -1978,6 +2006,507 @@ export function createApiRouter(options?: CreateAppOptions) {
     })
   );
 
+  // ===========================================================================
+  // Phase 3D — Fee Management, Online Payments, Digital Receipts & Finance Admin
+  // ===========================================================================
+
+  const validReportTypes = new Set<FinanceReportType>([
+    'daily_collection',
+    'monthly_collection',
+    'class_wise_collection',
+    'student_outstanding',
+    'fee_category',
+    'overdue',
+    'concessions',
+    'refunds',
+    'reconciliation',
+  ]);
+
+  // Public raw-body webhook endpoint (protected strictly by HMAC-SHA256 timing-safe signature)
+  router.post('/finance/webhooks/payment', async (req: AuthedRequest, res, next) => {
+    try {
+      const signature =
+        req.header('x-vda-signature') ||
+        req.header('x-razorpay-signature') ||
+        req.header('x-webhook-signature') ||
+        '';
+      const rawBody = req.rawBody ?? JSON.stringify(req.body ?? {});
+      const result = await financeService.handlePaymentWebhook({
+        rawBody,
+        signatureHeader: signature,
+        clientKey: getClientKey(req),
+      });
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Minimal non-PII receipt authenticity verification (rate-limited, school-scoped)
+  router.get('/finance/receipts/verify', async (req, res, next) => {
+    try {
+      const schoolId =
+        typeof req.query.schoolId === 'string' && req.query.schoolId.trim()
+          ? req.query.schoolId.trim()
+          : 'vda-krishnapur-demo';
+      const code = typeof req.query.code === 'string' ? req.query.code : '';
+      const result = await financeService.verifyReceiptByCode(
+        schoolId,
+        code,
+        getClientKey(req)
+      );
+      res.status(result.verified ? 200 : 404).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Binary PDF downloads (Bearer/Cookie auth, server-mediated, no public URLs)
+  router.get(
+    '/finance/invoices/:invoiceId/download',
+    withAuth(async (req, res) => {
+      const file = await financeService.downloadInvoicePdf(
+        req.authUser!,
+        String(req.params.invoiceId)
+      );
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${file.fileName.replace(/["\\\r\n]/g, '_')}"`
+      );
+      res.send(file.bytes);
+    })
+  );
+
+  router.get(
+    '/finance/receipts/:receiptId/download',
+    withAuth(async (req, res) => {
+      const file = await financeService.downloadReceiptPdf(
+        req.authUser!,
+        String(req.params.receiptId)
+      );
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${file.fileName.replace(/["\\\r\n]/g, '_')}"`
+      );
+      res.send(file.bytes);
+    })
+  );
+
+  // Parent Fee Centre & online payment checkout endpoints
+  router.get(
+    '/parent/children/:studentId/fees',
+    withAuth(async (req, res) => {
+      const summary = await financeService.getParentChildFeeSummary(
+        req.authUser!,
+        String(req.params.studentId)
+      );
+      res.json(summary);
+    })
+  );
+
+  router.post(
+    '/parent/fees/orders',
+    withAuth(async (req, res) => {
+      const result = await financeService.createPaymentOrder(req.authUser!, req.body);
+      res.status(201).json(result);
+    })
+  );
+
+  router.post(
+    '/parent/fees/verify',
+    withAuth(async (req, res) => {
+      const result = await financeService.verifyCheckoutPayment(req.authUser!, req.body);
+      res.json(result);
+    })
+  );
+
+  // Admin & Accountant finance endpoints
+  router.get(
+    '/finance/settings',
+    withAuth(async (req, res) => {
+      const settings = await financeService.getSettings(req.authUser!, requestedSchoolFromQuery(req));
+      res.json({ settings });
+    })
+  );
+
+  router.put(
+    '/finance/settings',
+    withAuth(async (req, res) => {
+      const settings = await financeService.updateSettings(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        req.body
+      );
+      res.json({ settings });
+    })
+  );
+
+  router.get(
+    '/finance/overview',
+    withAuth(async (req, res) => {
+      const overview = await financeService.getAdminOverview(
+        req.authUser!,
+        requestedSchoolFromQuery(req)
+      );
+      res.json({ overview });
+    })
+  );
+
+  router.get(
+    '/finance/categories',
+    withAuth(async (req, res) => {
+      const categories = await financeService.listCategories(
+        req.authUser!,
+        requestedSchoolFromQuery(req)
+      );
+      res.json({ categories });
+    })
+  );
+
+  router.post(
+    '/finance/categories',
+    withAuth(async (req, res) => {
+      const category = await financeService.createCategory(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        req.body
+      );
+      res.status(201).json({ category });
+    })
+  );
+
+  router.patch(
+    '/finance/categories/:categoryId',
+    withAuth(async (req, res) => {
+      const category = await financeService.toggleCategory(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.categoryId),
+        Boolean(req.body?.isActive)
+      );
+      res.json({ category });
+    })
+  );
+
+  router.get(
+    '/finance/structures',
+    withAuth(async (req, res) => {
+      const structures = await financeService.listStructures(
+        req.authUser!,
+        requestedSchoolFromQuery(req)
+      );
+      res.json({ structures });
+    })
+  );
+
+  router.post(
+    '/finance/structures',
+    withAuth(async (req, res) => {
+      const structure = await financeService.createStructure(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        req.body
+      );
+      res.status(201).json({ structure });
+    })
+  );
+
+  router.patch(
+    '/finance/structures/:structureId',
+    withAuth(async (req, res) => {
+      const structure = await financeService.updateStructure(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.structureId),
+        req.body
+      );
+      res.json({ structure });
+    })
+  );
+
+  router.post(
+    '/finance/structures/:structureId/status',
+    withAuth(async (req, res) => {
+      const nextStatus = req.body?.status === 'inactive' ? 'inactive' : 'active';
+      const structure = await financeService.setStructureStatus(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.structureId),
+        nextStatus
+      );
+      res.json({ structure });
+    })
+  );
+
+  router.post(
+    '/finance/assignments',
+    withAuth(async (req, res) => {
+      const result = await financeService.assignFeeStructure(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        req.body
+      );
+      res.status(201).json(result);
+    })
+  );
+
+  router.post(
+    '/finance/charges',
+    withAuth(async (req, res) => {
+      const result = await financeService.createIndividualCharge(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        req.body
+      );
+      res.status(201).json(result);
+    })
+  );
+
+  router.get(
+    '/finance/invoices',
+    withAuth(async (req, res) => {
+      const studentId =
+        typeof req.query.studentId === 'string' && req.query.studentId.trim()
+          ? req.query.studentId.trim()
+          : undefined;
+      const classId =
+        typeof req.query.classId === 'string' && req.query.classId.trim()
+          ? req.query.classId.trim()
+          : undefined;
+      const status =
+        typeof req.query.status === 'string' && req.query.status.trim()
+          ? req.query.status.trim()
+          : undefined;
+      const invoices = await financeService.listAdminInvoices(
+        req.authUser!,
+        requestedSchoolFromQuery(req),
+        { studentId, classId, status }
+      );
+      res.json({ invoices });
+    })
+  );
+
+  router.get(
+    '/finance/invoices/:invoiceId',
+    withAuth(async (req, res) => {
+      const detail = await financeService.getInvoiceDetail(
+        req.authUser!,
+        requestedSchoolFromQuery(req),
+        String(req.params.invoiceId)
+      );
+      res.json(detail);
+    })
+  );
+
+  router.post(
+    '/finance/invoices/:invoiceId/adjust',
+    withAuth(async (req, res) => {
+      const invoice = await financeService.adjustInvoice(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.invoiceId),
+        req.body
+      );
+      res.json({ invoice });
+    })
+  );
+
+  router.post(
+    '/finance/invoices/:invoiceId/cancel',
+    withAuth(async (req, res) => {
+      const invoice = await financeService.cancelInvoice(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.invoiceId),
+        req.body
+      );
+      res.json({ invoice });
+    })
+  );
+
+  router.post(
+    '/finance/late-fees/apply',
+    withAuth(async (req, res) => {
+      const asOfDateIso = typeof req.body?.asOfDateIso === 'string' ? req.body.asOfDateIso : undefined;
+      const result = await financeService.evaluateAndApplyLateFees(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        asOfDateIso
+      );
+      res.json(result);
+    })
+  );
+
+  router.post(
+    '/finance/invoices/:invoiceId/waive-late-fee',
+    withAuth(async (req, res) => {
+      const invoice = await financeService.waiveLateFee(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.invoiceId),
+        req.body
+      );
+      res.json({ invoice });
+    })
+  );
+
+  router.get(
+    '/finance/concessions',
+    withAuth(async (req, res) => {
+      const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+      const concessions = await financeService.listConcessions(
+        req.authUser!,
+        requestedSchoolFromQuery(req),
+        status
+      );
+      res.json({ concessions });
+    })
+  );
+
+  router.post(
+    '/finance/concessions',
+    withAuth(async (req, res) => {
+      const concession = await financeService.createConcession(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        req.body
+      );
+      res.status(201).json({ concession });
+    })
+  );
+
+  router.post(
+    '/finance/concessions/:concessionId/review',
+    withAuth(async (req, res) => {
+      const concession = await financeService.reviewConcession(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.concessionId),
+        req.body
+      );
+      res.json({ concession });
+    })
+  );
+
+  router.get(
+    '/finance/payments',
+    withAuth(async (req, res) => {
+      const status =
+        typeof req.query.status === 'string' && req.query.status.trim()
+          ? (req.query.status.trim() as NonNullable<Parameters<typeof financeService.listAdminPayments>[2]>['status'])
+          : undefined;
+      const invoiceId =
+        typeof req.query.invoiceId === 'string' && req.query.invoiceId.trim()
+          ? req.query.invoiceId.trim()
+          : undefined;
+      const payments = await financeService.listAdminPayments(
+        req.authUser!,
+        requestedSchoolFromQuery(req),
+        { status, invoiceId }
+      );
+      res.json({ payments });
+    })
+  );
+
+  router.post(
+    '/finance/payments/offline',
+    withAuth(async (req, res) => {
+      const result = await financeService.recordOfflinePayment(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        req.body
+      );
+      res.status(201).json(result);
+    })
+  );
+
+  router.get(
+    '/finance/receipts',
+    withAuth(async (req, res) => {
+      const receipts = await financeService.listAdminReceipts(
+        req.authUser!,
+        requestedSchoolFromQuery(req)
+      );
+      res.json({ receipts });
+    })
+  );
+
+  router.get(
+    '/finance/refunds',
+    withAuth(async (req, res) => {
+      const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+      const refunds = await financeService.listRefunds(
+        req.authUser!,
+        requestedSchoolFromQuery(req),
+        status
+      );
+      res.json({ refunds });
+    })
+  );
+
+  router.post(
+    '/finance/refunds',
+    withAuth(async (req, res) => {
+      const refund = await financeService.createRefundRequest(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        req.body
+      );
+      res.status(201).json({ refund });
+    })
+  );
+
+  router.post(
+    '/finance/refunds/:refundId/review',
+    withAuth(async (req, res) => {
+      const refund = await financeService.reviewRefundRequest(
+        req.authUser!,
+        requestedSchoolFromBody(req) ?? requestedSchoolFromQuery(req),
+        String(req.params.refundId),
+        req.body
+      );
+      res.json({ refund });
+    })
+  );
+
+  router.get(
+    '/finance/reports/:reportType',
+    withAuth(async (req, res) => {
+      const rt = String(req.params.reportType) as FinanceReportType;
+      if (!validReportTypes.has(rt)) {
+        throw new AuthServiceError(400, 'INVALID_REPORT_TYPE', `Unsupported report type "${rt}".`);
+      }
+      if (req.query.format === 'csv') {
+        const exported = await financeService.exportReportCsv(
+          req.authUser!,
+          requestedSchoolFromQuery(req),
+          rt
+        );
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${exported.fileName.replace(/["\\\r\n]/g, '_')}"`
+        );
+        res.send(exported.csv);
+        return;
+      }
+      const report = await financeService.generateReport(
+        req.authUser!,
+        requestedSchoolFromQuery(req),
+        rt
+      );
+      res.json({ report });
+    })
+  );
+
   // Centralized error responder (never leaks stack traces or secrets)
   router.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof AuthServiceError) {
@@ -1997,18 +2526,25 @@ export function createApiRouter(options?: CreateAppOptions) {
     });
   });
 
-  return { router, service };
+  return { router, service, financeService, paymentGateway };
 }
 
 export function createExpressApp(options?: CreateAppOptions) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  // Bounded payload size (accommodates up to 5 MB base64-encoded CSV/XLSX roster files)
-  app.use(express.json({ limit: '8mb' }));
+  // Bounded payload size + rawBody capture for HMAC-SHA256 payment webhook verification
+  app.use(
+    express.json({
+      limit: '8mb',
+      verify: (req, _res, buf) => {
+        (req as AuthedRequest).rawBody = buf.toString('utf8');
+      },
+    })
+  );
 
-  const { router, service } = createApiRouter(options);
+  const { router, service, financeService, paymentGateway } = createApiRouter(options);
   app.use('/api', router);
 
-  return { app, service };
+  return { app, service, financeService, paymentGateway };
 }

@@ -2,17 +2,22 @@ import type {
   AssessmentMarkEntryDTO,
   AssessmentStatus,
   AssessmentTermId,
+  ConcessionType,
   DayOfWeek,
   ExamSchedule,
+  FeeFrequency,
   GradingConfigDTO,
   HomeworkDueState,
   HomeworkStatus,
+  InvoiceStatus,
+  LateFeePolicyDTO,
   MarkEntryStatus,
   NotificationCategory,
   NotificationPreferences,
   OverallResultStatus,
   ParentChildLink,
   PeriodSlotDTO,
+  RefundStatus,
   ScheduleConfigDTO,
   StudentRecord,
   SubjectResultStatus,
@@ -44,6 +49,12 @@ export type PermissionAction =
   | 'reset_linked_student_password'
   | 'view_own_student_dashboard'
   | 'manage_fees'
+  | 'manage_fee_structures'
+  | 'verify_payments'
+  | 'approve_concessions'
+  | 'approve_refunds'
+  | 'view_finance_reports'
+  | 'view_child_fees'
   | 'view_audit_logs'
   | 'manage_timetables'
   | 'publish_timetables'
@@ -75,6 +86,11 @@ export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[
     'manage_all_assessments',
     'review_and_publish_results',
     'manage_fees',
+    'manage_fee_structures',
+    'verify_payments',
+    'approve_concessions',
+    'approve_refunds',
+    'view_finance_reports',
     'view_audit_logs',
   ],
   school_admin: [
@@ -91,6 +107,11 @@ export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[
     'manage_all_assessments',
     'review_and_publish_results',
     'manage_fees',
+    'manage_fee_structures',
+    'verify_payments',
+    'approve_concessions',
+    'approve_refunds',
+    'view_finance_reports',
     'view_audit_logs',
   ],
   teacher: [
@@ -109,13 +130,21 @@ export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[
     'view_child_timetable',
     'view_child_homework',
     'view_child_progress',
+    'view_child_fees',
     'view_school_calendar',
     'reset_linked_student_password',
   ],
   // Student independent login is DISABLED by final product policy (INDEPENDENT_STUDENT_LOGIN_ENABLED = false).
   // Historical records are preserved safely without allowing authentication.
   student: [],
-  accountant: ['manage_fees', 'view_audit_logs', 'view_school_calendar'],
+  accountant: [
+    'manage_fees',
+    'manage_fee_structures',
+    'verify_payments',
+    'view_finance_reports',
+    'view_audit_logs',
+    'view_school_calendar',
+  ],
 };
 
 export function hasRolePermission(role: UserRole, action: PermissionAction): boolean {
@@ -760,6 +789,13 @@ export function evaluateNotificationDispatch(params: {
       reason: 'Parent disabled homework reminder notifications.',
     };
   }
+  if (params.category === 'fee_reminder' && prefs.feeRemindersEnabled === false) {
+    return {
+      shouldCreate: false,
+      suppressedByQuietHours: false,
+      reason: 'Parent disabled fee and payment notifications.',
+    };
+  }
   if (params.category === 'results' && prefs.resultsUpdatesEnabled === false) {
     return {
       shouldCreate: false,
@@ -1242,5 +1278,274 @@ export function aggregateEvaluatedResults(
     isComplete,
   };
 }
+
+/**
+ * Phase 3D — Pure Integer-Paise Financial Calculation & Ledger Engine
+ * All monetary arithmetic strictly uses safe integer paise (1 INR = 100 paise)
+ * to eliminate IEEE-754 floating-point precision drift.
+ */
+
+export function rupeesToPaise(rupees: number): number {
+  if (!Number.isFinite(rupees) || rupees < 0) return 0;
+  return Math.round((rupees + Number.EPSILON) * 100);
+}
+
+export function formatInrFromPaise(paise: number): string {
+  const safePaise = Number.isFinite(paise) ? Math.round(paise) : 0;
+  const sign = safePaise < 0 ? '-' : '';
+  const abs = Math.abs(safePaise);
+  const rupees = Math.floor(abs / 100);
+  const rem = abs % 100;
+  const formattedRupees = rupees.toLocaleString('en-IN');
+  return `${sign}₹${formattedRupees}.${String(rem).padStart(2, '0')}`;
+}
+
+export function formatAsciiInrFromPaise(paise: number): string {
+  const safePaise = Number.isFinite(paise) ? Math.round(paise) : 0;
+  const sign = safePaise < 0 ? '-' : '';
+  const abs = Math.abs(safePaise);
+  const rupees = Math.floor(abs / 100);
+  const rem = abs % 100;
+  return `${sign}INR ${rupees.toLocaleString('en-IN')}.${String(rem).padStart(2, '0')}`;
+}
+
+function addMonthsIso(isoDate: string, monthsToAdd: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1 + monthsToAdd, 1));
+  const lastDay = new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 0)).getUTCDate();
+  dt.setUTCDate(Math.min(d || 1, lastDay));
+  return dt.toISOString().slice(0, 10);
+}
+
+/**
+ * Deterministically splits a total integer-paise amount across instalments so
+ * that the sum of instalment amounts ALWAYS equals `totalAmountPaise` exactly.
+ */
+export function buildInstalmentSchedulePaise(params: {
+  totalAmountPaise: number;
+  frequency: FeeFrequency;
+  firstDueDateIso: string;
+  customCount?: number;
+}): Array<{ instalmentNumber: number; label: string; amountPaise: number; dueDateIso: string }> {
+  const total = Math.max(0, Math.round(params.totalAmountPaise));
+  if (params.frequency === 'one_time' || params.frequency === 'annual') {
+    return [
+      {
+        instalmentNumber: 1,
+        label: params.frequency === 'annual' ? 'Annual Payment' : 'One-Time Payment',
+        amountPaise: total,
+        dueDateIso: params.firstDueDateIso,
+      },
+    ];
+  }
+
+  let count = 1;
+  let stepMonths = 1;
+  let prefix = 'Instalment';
+  if (params.frequency === 'monthly') {
+    count = 12;
+    stepMonths = 1;
+    prefix = 'Month';
+  } else if (params.frequency === 'quarterly') {
+    count = 4;
+    stepMonths = 3;
+    prefix = 'Quarter';
+  } else if (params.frequency === 'half_yearly') {
+    count = 2;
+    stepMonths = 6;
+    prefix = 'Half-Year';
+  } else {
+    count = Math.max(1, Math.min(24, Math.round(params.customCount ?? 1)));
+    stepMonths = 1;
+  }
+
+  const base = Math.floor(total / count);
+  const remainder = total - base * count;
+
+  const schedule: Array<{
+    instalmentNumber: number;
+    label: string;
+    amountPaise: number;
+    dueDateIso: string;
+  }> = [];
+
+  for (let i = 0; i < count; i += 1) {
+    const amountPaise = i === count - 1 ? base + remainder : base;
+    schedule.push({
+      instalmentNumber: i + 1,
+      label: `${prefix} ${i + 1}`,
+      amountPaise,
+      dueDateIso: addMonthsIso(params.firstDueDateIso, i * stepMonths),
+    });
+  }
+  return schedule;
+}
+
+/**
+ * Computes integer-paise concession amount capped safely at the maximum eligible invoice amount.
+ */
+export function calculateConcessionAmountPaise(params: {
+  concessionType: ConcessionType;
+  value: number;
+  baseAmountPaise: number;
+  maxEligiblePaise?: number;
+}): number {
+  const base = Math.max(0, Math.round(params.baseAmountPaise));
+  const cap = params.maxEligiblePaise !== undefined ? Math.max(0, Math.round(params.maxEligiblePaise)) : base;
+  if (base === 0 || cap === 0 || !Number.isFinite(params.value) || params.value <= 0) {
+    return 0;
+  }
+  const raw =
+    params.concessionType === 'fixed'
+      ? Math.round(params.value)
+      : Math.round((base * Math.min(100, params.value)) / 100);
+  return Math.max(0, Math.min(raw, cap));
+}
+
+/**
+ * Computes late fee in integer paise honoring grace period and maxLateFeePaise cap.
+ */
+export function calculateLateFeePaise(params: {
+  policy: LateFeePolicyDTO;
+  baseAmountPaise: number;
+  dueDateIso: string;
+  asOfDateIso: string;
+}): { daysOverdue: number; billableDays: number; lateFeePaise: number } {
+  const dueMs = Date.parse(`${params.dueDateIso}T00:00:00Z`);
+  const asOfMs = Date.parse(`${params.asOfDateIso}T00:00:00Z`);
+  if (!Number.isFinite(dueMs) || !Number.isFinite(asOfMs) || asOfMs <= dueMs) {
+    return { daysOverdue: 0, billableDays: 0, lateFeePaise: 0 };
+  }
+  const daysOverdue = Math.floor((asOfMs - dueMs) / (1000 * 60 * 60 * 24));
+  const grace = Math.max(0, Math.round(params.policy.gracePeriodDays || 0));
+  const billableDays = Math.max(0, daysOverdue - grace);
+  if (billableDays <= 0 || params.policy.type === 'none' || params.policy.value <= 0) {
+    return { daysOverdue, billableDays, lateFeePaise: 0 };
+  }
+
+  let computed = 0;
+  if (params.policy.type === 'fixed') {
+    computed = Math.round(params.policy.value);
+  } else if (params.policy.type === 'daily') {
+    computed = Math.round(params.policy.value) * billableDays;
+  } else if (params.policy.type === 'percentage') {
+    computed = Math.round((Math.max(0, params.baseAmountPaise) * Math.min(100, params.policy.value)) / 100);
+  }
+
+  const maxCap = Math.max(0, Math.round(params.policy.maxLateFeePaise || 0));
+  const finalPaise = maxCap > 0 ? Math.min(computed, maxCap) : computed;
+  return { daysOverdue, billableDays, lateFeePaise: Math.max(0, finalPaise) };
+}
+
+/**
+ * Computes authoritative remaining invoice balance in integer paise from ledger components.
+ */
+export function computeInvoiceBalancePaise(inv: {
+  originalAmountPaise: number;
+  discountPaise: number;
+  lateFeePaise: number;
+  lateFeeWaivedPaise: number;
+  adjustmentDebitPaise: number;
+  adjustmentCreditPaise: number;
+  amountPaidPaise: number;
+  refundedPaise: number;
+}): { netPayablePaise: number; netPaidPaise: number; balancePaise: number } {
+  const netPayablePaise = Math.max(
+    0,
+    Math.round(inv.originalAmountPaise) +
+      Math.round(inv.lateFeePaise) +
+      Math.round(inv.adjustmentDebitPaise) -
+      Math.round(inv.discountPaise) -
+      Math.round(inv.lateFeeWaivedPaise) -
+      Math.round(inv.adjustmentCreditPaise)
+  );
+  const netPaidPaise = Math.max(0, Math.round(inv.amountPaidPaise) - Math.round(inv.refundedPaise));
+  const balancePaise = Math.max(0, netPayablePaise - netPaidPaise);
+  return { netPayablePaise, netPaidPaise, balancePaise };
+}
+
+export function deriveInvoiceStatus(params: {
+  currentStatus: InvoiceStatus;
+  balancePaise: number;
+  netPaidPaise: number;
+  dueDateIso: string;
+  todayIso: string;
+}): InvoiceStatus {
+  if (params.currentStatus === 'draft' || params.currentStatus === 'cancelled') {
+    return params.currentStatus;
+  }
+  if (params.balancePaise <= 0) {
+    return 'paid';
+  }
+  if (params.netPaidPaise > 0) {
+    return 'partially_paid';
+  }
+  if (params.dueDateIso < params.todayIso) {
+    return 'overdue';
+  }
+  return 'issued';
+}
+
+export function validatePaymentAmountPaise(params: {
+  requestedPaise: number;
+  balancePaise: number;
+  allowPartialPayments: boolean;
+  minPartialPaymentPaise: number;
+  allowOverpayment: boolean;
+}): { valid: boolean; reason?: string } {
+  if (!Number.isInteger(params.requestedPaise) || params.requestedPaise <= 0) {
+    return { valid: false, reason: 'Payment amount must be a positive integer in paise.' };
+  }
+  if (params.balancePaise <= 0) {
+    return { valid: false, reason: 'This invoice has no remaining balance due.' };
+  }
+  if (!params.allowOverpayment && params.requestedPaise > params.balancePaise) {
+    return {
+      valid: false,
+      reason: `Payment amount (${formatInrFromPaise(params.requestedPaise)}) exceeds remaining balance (${formatInrFromPaise(params.balancePaise)}).`,
+    };
+  }
+  if (params.requestedPaise < params.balancePaise) {
+    if (!params.allowPartialPayments) {
+      return { valid: false, reason: 'Partial payments are disabled for this school. Pay the full remaining balance.' };
+    }
+    if (params.requestedPaise < params.minPartialPaymentPaise) {
+      return {
+        valid: false,
+        reason: `Minimum partial payment is ${formatInrFromPaise(params.minPartialPaymentPaise)}.`,
+      };
+    }
+  }
+  return { valid: true };
+}
+
+export function canTransitionInvoiceStatus(from: InvoiceStatus, to: InvoiceStatus): boolean {
+  if (from === 'cancelled') return false;
+  if (from === 'draft') return to === 'issued' || to === 'cancelled';
+  if (to === 'cancelled') return from === 'issued' || from === 'overdue' || from === 'adjusted';
+  return true;
+}
+
+export function canTransitionRefundStatus(from: RefundStatus, to: RefundStatus): boolean {
+  const allowed: Record<RefundStatus, RefundStatus[]> = {
+    requested: ['under_review', 'approved', 'rejected'],
+    under_review: ['approved', 'rejected'],
+    approved: ['processing', 'completed', 'failed', 'rejected'],
+    processing: ['completed', 'failed'],
+    failed: ['processing', 'rejected'],
+    completed: [],
+    rejected: [],
+  };
+  return allowed[from].includes(to);
+}
+
+/** Neutralizes spreadsheet formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) for safe CSV exports. */
+export function toSafeCsvCell(value: string | number | null | undefined): string {
+  const str = String(value ?? '');
+  const trimmedStart = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  const escaped = trimmedStart.replace(/"/g, '""');
+  return `"${escaped}"`;
+}
+
 
 

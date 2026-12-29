@@ -9,6 +9,7 @@ import {
   FileSpreadsheet,
   GraduationCap,
   History,
+  IndianRupee,
   ShieldCheck,
   UserPlus,
   Users,
@@ -30,6 +31,7 @@ import { AdminTimetableTab } from './AdminTimetableTab';
 import { AdminCalendarTab } from './AdminCalendarTab';
 import { AdminHomeworkTab } from './AdminHomeworkTab';
 import { AdminAcademicsReportsTab } from './AdminAcademicsReportsTab';
+import { AdminFinanceDashboardTab } from './AdminFinanceDashboardTab';
 
 interface AdminAccountsPanelProps {
   schoolId: string;
@@ -42,7 +44,7 @@ interface AdminAccountsPanelProps {
   onNavigateSignIn: () => void;
 }
 
-type AdminTab = 'school' | 'timetable' | 'calendar' | 'homework' | 'academics' | 'students' | 'parents' | 'import' | 'staff' | 'audit';
+type AdminTab = 'school' | 'timetable' | 'calendar' | 'homework' | 'academics' | 'finance' | 'students' | 'parents' | 'import' | 'staff' | 'audit';
 
 const ROLE_LABELS: Record<UserRole, string> = {
   super_admin: 'Super Admin',
@@ -72,6 +74,15 @@ const AUDIT_ENTITY_TYPES: Array<{ value: '' | AuditLogEntry['entityType']; label
   { value: 'assessment', label: 'Assessments & marks' },
   { value: 'report_card', label: 'Report cards' },
   { value: 'grading_config', label: 'Grading rules' },
+  { value: 'fee_structure', label: 'Fee structures' },
+  { value: 'fee_assignment', label: 'Fee assignments' },
+  { value: 'invoice', label: 'Invoices' },
+  { value: 'payment', label: 'Payments' },
+  { value: 'concession', label: 'Concessions' },
+  { value: 'late_fee', label: 'Late fees' },
+  { value: 'refund', label: 'Refunds' },
+  { value: 'receipt', label: 'Receipts' },
+  { value: 'finance_settings', label: 'Finance settings' },
 ];
 
 export function AdminAccountsPanel({
@@ -103,6 +114,7 @@ export function AdminAccountsPanel({
   const [auditLoading, setAuditLoading] = useState(false);
 
   const isAdmin = sessionUser?.role === 'school_admin' || sessionUser?.role === 'super_admin';
+  const isAccountant = sessionUser?.role === 'accountant';
 
   const loadStaffSummary = useCallback(async () => {
     if (!accessToken || !isAdmin) return;
@@ -243,7 +255,7 @@ export function AdminAccountsPanel({
     );
   }
 
-  if (!isAdmin || !accessToken || !sessionUser) {
+  if ((!isAdmin && !isAccountant) || !accessToken || !sessionUser) {
     return (
       <Card className="p-8 text-center max-w-xl space-y-3">
         <div className="h-11 w-11 rounded-2xl bg-surface-subtle text-ink-muted flex items-center justify-center mx-auto">
@@ -274,13 +286,14 @@ export function AdminAccountsPanel({
             { id: 'calendar', label: 'Academic Calendar', icon: CalendarDays },
             { id: 'homework', label: 'Homework', icon: ClipboardList },
             { id: 'academics', label: 'Assessments & Reports', icon: Award },
+            { id: 'finance', label: 'Fees & Finance', icon: IndianRupee },
             { id: 'students', label: 'Students', icon: GraduationCap },
             { id: 'parents', label: 'Parents & Links', icon: Users },
             { id: 'import', label: 'Roster Imports', icon: FileSpreadsheet },
             { id: 'staff', label: 'Staff & Assignments', icon: UserPlus },
             { id: 'audit', label: 'Audit Logs', icon: History },
           ] as const
-        ).map((tab) => {
+        ).filter((tab) => isAdmin || tab.id === 'finance').map((tab) => {
           const Icon = tab.icon;
           const active = adminTab === tab.id;
           return (
@@ -301,7 +314,7 @@ export function AdminAccountsPanel({
         })}
       </div>
 
-      {adminTab === 'school' && (
+      {isAdmin && adminTab === 'school' && (
         <AdminSchoolAcademicsTab
           accessToken={accessToken}
           schoolId={schoolId}
@@ -313,7 +326,7 @@ export function AdminAccountsPanel({
         />
       )}
 
-      {adminTab === 'timetable' && (
+      {isAdmin && adminTab === 'timetable' && (
         <AdminTimetableTab
           accessToken={accessToken}
           schoolId={schoolId}
@@ -324,7 +337,7 @@ export function AdminAccountsPanel({
         />
       )}
 
-      {adminTab === 'calendar' && (
+      {isAdmin && adminTab === 'calendar' && (
         <AdminCalendarTab
           accessToken={accessToken}
           schoolId={schoolId}
@@ -334,7 +347,7 @@ export function AdminAccountsPanel({
         />
       )}
 
-      {adminTab === 'homework' && (
+      {isAdmin && adminTab === 'homework' && (
         <AdminHomeworkTab
           accessToken={accessToken}
           schoolId={schoolId}
@@ -344,7 +357,7 @@ export function AdminAccountsPanel({
         />
       )}
 
-      {adminTab === 'academics' && (
+      {isAdmin && adminTab === 'academics' && (
         <AdminAcademicsReportsTab
           accessToken={accessToken}
           schoolId={schoolId}
@@ -354,7 +367,18 @@ export function AdminAccountsPanel({
         />
       )}
 
-      {adminTab === 'students' && (
+      {(adminTab === 'finance' || isAccountant) && (
+        <AdminFinanceDashboardTab
+          accessToken={accessToken}
+          schoolId={schoolId}
+          userRole={sessionUser.role}
+          onDataChanged={() => {
+            void loadAuditLogs(null);
+          }}
+        />
+      )}
+
+      {isAdmin && adminTab === 'students' && (
         <AdminStudentsTab
           accessToken={accessToken}
           schoolId={schoolId}
@@ -365,7 +389,7 @@ export function AdminAccountsPanel({
         />
       )}
 
-      {adminTab === 'parents' && (
+      {isAdmin && adminTab === 'parents' && (
         <AdminParentsTab
           accessToken={accessToken}
           schoolId={schoolId}
@@ -375,7 +399,7 @@ export function AdminAccountsPanel({
         />
       )}
 
-      {adminTab === 'import' && (
+      {isAdmin && adminTab === 'import' && (
         <AdminImportsTab
           accessToken={accessToken}
           schoolId={schoolId}

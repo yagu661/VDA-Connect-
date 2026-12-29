@@ -950,4 +950,209 @@ export const reportCardPublishSchema = z.object({
   adminRemarks: z.string().trim().max(500).optional(),
 });
 
+/** Phase 3D — Fee Management, Online Payments, Digital Receipts & Financial Admin Validation Schemas */
+
+export const feeFrequencySchema = z.enum([
+  'one_time',
+  'monthly',
+  'quarterly',
+  'half_yearly',
+  'annual',
+  'custom',
+]);
+
+export const paymentMethodSchema = z.enum([
+  'online_gateway',
+  'upi',
+  'card',
+  'netbanking',
+  'cash',
+  'bank_transfer',
+  'cheque',
+]);
+
+export const lateFeePolicySchema = z
+  .object({
+    type: z.enum(['none', 'fixed', 'percentage', 'daily']).default('none'),
+    value: z.coerce.number().finite().min(0).max(10_000_000).default(0),
+    gracePeriodDays: z.coerce.number().int().min(0).max(180).default(0),
+    maxLateFeePaise: z.coerce.number().int().min(0).max(50_000_000).default(0),
+  })
+  .refine((p) => p.type !== 'percentage' || p.value <= 100, {
+    message: 'Percentage late fee cannot exceed 100%.',
+  });
+
+export const financeSettingsUpdateSchema = z.object({
+  allowPartialPayments: z.boolean().optional(),
+  minPartialPaymentPaise: z.coerce.number().int().min(100).max(50_000_000).optional(),
+  allowOverpayment: z.boolean().optional(),
+  receiptPrefix: z.string().trim().min(2).max(16).regex(/^[A-Z0-9-]+$/).optional(),
+  invoicePrefix: z.string().trim().min(2).max(16).regex(/^[A-Z0-9-]+$/).optional(),
+});
+
+export const feeCategoryCreateSchema = z.object({
+  name: z.string().trim().min(2, 'Category name is required.').max(60),
+  code: z.string().trim().min(2).max(20).regex(/^[A-Z0-9_-]+$/i, 'Use letters, numbers, hyphens, or underscores.'),
+  description: z.string().trim().max(240).default(''),
+});
+
+export const feeInstalmentTemplateSchema = z.object({
+  instalmentNumber: z.coerce.number().int().min(1).max(24),
+  label: z.string().trim().min(2).max(60),
+  amountPaise: z.coerce.number().int().min(100).max(100_000_000),
+  dueDateIso: isoCalendarDateSchema,
+});
+
+export const feeStructureCreateSchema = z
+  .object({
+    academicYearId: z.string().trim().min(2).max(80),
+    categoryId: z.string().trim().min(2).max(80),
+    title: z.string().trim().min(3).max(120),
+    description: z.string().trim().max(400).default(''),
+    classId: z.string().trim().min(2).max(80).nullable().default(null),
+    sectionName: z.string().trim().min(1).max(40).nullable().default(null),
+    amountPaise: z.coerce.number().int().min(100, 'Minimum fee amount is ₹1.00 (100 paise).').max(100_000_000),
+    frequency: feeFrequencySchema,
+    instalments: z.array(feeInstalmentTemplateSchema).max(24).optional(),
+    dueDateIso: isoCalendarDateSchema,
+    lateFeePolicy: lateFeePolicySchema.default({
+      type: 'none',
+      value: 0,
+      gracePeriodDays: 0,
+      maxLateFeePaise: 0,
+    }),
+    activateImmediately: z.boolean().default(false),
+  })
+  .superRefine((data, ctx) => {
+    if (data.instalments && data.instalments.length > 0) {
+      const sum = data.instalments.reduce((acc, i) => acc + i.amountPaise, 0);
+      if (sum !== data.amountPaise) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Sum of instalment amounts must equal the total fee structure amount exactly.',
+          path: ['instalments'],
+        });
+      }
+    }
+  });
+
+export const feeStructureUpdateSchema = z
+  .object({
+    title: z.string().trim().min(3).max(120).optional(),
+    description: z.string().trim().max(400).optional(),
+    amountPaise: z.coerce.number().int().min(100).max(100_000_000).optional(),
+    dueDateIso: isoCalendarDateSchema.optional(),
+    lateFeePolicy: lateFeePolicySchema.optional(),
+    instalments: z.array(feeInstalmentTemplateSchema).max(24).optional(),
+  })
+  .refine((d) => Object.keys(d).length > 0, {
+    message: 'Provide at least one field to update.',
+  });
+
+export const feeAssignSchema = z.object({
+  feeStructureId: z.string().trim().min(2).max(80),
+  studentIds: z.array(z.string().trim().min(2).max(100)).max(500).optional(),
+  generateInvoices: z.boolean().default(true),
+  issueImmediately: z.boolean().default(true),
+  notifyParents: z.boolean().default(true),
+});
+
+export const individualChargeCreateSchema = z.object({
+  studentId: z.string().trim().min(2).max(100),
+  academicYearId: z.string().trim().min(2).max(80),
+  categoryId: z.string().trim().min(2).max(80),
+  title: z.string().trim().min(3).max(120),
+  amountPaise: z.coerce.number().int().min(100).max(100_000_000),
+  dueDateIso: isoCalendarDateSchema,
+  notes: z.string().trim().max(300).optional(),
+  issueImmediately: z.boolean().default(true),
+  notifyParents: z.boolean().default(true),
+});
+
+export const invoiceAdjustmentSchema = z.object({
+  direction: z.enum(['debit', 'credit']),
+  amountPaise: z.coerce.number().int().min(100).max(100_000_000),
+  reason: z.string().trim().min(5, 'Provide a clear reason (min 5 characters).').max(300),
+  notifyParents: z.boolean().default(true),
+});
+
+export const invoiceCancelSchema = z.object({
+  reason: z.string().trim().min(5, 'Provide a clear cancellation reason.').max(300),
+});
+
+export const concessionCreateSchema = z
+  .object({
+    invoiceId: z.string().trim().min(2).max(100),
+    category: z.enum(['scholarship', 'sibling', 'need_based', 'merit', 'staff_ward', 'other']),
+    concessionType: z.enum(['fixed', 'percentage']),
+    value: z.coerce.number().finite().positive('Concession value must be greater than zero.'),
+    reason: z.string().trim().min(5, 'Provide a clear justification for the concession.').max(300),
+    approveImmediately: z.boolean().default(false),
+  })
+  .refine((d) => d.concessionType !== 'percentage' || d.value <= 100, {
+    message: 'Percentage concession cannot exceed 100%.',
+  });
+
+export const concessionReviewSchema = z
+  .object({
+    decision: z.enum(['approve', 'reject']),
+    note: z.string().trim().max(300).optional(),
+    notifyParents: z.boolean().default(true),
+  })
+  .refine((d) => d.decision !== 'reject' || Boolean(d.note && d.note.trim().length >= 5), {
+    message: 'Provide a clear reason when rejecting a concession.',
+  });
+
+export const lateFeeWaiveSchema = z.object({
+  amountPaise: z.coerce.number().int().min(100).max(50_000_000),
+  reason: z.string().trim().min(5, 'Provide a clear waiver reason.').max(300),
+});
+
+export const paymentOrderCreateSchema = z.object({
+  invoiceId: z.string().trim().min(2).max(100),
+  amountPaise: z.coerce.number().int().min(100).max(100_000_000),
+  idempotencyKey: z.string().trim().min(8).max(120),
+});
+
+export const paymentVerifySchema = z.object({
+  orderId: z.string().trim().min(2).max(100),
+  gatewayOrderId: z.string().trim().min(2).max(120),
+  gatewayPaymentId: z.string().trim().min(2).max(120),
+  signature: z.string().trim().min(16).max(256),
+  method: paymentMethodSchema.default('online_gateway'),
+});
+
+export const offlinePaymentRecordSchema = z.object({
+  invoiceId: z.string().trim().min(2).max(100),
+  amountPaise: z.coerce.number().int().min(100).max(100_000_000),
+  method: z.enum(['cash', 'bank_transfer', 'cheque', 'upi']),
+  transactionRef: z.string().trim().min(3).max(100),
+  idempotencyKey: z.string().trim().min(6).max(120),
+  paidAtIso: z.string().trim().optional(),
+  notifyParents: z.boolean().default(true),
+});
+
+export const refundRequestCreateSchema = z.object({
+  paymentId: z.string().trim().min(2).max(100),
+  requestedAmountPaise: z.coerce.number().int().min(100).max(100_000_000),
+  reason: z.string().trim().min(5, 'Provide a clear refund reason.').max(400),
+});
+
+export const refundReviewSchema = z
+  .object({
+    decision: z.enum(['approve', 'reject', 'complete', 'mark_failed']),
+    note: z.string().trim().max(400).optional(),
+    gatewayRefundId: z.string().trim().max(120).optional(),
+    notifyParents: z.boolean().default(true),
+  })
+  .refine(
+    (d) =>
+      (d.decision !== 'reject' && d.decision !== 'mark_failed') ||
+      Boolean(d.note && d.note.trim().length >= 5),
+    {
+      message: 'Provide a clear reason when rejecting or marking a refund failed.',
+    }
+  );
+
+
 

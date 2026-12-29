@@ -414,6 +414,78 @@ service cloud.firestore {
         allow write: if false;
       }
 
+      // Phase 3D — Fee Management, Online Payments, Ledger & Digital Receipts.
+      // All mutations occur exclusively through server-verified Admin SDK / transactional APIs.
+      match /financeSettings/{settingsId} {
+        allow read: if isAdmin(schoolId) || isAccountant(schoolId);
+        allow write: if false;
+      }
+
+      match /feeCategories/{categoryId} {
+        allow read: if isAdmin(schoolId) || isAccountant(schoolId);
+        allow write: if false;
+      }
+
+      match /feeStructures/{structureId} {
+        allow read: if isAdmin(schoolId) || isAccountant(schoolId);
+        allow write: if false;
+      }
+
+      match /feeAssignments/{assignmentId} {
+        allow read: if belongsToSchool(schoolId) && (
+          isAdmin(schoolId)
+          || isAccountant(schoolId)
+          || isApprovedParentOf(schoolId, resource.data.studentId)
+        );
+        allow write: if false;
+      }
+
+      match /feeInvoiceHistory/{eventId} {
+        allow read: if isAdmin(schoolId) || isAccountant(schoolId);
+        allow write: if false;
+      }
+
+      match /feeConcessions/{concessionId} {
+        allow read: if belongsToSchool(schoolId) && (
+          isAdmin(schoolId)
+          || isAccountant(schoolId)
+          || (resource.data.status == 'approved' && isApprovedParentOf(schoolId, resource.data.studentId))
+        );
+        allow write: if false;
+      }
+
+      match /feePaymentOrders/{orderId} {
+        allow read, write: if false;
+      }
+
+      match /feeLedger/{entryId} {
+        allow read: if isAdmin(schoolId) || isAccountant(schoolId);
+        allow write: if false;
+      }
+
+      match /feeRefunds/{refundId} {
+        allow read: if isAdmin(schoolId) || isAccountant(schoolId);
+        allow write: if false;
+      }
+
+      match /feeReceiptBlobs/{receiptId} {
+        allow read, write: if false;
+        match /chunks/{chunkIndex} {
+          allow read, write: if false;
+        }
+      }
+
+      match /feeInvoiceBlobs/{invoiceId} {
+        allow read, write: if false;
+        match /chunks/{chunkIndex} {
+          allow read, write: if false;
+        }
+      }
+
+      match /paymentWebhookEvents/{eventId} {
+        allow read, write: if false;
+      }
+
       // Immutable audit log
       match /auditLogs/{logId} {
         allow read: if isAdmin(schoolId) || isAccountant(schoolId);

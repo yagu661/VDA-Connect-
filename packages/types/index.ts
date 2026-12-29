@@ -252,7 +252,16 @@ export interface AuditLogEntry {
     | 'homework'
     | 'assessment'
     | 'report_card'
-    | 'grading_config';
+    | 'grading_config'
+    | 'fee_structure'
+    | 'fee_assignment'
+    | 'invoice'
+    | 'payment'
+    | 'concession'
+    | 'late_fee'
+    | 'refund'
+    | 'receipt'
+    | 'finance_settings';
   timestampLabel: string;
   summary: string;
 }
@@ -891,7 +900,18 @@ export interface PersistedNotificationDTO {
   category: NotificationCategory;
   title: string;
   body: string;
-  entityType: 'timetable' | 'calendar_event' | 'homework' | 'assessment' | 'report_card' | 'system';
+  entityType:
+    | 'timetable'
+    | 'calendar_event'
+    | 'homework'
+    | 'assessment'
+    | 'report_card'
+    | 'invoice'
+    | 'payment'
+    | 'receipt'
+    | 'refund'
+    | 'fee_adjustment'
+    | 'system';
   entityId: string;
   dedupeKey: string;
   relatedStudentId?: string;
@@ -1297,5 +1317,482 @@ export interface StudentAcademicProgressDTO {
   assessments: ProgressAssessmentPointDTO[];
   reportCards: ReportCardDTO[];
 }
+
+/** Phase 3D — Fee Management, Online Payments, Digital Receipts & Financial Administration Types */
+
+export type CurrencyCode = 'INR';
+
+export type PaymentGatewayMode = 'unconfigured' | 'sandbox_test' | 'live';
+
+export type FeeFrequency =
+  | 'one_time'
+  | 'monthly'
+  | 'quarterly'
+  | 'half_yearly'
+  | 'annual'
+  | 'custom';
+
+export type FeeStructureStatus = 'draft' | 'active' | 'inactive';
+
+export type InvoiceStatus =
+  | 'draft'
+  | 'issued'
+  | 'partially_paid'
+  | 'paid'
+  | 'overdue'
+  | 'cancelled'
+  | 'adjusted';
+
+export type PaymentMethod =
+  | 'online_gateway'
+  | 'upi'
+  | 'card'
+  | 'netbanking'
+  | 'cash'
+  | 'bank_transfer'
+  | 'cheque';
+
+export type PaymentStatus =
+  | 'created'
+  | 'pending'
+  | 'verified'
+  | 'failed'
+  | 'cancelled'
+  | 'refunded'
+  | 'partially_refunded';
+
+export type ConcessionType = 'fixed' | 'percentage';
+
+export type ConcessionCategory =
+  | 'scholarship'
+  | 'sibling'
+  | 'need_based'
+  | 'merit'
+  | 'staff_ward'
+  | 'other';
+
+export type ConcessionStatus = 'pending' | 'approved' | 'rejected';
+
+export type LateFeeType = 'none' | 'fixed' | 'percentage' | 'daily';
+
+export type RefundStatus =
+  | 'requested'
+  | 'under_review'
+  | 'approved'
+  | 'processing'
+  | 'completed'
+  | 'failed'
+  | 'rejected';
+
+export type LedgerEntryType =
+  | 'invoice_issued'
+  | 'payment_verified'
+  | 'concession_applied'
+  | 'late_fee_applied'
+  | 'late_fee_waived'
+  | 'adjustment_debit'
+  | 'adjustment_credit'
+  | 'refund_completed'
+  | 'invoice_cancelled';
+
+export interface FinanceSettingsDTO {
+  schoolId: string;
+  currency: CurrencyCode;
+  allowPartialPayments: boolean;
+  minPartialPaymentPaise: number;
+  allowOverpayment: boolean;
+  receiptPrefix: string;
+  invoicePrefix: string;
+  gatewayProviderName: string;
+  gatewayMode: PaymentGatewayMode;
+  livePaymentsEnabled: boolean;
+  updatedAtIso: string;
+  updatedByUid?: string;
+  updatedByName?: string;
+}
+
+export interface FeeCategoryDTO {
+  id: string;
+  schoolId: string;
+  name: string;
+  code: string;
+  description: string;
+  isActive: boolean;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface FeeInstalmentTemplateDTO {
+  instalmentNumber: number;
+  label: string;
+  amountPaise: number;
+  dueDateIso: string; // YYYY-MM-DD
+}
+
+export interface LateFeePolicyDTO {
+  type: LateFeeType;
+  value: number; // paise for fixed/daily, percentage points (0..100) for percentage
+  gracePeriodDays: number;
+  maxLateFeePaise: number;
+}
+
+export interface FeeStructureHistoryEntryDTO {
+  version: number;
+  action: 'created' | 'updated' | 'activated' | 'deactivated';
+  summary: string;
+  snapshotAmountPaise: number;
+  snapshotStatus: FeeStructureStatus;
+  actorUid: string;
+  actorName: string;
+  createdAtIso: string;
+}
+
+export interface FeeStructureDTO {
+  id: string;
+  schoolId: string;
+  academicYearId: string;
+  academicYearLabel: string;
+  categoryId: string;
+  categoryName: string;
+  title: string;
+  description: string;
+  classId: string | null; // null = applies to all classes
+  classDisplayName: string;
+  sectionName: string | null; // null = all sections
+  currency: CurrencyCode;
+  amountPaise: number;
+  frequency: FeeFrequency;
+  instalments: FeeInstalmentTemplateDTO[];
+  dueDateIso: string;
+  lateFeePolicy: LateFeePolicyDTO;
+  status: FeeStructureStatus;
+  version: number;
+  history: FeeStructureHistoryEntryDTO[];
+  createdByUid: string;
+  createdByName: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface StudentFeeAssignmentDTO {
+  id: string;
+  schoolId: string;
+  academicYearId: string;
+  academicYearLabel: string;
+  studentId: string;
+  studentName: string;
+  admissionCode: string;
+  classId: string;
+  classDisplayName: string;
+  sectionName: string;
+  feeStructureId: string | null; // null for ad-hoc approved individual charge
+  categoryId: string;
+  categoryName: string;
+  title: string;
+  currency: CurrencyCode;
+  amountPaise: number;
+  discountPaise: number;
+  status: 'active' | 'cancelled';
+  notes?: string;
+  assignedByUid: string;
+  assignedByName: string;
+  assignedAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface FeeInvoiceHistoryEntryDTO {
+  id: string;
+  schoolId: string;
+  invoiceId: string;
+  action:
+    | 'created_draft'
+    | 'issued'
+    | 'payment_applied'
+    | 'concession_applied'
+    | 'late_fee_applied'
+    | 'late_fee_waived'
+    | 'adjusted'
+    | 'refund_reversed'
+    | 'cancelled';
+  summary: string;
+  deltaPaise?: number;
+  resultingBalancePaise: number;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+  createdAtIso: string;
+}
+
+export interface FeeInvoiceDTO {
+  id: string;
+  schoolId: string;
+  invoiceNumber: string;
+  academicYearId: string;
+  academicYearLabel: string;
+  studentId: string;
+  studentName: string;
+  admissionCode: string;
+  classId: string;
+  classDisplayName: string;
+  sectionName: string;
+  assignmentId: string | null;
+  feeStructureId: string | null;
+  categoryId: string;
+  categoryName: string;
+  title: string;
+  frequency: FeeFrequency;
+  instalmentNumber?: number;
+  instalmentLabel?: string;
+  currency: CurrencyCode;
+  originalAmountPaise: number;
+  discountPaise: number;
+  lateFeePaise: number;
+  lateFeeWaivedPaise: number;
+  adjustmentDebitPaise: number;
+  adjustmentCreditPaise: number;
+  amountPaidPaise: number;
+  refundedPaise: number;
+  balancePaise: number;
+  issueDateIso: string;
+  dueDateIso: string;
+  status: InvoiceStatus;
+  lateFeePolicy: LateFeePolicyDTO;
+  lateFeeAppliedCount: number;
+  lastLateFeeAppliedIso?: string;
+  version: number;
+  cancelReason?: string;
+  downloadPath: string;
+  createdByUid: string;
+  createdByName: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface FeeConcessionDTO {
+  id: string;
+  schoolId: string;
+  studentId: string;
+  studentName: string;
+  admissionCode: string;
+  classDisplayName: string;
+  invoiceId: string;
+  invoiceNumber: string;
+  category: ConcessionCategory;
+  concessionType: ConcessionType;
+  value: number; // paise for fixed, percentage points (0..100) for percentage
+  computedAmountPaise: number;
+  reason: string;
+  status: ConcessionStatus;
+  requestedByUid: string;
+  requestedByName: string;
+  approvedByUid?: string;
+  approvedByName?: string;
+  reviewNote?: string;
+  createdAtIso: string;
+  reviewedAtIso?: string;
+}
+
+export interface FeePaymentOrderDTO {
+  id: string;
+  schoolId: string;
+  invoiceId: string;
+  invoiceNumber: string;
+  studentId: string;
+  parentUid: string;
+  currency: CurrencyCode;
+  amountPaise: number;
+  gatewayProvider: string;
+  gatewayMode: PaymentGatewayMode;
+  gatewayOrderId: string;
+  idempotencyKey: string;
+  status: 'created' | 'paid' | 'failed' | 'expired';
+  expiresAtIso: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface FeePaymentDTO {
+  id: string;
+  schoolId: string;
+  orderId: string | null;
+  gatewayOrderId: string | null;
+  gatewayPaymentId: string | null;
+  invoiceId: string;
+  invoiceNumber: string;
+  studentId: string;
+  studentName: string;
+  admissionCode: string;
+  classId: string;
+  classDisplayName: string;
+  categoryName: string;
+  payerUid: string;
+  payerName: string;
+  payerRole: UserRole;
+  currency: CurrencyCode;
+  amountPaise: number;
+  refundedPaise: number;
+  method: PaymentMethod;
+  status: PaymentStatus;
+  gatewayMode: PaymentGatewayMode;
+  transactionRef: string;
+  idempotencyKey: string;
+  failureReason?: string;
+  receiptId?: string;
+  receiptNumber?: string;
+  reconciledAtIso?: string;
+  paidAtIso?: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface FeeLedgerEntryDTO {
+  id: string;
+  schoolId: string;
+  studentId: string;
+  invoiceId: string;
+  invoiceNumber: string;
+  entryType: LedgerEntryType;
+  currency: CurrencyCode;
+  debitPaise: number;  // increases amount owed
+  creditPaise: number; // reduces amount owed
+  referenceId: string;
+  description: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+  createdAtIso: string;
+}
+
+export interface FeeReceiptDTO {
+  id: string;
+  schoolId: string;
+  receiptNumber: string;
+  verificationCode: string;
+  paymentId: string;
+  transactionRef: string;
+  invoiceId: string;
+  invoiceNumber: string;
+  studentId: string;
+  studentName: string;
+  admissionCode: string;
+  classDisplayName: string;
+  sectionName: string;
+  academicYearLabel: string;
+  categoryName: string;
+  currency: CurrencyCode;
+  amountPaidPaise: number;
+  remainingBalancePaise: number;
+  method: PaymentMethod;
+  status: 'issued' | 'superseded' | 'refunded';
+  pdfSha256: string;
+  pdfSizeBytes: number;
+  downloadPath: string;
+  paymentDateIso: string;
+  issuedAtIso: string;
+  issuedByUid: string;
+  issuedByName: string;
+}
+
+export interface FeeRefundRequestDTO {
+  id: string;
+  schoolId: string;
+  paymentId: string;
+  transactionRef: string;
+  invoiceId: string;
+  invoiceNumber: string;
+  studentId: string;
+  studentName: string;
+  classDisplayName: string;
+  currency: CurrencyCode;
+  originalPaidPaise: number;
+  requestedAmountPaise: number;
+  reason: string;
+  status: RefundStatus;
+  gatewayRefundId?: string;
+  gatewayMode: PaymentGatewayMode;
+  requestedByUid: string;
+  requestedByName: string;
+  reviewedByUid?: string;
+  reviewedByName?: string;
+  reviewNote?: string;
+  completedAtIso?: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface ParentFeeAccountSummaryDTO {
+  student: {
+    studentId: string;
+    displayName: string;
+    admissionCode: string;
+    classId: string;
+    classDisplayName: string;
+    sectionName: string;
+    academicYear: string;
+  };
+  settings: Pick<
+    FinanceSettingsDTO,
+    'currency' | 'allowPartialPayments' | 'minPartialPaymentPaise' | 'gatewayProviderName' | 'gatewayMode' | 'livePaymentsEnabled'
+  >;
+  totals: {
+    totalAssignedPaise: number;
+    totalDiscountsPaise: number;
+    totalLateFeesPaise: number;
+    totalPaidPaise: number;
+    totalRefundedPaise: number;
+    totalOutstandingPaise: number;
+    upcomingPaise: number;
+    overduePaise: number;
+  };
+  invoices: FeeInvoiceDTO[];
+  payments: FeePaymentDTO[];
+  receipts: FeeReceiptDTO[];
+  concessions: FeeConcessionDTO[];
+}
+
+export interface AdminFinanceOverviewDTO {
+  currency: CurrencyCode;
+  totalAssignedPaise: number;
+  totalVerifiedCollectedPaise: number;
+  totalOutstandingPaise: number;
+  totalOverduePaise: number;
+  totalDiscountsPaise: number;
+  totalLateFeesPaise: number;
+  totalRefundedPaise: number;
+  invoiceCounts: Record<InvoiceStatus, number>;
+  pendingVerificationsCount: number;
+  failedPaymentsCount: number;
+  pendingConcessionsCount: number;
+  pendingRefundsCount: number;
+  monthlyTrend: Array<{ month: string; collectedInr: number; collectedPaise: number }>;
+  classWiseCollection: Array<{
+    classId: string;
+    classDisplayName: string;
+    assignedPaise: number;
+    collectedPaise: number;
+    outstandingPaise: number;
+  }>;
+}
+
+export type FinanceReportType =
+  | 'daily_collection'
+  | 'monthly_collection'
+  | 'class_wise_collection'
+  | 'student_outstanding'
+  | 'fee_category'
+  | 'overdue'
+  | 'concessions'
+  | 'refunds'
+  | 'reconciliation';
+
+export interface FinanceReportDTO {
+  type: FinanceReportType;
+  generatedAtIso: string;
+  currency: CurrencyCode;
+  columns: string[];
+  rows: Array<Record<string, string | number>>;
+  totals: Record<string, string | number>;
+}
+
 
 

@@ -343,4 +343,76 @@ describe('Draft Firebase security rules & index consistency audit', () => {
     expect(hasIndex('reportCards', [['studentId', 'ASCENDING'], ['status', 'ASCENDING'], ['generatedAtIso', 'DESCENDING']])).toBe(true);
     expect(hasIndex('reportCards', [['classId', 'ASCENDING'], ['termId', 'ASCENDING'], ['rollNumber', 'ASCENDING']])).toBe(true);
   });
+
+  it('locks Phase 3D finance collections, private blobs, webhook events, Storage paths, and composite indexes', () => {
+    // Server-write-only finance collections
+    for (const pattern of [
+      /match \/financeSettings\/\{settingsId\} \{[\s\S]*?\}/,
+      /match \/feeCategories\/\{categoryId\} \{[\s\S]*?\}/,
+      /match \/feeStructures\/\{structureId\} \{[\s\S]*?\}/,
+      /match \/feeAssignments\/\{assignmentId\} \{[\s\S]*?\}/,
+      /match \/feeInvoiceHistory\/\{eventId\} \{[\s\S]*?\}/,
+      /match \/feeConcessions\/\{concessionId\} \{[\s\S]*?\}/,
+      /match \/feeLedger\/\{entryId\} \{[\s\S]*?\}/,
+      /match \/feeRefunds\/\{refundId\} \{[\s\S]*?\}/,
+    ]) {
+      const m = firestoreRules.match(pattern);
+      expect(m).not.toBeNull();
+      expect(m![0]).toContain('allow write: if false;');
+    }
+
+    // Strict deny-all for payment orders, webhook events, and PDF binary blobs
+    const ordersBlock = firestoreRules.match(/match \/feePaymentOrders\/\{orderId\} \{[\s\S]*?\}/);
+    expect(ordersBlock).not.toBeNull();
+    expect(ordersBlock![0]).toContain('allow read, write: if false;');
+
+    const webhookBlock = firestoreRules.match(/match \/paymentWebhookEvents\/\{eventId\} \{[\s\S]*?\}/);
+    expect(webhookBlock).not.toBeNull();
+    expect(webhookBlock![0]).toContain('allow read, write: if false;');
+
+    const receiptBlobBlock = firestoreRules.match(/match \/feeReceiptBlobs\/\{receiptId\} \{[\s\S]*?\n      \}/);
+    expect(receiptBlobBlock).not.toBeNull();
+    expect(receiptBlobBlock![0]).toContain('allow read, write: if false;');
+
+    const invoiceBlobBlock = firestoreRules.match(/match \/feeInvoiceBlobs\/\{invoiceId\} \{[\s\S]*?\n      \}/);
+    expect(invoiceBlobBlock).not.toBeNull();
+    expect(invoiceBlobBlock![0]).toContain('allow read, write: if false;');
+
+    // Storage deny-all for receipts & invoices
+    const storageReceiptBlock = storageRules.match(
+      /match \/schools\/\{schoolId\}\/fee-receipts\/\{receiptId\}\/\{fileName\} \{[\s\S]*?\}/
+    );
+    expect(storageReceiptBlock).not.toBeNull();
+    expect(storageReceiptBlock![0]).toContain('allow read, write: if false;');
+
+    const storageInvoiceBlock = storageRules.match(
+      /match \/schools\/\{schoolId\}\/fee-invoices\/\{invoiceId\}\/\{fileName\} \{[\s\S]*?\}/
+    );
+    expect(storageInvoiceBlock).not.toBeNull();
+    expect(storageInvoiceBlock![0]).toContain('allow read, write: if false;');
+
+    // All 10 Phase 3D composite indexes
+    const hasIndex = (
+      collectionGroup: string,
+      fields: Array<[string, 'ASCENDING' | 'DESCENDING']>
+    ) =>
+      firestoreIndexes.indexes.some(
+        (idx) =>
+          idx.collectionGroup === collectionGroup &&
+          idx.fields.length === fields.length &&
+          fields.every(([fp, order], i) => idx.fields[i].fieldPath === fp && idx.fields[i].order === order)
+      );
+
+    expect(hasIndex('feeStructures', [['academicYearId', 'ASCENDING'], ['status', 'ASCENDING'], ['createdAtIso', 'DESCENDING']])).toBe(true);
+    expect(hasIndex('fees', [['studentId', 'ASCENDING'], ['dueDateIso', 'ASCENDING']])).toBe(true);
+    expect(hasIndex('fees', [['status', 'ASCENDING'], ['dueDateIso', 'ASCENDING']])).toBe(true);
+    expect(hasIndex('fees', [['classId', 'ASCENDING'], ['status', 'ASCENDING'], ['dueDateIso', 'ASCENDING']])).toBe(true);
+    expect(hasIndex('payments', [['studentId', 'ASCENDING'], ['createdAtIso', 'DESCENDING']])).toBe(true);
+    expect(hasIndex('payments', [['status', 'ASCENDING'], ['createdAtIso', 'DESCENDING']])).toBe(true);
+    expect(hasIndex('receipts', [['studentId', 'ASCENDING'], ['issuedAtIso', 'DESCENDING']])).toBe(true);
+    expect(hasIndex('feeConcessions', [['status', 'ASCENDING'], ['createdAtIso', 'DESCENDING']])).toBe(true);
+    expect(hasIndex('feeRefunds', [['status', 'ASCENDING'], ['createdAtIso', 'DESCENDING']])).toBe(true);
+    expect(hasIndex('feeLedger', [['invoiceId', 'ASCENDING'], ['createdAtIso', 'ASCENDING']])).toBe(true);
+  });
 });
+

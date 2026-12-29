@@ -1,6 +1,8 @@
 import { DEMO_SCHOOL, DEMO_STUDENTS } from '../packages/synthetic-data';
 import {
   aggregateEvaluatedResults,
+  buildInstalmentSchedulePaise,
+  computeInvoiceBalancePaise,
   createDefaultGradingConfig,
   evaluateSingleAssessmentResult,
   maskIndianMobile,
@@ -13,6 +15,17 @@ import type {
   AssessmentMarkEntryDTO,
   AuditLogEntry,
   CalendarEventDTO,
+  FeeCategoryDTO,
+  FeeConcessionDTO,
+  FeeInvoiceDTO,
+  FeeInvoiceHistoryEntryDTO,
+  FeeLedgerEntryDTO,
+  FeePaymentDTO,
+  FeePaymentOrderDTO,
+  FeeReceiptDTO,
+  FeeRefundRequestDTO,
+  FeeStructureDTO,
+  FinanceSettingsDTO,
   GradingConfigDTO,
   HomeworkDTO,
   HomeworkHistoryEntryDTO,
@@ -26,11 +39,14 @@ import type {
   ResultCorrectionRequestDTO,
   ScheduleConfigDTO,
   StudentCredentialMeta,
+  StudentFeeAssignmentDTO,
   TimetableDTO,
   TimetableHistoryEntryDTO,
   UserRole,
 } from '../packages/types';
 import { generateReportCardPdf } from './reportCardPdf';
+import { generateFeeInvoicePdf, generateFeeReceiptPdf } from './financePdf';
+import crypto from 'crypto';
 import {
   computeMobileBlindIndex,
   generateRandomId,
@@ -348,6 +364,23 @@ export interface AuthDataStore {
   resultCorrections: Map<string, ResultCorrectionRequestDTO>;
   reportCards: Map<string, ReportCardDTO>;
   reportCardBlobs: Map<string, Buffer>;
+  // Phase 3D — Fee Management, Online Payments, Digital Receipts & Financial Ledger
+  financeSettings: Map<string, FinanceSettingsDTO>;
+  feeCategories: Map<string, FeeCategoryDTO>;
+  feeStructures: Map<string, FeeStructureDTO>;
+  feeAssignments: Map<string, StudentFeeAssignmentDTO>;
+  feeInvoices: Map<string, FeeInvoiceDTO>;
+  feeInvoiceHistory: FeeInvoiceHistoryEntryDTO[];
+  feeConcessions: Map<string, FeeConcessionDTO>;
+  feePaymentOrders: Map<string, FeePaymentOrderDTO>;
+  feePayments: Map<string, FeePaymentDTO>;
+  feeLedger: FeeLedgerEntryDTO[];
+  feeReceipts: Map<string, FeeReceiptDTO>;
+  feeReceiptBlobs: Map<string, Buffer>;
+  feeInvoiceBlobs: Map<string, Buffer>;
+  feeRefunds: Map<string, FeeRefundRequestDTO>;
+  paymentWebhookEvents: Map<string, { eventId: string; processedAtIso: string; outcome: string }>;
+  financeCounters: Map<string, number>;
 }
 
 /**
@@ -403,6 +436,22 @@ export function createSeededAuthStore(options?: { seedSyntheticDemo?: boolean })
     resultCorrections: new Map(),
     reportCards: new Map(),
     reportCardBlobs: new Map(),
+    financeSettings: new Map(),
+    feeCategories: new Map(),
+    feeStructures: new Map(),
+    feeAssignments: new Map(),
+    feeInvoices: new Map(),
+    feeInvoiceHistory: [],
+    feeConcessions: new Map(),
+    feePaymentOrders: new Map(),
+    feePayments: new Map(),
+    feeLedger: [],
+    feeReceipts: new Map(),
+    feeReceiptBlobs: new Map(),
+    feeInvoiceBlobs: new Map(),
+    feeRefunds: new Map(),
+    paymentWebhookEvents: new Map(),
+    financeCounters: new Map(),
   };
 
   if (seedDemo) {
@@ -1142,6 +1191,543 @@ export function createSeededAuthStore(options?: { seedSyntheticDemo?: boolean })
         updatedByName: asmt.teacherName,
       });
     }
+
+    // Phase 3D — Seed synthetic demo finance settings, fee categories, structures, invoices, verified payment, ledger & PDFs
+    const schoolInfoPdf = {
+      name: DEMO_SCHOOL.name,
+      location: DEMO_SCHOOL.location,
+      contactEmail: 'accounts@vda-demo.invalid',
+      contactPhone: '+91 33 0000 0000',
+    };
+    store.financeSettings.set(DEMO_SCHOOL.id, {
+      schoolId: DEMO_SCHOOL.id,
+      currency: 'INR',
+      allowPartialPayments: true,
+      minPartialPaymentPaise: 50000, // INR 500.00
+      allowOverpayment: false,
+      receiptPrefix: 'VDA-RCP',
+      invoicePrefix: 'VDA-INV',
+      gatewayProviderName: 'razorpay_compatible_sandbox',
+      gatewayMode: 'sandbox_test',
+      livePaymentsEnabled: false,
+      updatedAtIso: nowIso,
+      updatedByUid: 'usr-seed-system',
+      updatedByName: 'System Seed (Synthetic Demo)',
+    });
+
+    const demoFeeCategories: Array<{ id: string; name: string; code: string; description: string }> = [
+      { id: 'cat-admission', name: 'Admission Fee', code: 'ADM', description: 'One-time admission processing fee.' },
+      { id: 'cat-tuition', name: 'Tuition Fee', code: 'TUI', description: 'Quarterly academic tuition fee.' },
+      { id: 'cat-annual', name: 'Annual Development Fee', code: 'ANN', description: 'Annual campus and academic resources fee.' },
+      { id: 'cat-exam', name: 'Examination Fee', code: 'EXM', description: 'Term assessment and report card processing fee.' },
+      { id: 'cat-lab', name: 'Laboratory Fee', code: 'LAB', description: 'Science and practical lab usage fee.' },
+      { id: 'cat-library', name: 'Library Fee', code: 'LIB', description: 'School library membership and book maintenance.' },
+      { id: 'cat-computer', name: 'Computer Lab Fee', code: 'CMP', description: 'Computer lab systems and coursework software.' },
+      { id: 'cat-transport', name: 'Transportation Fee', code: 'TRN', description: 'Optional school bus route service fee.' },
+      { id: 'cat-activity', name: 'Activity & Sports Fee', code: 'ACT', description: 'Co-curricular clubs and sports equipment.' },
+    ];
+    for (const c of demoFeeCategories) {
+      store.feeCategories.set(`${DEMO_SCHOOL.id}:${c.id}`, {
+        id: c.id,
+        schoolId: DEMO_SCHOOL.id,
+        name: c.name,
+        code: c.code,
+        description: c.description,
+        isActive: true,
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      });
+    }
+
+    const tuition8aInstalments = buildInstalmentSchedulePaise({
+      totalAmountPaise: 1800000, // INR 18,000.00 / yr -> 4 x INR 4,500.00
+      frequency: 'quarterly',
+      firstDueDateIso: '2026-04-15',
+    });
+    const tuition5bInstalments = buildInstalmentSchedulePaise({
+      totalAmountPaise: 1400000, // INR 14,000.00 / yr -> 4 x INR 3,500.00
+      frequency: 'quarterly',
+      firstDueDateIso: '2026-04-15',
+    });
+
+    const fs8aTuition: FeeStructureDTO = {
+      id: 'fs-demo-8a-tuition',
+      schoolId: DEMO_SCHOOL.id,
+      academicYearId: defaultYearId,
+      academicYearLabel: '2026-27',
+      categoryId: 'cat-tuition',
+      categoryName: 'Tuition Fee',
+      title: 'Class VIII Quarterly Tuition (2026-27)',
+      description: 'Four quarterly tuition instalments for Class VIII.',
+      classId: 'cls-8a',
+      classDisplayName: 'Class VIII - Section A',
+      sectionName: 'Section A',
+      currency: 'INR',
+      amountPaise: 1800000,
+      frequency: 'quarterly',
+      instalments: tuition8aInstalments,
+      dueDateIso: '2026-04-15',
+      lateFeePolicy: { type: 'fixed', value: 15000, gracePeriodDays: 7, maxLateFeePaise: 50000 },
+      status: 'active',
+      version: 1,
+      history: [
+        {
+          version: 1,
+          action: 'activated',
+          summary: 'Seeded synthetic active tuition structure for Class VIII - Section A.',
+          snapshotAmountPaise: 1800000,
+          snapshotStatus: 'active',
+          actorUid: 'usr-seed-system',
+          actorName: 'System Seed (Synthetic Demo)',
+          createdAtIso: nowIso,
+        },
+      ],
+      createdByUid: 'usr-seed-system',
+      createdByName: 'System Seed (Synthetic Demo)',
+      createdAtIso: nowIso,
+      updatedAtIso: nowIso,
+    };
+
+    const fs8aExam: FeeStructureDTO = {
+      id: 'fs-demo-8a-exam',
+      schoolId: DEMO_SCHOOL.id,
+      academicYearId: defaultYearId,
+      academicYearLabel: '2026-27',
+      categoryId: 'cat-exam',
+      categoryName: 'Examination Fee',
+      title: 'Term 2 Examination Fee (Class VIII)',
+      description: 'Term 2 written and practical examination fee.',
+      classId: 'cls-8a',
+      classDisplayName: 'Class VIII - Section A',
+      sectionName: 'Section A',
+      currency: 'INR',
+      amountPaise: 120000,
+      frequency: 'one_time',
+      instalments: [{ instalmentNumber: 1, label: 'One-Time Payment', amountPaise: 120000, dueDateIso: addDaysIso(15) }],
+      dueDateIso: addDaysIso(15),
+      lateFeePolicy: { type: 'none', value: 0, gracePeriodDays: 0, maxLateFeePaise: 0 },
+      status: 'active',
+      version: 1,
+      history: [
+        {
+          version: 1,
+          action: 'activated',
+          summary: 'Seeded synthetic active examination fee for Class VIII - Section A.',
+          snapshotAmountPaise: 120000,
+          snapshotStatus: 'active',
+          actorUid: 'usr-seed-system',
+          actorName: 'System Seed (Synthetic Demo)',
+          createdAtIso: nowIso,
+        },
+      ],
+      createdByUid: 'usr-seed-system',
+      createdByName: 'System Seed (Synthetic Demo)',
+      createdAtIso: nowIso,
+      updatedAtIso: nowIso,
+    };
+
+    const fs5bTuition: FeeStructureDTO = {
+      id: 'fs-demo-5b-tuition',
+      schoolId: DEMO_SCHOOL.id,
+      academicYearId: defaultYearId,
+      academicYearLabel: '2026-27',
+      categoryId: 'cat-tuition',
+      categoryName: 'Tuition Fee',
+      title: 'Class V Quarterly Tuition (2026-27)',
+      description: 'Four quarterly tuition instalments for Class V.',
+      classId: 'cls-5b',
+      classDisplayName: 'Class V - Section B',
+      sectionName: 'Section B',
+      currency: 'INR',
+      amountPaise: 1400000,
+      frequency: 'quarterly',
+      instalments: tuition5bInstalments,
+      dueDateIso: '2026-04-15',
+      lateFeePolicy: { type: 'daily', value: 2500, gracePeriodDays: 5, maxLateFeePaise: 40000 },
+      status: 'active',
+      version: 1,
+      history: [
+        {
+          version: 1,
+          action: 'activated',
+          summary: 'Seeded synthetic active tuition structure for Class V - Section B.',
+          snapshotAmountPaise: 1400000,
+          snapshotStatus: 'active',
+          actorUid: 'usr-seed-system',
+          actorName: 'System Seed (Synthetic Demo)',
+          createdAtIso: nowIso,
+        },
+      ],
+      createdByUid: 'usr-seed-system',
+      createdByName: 'System Seed (Synthetic Demo)',
+      createdAtIso: nowIso,
+      updatedAtIso: nowIso,
+    };
+
+    for (const fsItem of [fs8aTuition, fs8aExam, fs5bTuition]) {
+      store.feeStructures.set(`${DEMO_SCHOOL.id}:${fsItem.id}`, fsItem);
+    }
+
+    const pushSeedInvoiceAndPdf = (inv: FeeInvoiceDTO, ledgerDesc: string) => {
+      store.feeInvoices.set(`${DEMO_SCHOOL.id}:${inv.id}`, inv);
+      store.feeInvoiceBlobs.set(`${DEMO_SCHOOL.id}:${inv.id}`, generateFeeInvoicePdf(inv, schoolInfoPdf));
+      store.feeLedger.push({
+        id: `led-seed-${inv.id}`,
+        schoolId: DEMO_SCHOOL.id,
+        studentId: inv.studentId,
+        invoiceId: inv.id,
+        invoiceNumber: inv.invoiceNumber,
+        entryType: 'invoice_issued',
+        currency: 'INR',
+        debitPaise: inv.originalAmountPaise,
+        creditPaise: 0,
+        referenceId: inv.id,
+        description: ledgerDesc,
+        actorUid: 'usr-seed-system',
+        actorName: 'System Seed (Synthetic Demo)',
+        actorRole: 'school_admin',
+        createdAtIso: inv.createdAtIso,
+      });
+      store.feeInvoiceHistory.push({
+        id: `invh-seed-${inv.id}`,
+        schoolId: DEMO_SCHOOL.id,
+        invoiceId: inv.id,
+        action: 'issued',
+        summary: `Issued invoice ${inv.invoiceNumber} for ${inv.title}.`,
+        deltaPaise: inv.originalAmountPaise,
+        resultingBalancePaise: inv.originalAmountPaise,
+        actorUid: 'usr-seed-system',
+        actorName: 'System Seed (Synthetic Demo)',
+        actorRole: 'school_admin',
+        createdAtIso: inv.createdAtIso,
+      });
+    };
+
+    if (aarav) {
+      store.feeAssignments.set(`${DEMO_SCHOOL.id}:asgn-demo-aarav-tuition`, {
+        id: 'asgn-demo-aarav-tuition',
+        schoolId: DEMO_SCHOOL.id,
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        studentId: aarav.id,
+        studentName: aarav.displayName,
+        admissionCode: aarav.admissionCode,
+        classId: aarav.classId,
+        classDisplayName: 'Class VIII - Section A',
+        sectionName: aarav.sectionName,
+        feeStructureId: fs8aTuition.id,
+        categoryId: fs8aTuition.categoryId,
+        categoryName: fs8aTuition.categoryName,
+        title: fs8aTuition.title,
+        currency: 'INR',
+        amountPaise: 1800000,
+        discountPaise: 0,
+        status: 'active',
+        assignedByUid: 'usr-seed-system',
+        assignedByName: 'System Seed (Synthetic Demo)',
+        assignedAtIso: nowIso,
+        updatedAtIso: nowIso,
+      });
+
+      const invPaidBase: FeeInvoiceDTO = {
+        id: 'inv-demo-8a-q1',
+        schoolId: DEMO_SCHOOL.id,
+        invoiceNumber: 'VDA-INV-2026-0001',
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        studentId: aarav.id,
+        studentName: aarav.displayName,
+        admissionCode: aarav.admissionCode,
+        classId: aarav.classId,
+        classDisplayName: 'Class VIII - Section A',
+        sectionName: aarav.sectionName,
+        assignmentId: 'asgn-demo-aarav-tuition',
+        feeStructureId: fs8aTuition.id,
+        categoryId: 'cat-tuition',
+        categoryName: 'Tuition Fee',
+        title: 'Class VIII Quarterly Tuition',
+        frequency: 'quarterly',
+        instalmentNumber: 1,
+        instalmentLabel: 'Quarter 1',
+        currency: 'INR',
+        originalAmountPaise: 450000,
+        discountPaise: 0,
+        lateFeePaise: 0,
+        lateFeeWaivedPaise: 0,
+        adjustmentDebitPaise: 0,
+        adjustmentCreditPaise: 0,
+        amountPaidPaise: 450000,
+        refundedPaise: 0,
+        balancePaise: 0,
+        issueDateIso: '2026-04-01',
+        dueDateIso: '2026-04-15',
+        status: 'paid',
+        lateFeePolicy: fs8aTuition.lateFeePolicy,
+        lateFeeAppliedCount: 0,
+        version: 2,
+        downloadPath: '/api/finance/invoices/inv-demo-8a-q1/download',
+        createdByUid: 'usr-seed-system',
+        createdByName: 'System Seed (Synthetic Demo)',
+        createdAtIso: '2026-04-01T08:00:00.000Z',
+        updatedAtIso: '2026-04-10T10:15:00.000Z',
+      };
+      pushSeedInvoiceAndPdf(invPaidBase, 'Issued Quarter 1 tuition fee invoice.');
+
+      const seedPayment: FeePaymentDTO = {
+        id: 'pay-demo-8a-q1',
+        schoolId: DEMO_SCHOOL.id,
+        orderId: 'ord-demo-8a-q1',
+        gatewayOrderId: 'order_sandbox_demo0001',
+        gatewayPaymentId: 'pay_sandbox_demo0001',
+        invoiceId: invPaidBase.id,
+        invoiceNumber: invPaidBase.invoiceNumber,
+        studentId: aarav.id,
+        studentName: aarav.displayName,
+        admissionCode: aarav.admissionCode,
+        classId: aarav.classId,
+        classDisplayName: 'Class VIII - Section A',
+        categoryName: 'Tuition Fee',
+        payerUid: 'usr-seed-parent',
+        payerName: 'Debashish Sen (Synthetic Demo)',
+        payerRole: 'parent',
+        currency: 'INR',
+        amountPaise: 450000,
+        refundedPaise: 0,
+        method: 'online_gateway',
+        status: 'verified',
+        gatewayMode: 'sandbox_test',
+        transactionRef: 'SANDBOX-TXN-2026-0001',
+        idempotencyKey: 'seed-pay-8a-q1',
+        receiptId: 'rcp-demo-8a-q1',
+        receiptNumber: 'VDA-RCP-2026-0001',
+        reconciledAtIso: '2026-04-10T10:15:00.000Z',
+        paidAtIso: '2026-04-10T10:15:00.000Z',
+        createdAtIso: '2026-04-10T10:15:00.000Z',
+        updatedAtIso: '2026-04-10T10:15:00.000Z',
+      };
+      store.feePayments.set(`${DEMO_SCHOOL.id}:${seedPayment.id}`, seedPayment);
+      store.feeLedger.push({
+        id: 'led-seed-pay-8a-q1',
+        schoolId: DEMO_SCHOOL.id,
+        studentId: aarav.id,
+        invoiceId: invPaidBase.id,
+        invoiceNumber: invPaidBase.invoiceNumber,
+        entryType: 'payment_verified',
+        currency: 'INR',
+        debitPaise: 0,
+        creditPaise: 450000,
+        referenceId: seedPayment.id,
+        description: `Verified sandbox payment ${seedPayment.transactionRef}.`,
+        actorUid: 'usr-seed-parent',
+        actorName: seedPayment.payerName,
+        actorRole: 'parent',
+        createdAtIso: '2026-04-10T10:15:00.000Z',
+      });
+
+      const receiptBase = {
+        id: 'rcp-demo-8a-q1',
+        schoolId: DEMO_SCHOOL.id,
+        receiptNumber: 'VDA-RCP-2026-0001',
+        verificationCode: 'VDA-VER-8A01-DEMO',
+        paymentId: seedPayment.id,
+        transactionRef: seedPayment.transactionRef,
+        invoiceId: invPaidBase.id,
+        invoiceNumber: invPaidBase.invoiceNumber,
+        studentId: aarav.id,
+        studentName: aarav.displayName,
+        admissionCode: aarav.admissionCode,
+        classDisplayName: 'Class VIII - Section A',
+        sectionName: aarav.sectionName,
+        academicYearLabel: '2026-27',
+        categoryName: 'Tuition Fee',
+        currency: 'INR' as const,
+        amountPaidPaise: 450000,
+        remainingBalancePaise: 0,
+        method: 'online_gateway' as const,
+        status: 'issued' as const,
+        paymentDateIso: '2026-04-10T10:15:00.000Z',
+        issuedAtIso: '2026-04-10T10:15:00.000Z',
+        issuedByUid: 'usr-seed-system',
+        issuedByName: 'VDA Connect Ledger',
+      };
+      const rcpPdf = generateFeeReceiptPdf(receiptBase, schoolInfoPdf);
+      const rcpSha = crypto.createHash('sha256').update(rcpPdf).digest('hex');
+      store.feeReceipts.set(`${DEMO_SCHOOL.id}:${receiptBase.id}`, {
+        ...receiptBase,
+        pdfSha256: rcpSha,
+        pdfSizeBytes: rcpPdf.byteLength,
+        downloadPath: `/api/finance/receipts/${receiptBase.id}/download`,
+      });
+      store.feeReceiptBlobs.set(`${DEMO_SCHOOL.id}:${receiptBase.id}`, rcpPdf);
+
+      const invUpcoming: FeeInvoiceDTO = {
+        id: 'inv-demo-8a-exam',
+        schoolId: DEMO_SCHOOL.id,
+        invoiceNumber: 'VDA-INV-2026-0002',
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        studentId: aarav.id,
+        studentName: aarav.displayName,
+        admissionCode: aarav.admissionCode,
+        classId: aarav.classId,
+        classDisplayName: 'Class VIII - Section A',
+        sectionName: aarav.sectionName,
+        assignmentId: null,
+        feeStructureId: fs8aExam.id,
+        categoryId: 'cat-exam',
+        categoryName: 'Examination Fee',
+        title: 'Term 2 Examination Fee',
+        frequency: 'one_time',
+        instalmentNumber: 1,
+        instalmentLabel: 'One-Time Payment',
+        currency: 'INR',
+        originalAmountPaise: 120000,
+        discountPaise: 0,
+        lateFeePaise: 0,
+        lateFeeWaivedPaise: 0,
+        adjustmentDebitPaise: 0,
+        adjustmentCreditPaise: 0,
+        amountPaidPaise: 0,
+        refundedPaise: 0,
+        balancePaise: 120000,
+        issueDateIso: addDaysIso(-5),
+        dueDateIso: addDaysIso(15),
+        status: 'issued',
+        lateFeePolicy: fs8aExam.lateFeePolicy,
+        lateFeeAppliedCount: 0,
+        version: 1,
+        downloadPath: '/api/finance/invoices/inv-demo-8a-exam/download',
+        createdByUid: 'usr-seed-system',
+        createdByName: 'System Seed (Synthetic Demo)',
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      };
+      pushSeedInvoiceAndPdf(invUpcoming, 'Issued Term 2 examination fee invoice.');
+
+      const invPartial: FeeInvoiceDTO = {
+        id: 'inv-demo-8a-q2',
+        schoolId: DEMO_SCHOOL.id,
+        invoiceNumber: 'VDA-INV-2026-0003',
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        studentId: aarav.id,
+        studentName: aarav.displayName,
+        admissionCode: aarav.admissionCode,
+        classId: aarav.classId,
+        classDisplayName: 'Class VIII - Section A',
+        sectionName: aarav.sectionName,
+        assignmentId: 'asgn-demo-aarav-tuition',
+        feeStructureId: fs8aTuition.id,
+        categoryId: 'cat-tuition',
+        categoryName: 'Tuition Fee',
+        title: 'Class VIII Quarterly Tuition',
+        frequency: 'quarterly',
+        instalmentNumber: 2,
+        instalmentLabel: 'Quarter 2',
+        currency: 'INR',
+        originalAmountPaise: 450000,
+        discountPaise: 50000, // INR 500 approved merit scholarship
+        lateFeePaise: 0,
+        lateFeeWaivedPaise: 0,
+        adjustmentDebitPaise: 0,
+        adjustmentCreditPaise: 0,
+        amountPaidPaise: 200000,
+        refundedPaise: 0,
+        balancePaise: computeInvoiceBalancePaise({
+          originalAmountPaise: 450000,
+          discountPaise: 50000,
+          lateFeePaise: 0,
+          lateFeeWaivedPaise: 0,
+          adjustmentDebitPaise: 0,
+          adjustmentCreditPaise: 0,
+          amountPaidPaise: 200000,
+          refundedPaise: 0,
+        }).balancePaise,
+        issueDateIso: '2026-07-01',
+        dueDateIso: '2026-07-15',
+        status: 'partially_paid',
+        lateFeePolicy: fs8aTuition.lateFeePolicy,
+        lateFeeAppliedCount: 0,
+        version: 2,
+        downloadPath: '/api/finance/invoices/inv-demo-8a-q2/download',
+        createdByUid: 'usr-seed-system',
+        createdByName: 'System Seed (Synthetic Demo)',
+        createdAtIso: '2026-07-01T08:00:00.000Z',
+        updatedAtIso: '2026-07-12T09:00:00.000Z',
+      };
+      pushSeedInvoiceAndPdf(invPartial, 'Issued Quarter 2 tuition fee invoice.');
+      store.feeConcessions.set(`${DEMO_SCHOOL.id}:conc-demo-8a-q2`, {
+        id: 'conc-demo-8a-q2',
+        schoolId: DEMO_SCHOOL.id,
+        studentId: aarav.id,
+        studentName: aarav.displayName,
+        admissionCode: aarav.admissionCode,
+        classDisplayName: 'Class VIII - Section A',
+        invoiceId: invPartial.id,
+        invoiceNumber: invPartial.invoiceNumber,
+        category: 'merit',
+        concessionType: 'fixed',
+        value: 50000,
+        computedAmountPaise: 50000,
+        reason: 'Synthetic demo merit scholarship waiver.',
+        status: 'approved',
+        requestedByUid: 'usr-seed-system',
+        requestedByName: 'System Seed (Synthetic Demo)',
+        approvedByUid: 'usr-seed-system',
+        approvedByName: 'School Administrator (Demo)',
+        createdAtIso: '2026-07-05T08:00:00.000Z',
+        reviewedAtIso: '2026-07-06T08:00:00.000Z',
+      });
+    }
+
+    if (ananya) {
+      const invOverdue: FeeInvoiceDTO = {
+        id: 'inv-demo-5b-q1',
+        schoolId: DEMO_SCHOOL.id,
+        invoiceNumber: 'VDA-INV-2026-0004',
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        studentId: ananya.id,
+        studentName: ananya.displayName,
+        admissionCode: ananya.admissionCode,
+        classId: ananya.classId,
+        classDisplayName: 'Class V - Section B',
+        sectionName: ananya.sectionName,
+        assignmentId: null,
+        feeStructureId: fs5bTuition.id,
+        categoryId: 'cat-tuition',
+        categoryName: 'Tuition Fee',
+        title: 'Class V Quarterly Tuition',
+        frequency: 'quarterly',
+        instalmentNumber: 1,
+        instalmentLabel: 'Quarter 1',
+        currency: 'INR',
+        originalAmountPaise: 350000,
+        discountPaise: 0,
+        lateFeePaise: 0,
+        lateFeeWaivedPaise: 0,
+        adjustmentDebitPaise: 0,
+        adjustmentCreditPaise: 0,
+        amountPaidPaise: 0,
+        refundedPaise: 0,
+        balancePaise: 350000,
+        issueDateIso: addDaysIso(-30),
+        dueDateIso: addDaysIso(-12),
+        status: 'overdue',
+        lateFeePolicy: fs5bTuition.lateFeePolicy,
+        lateFeeAppliedCount: 0,
+        version: 1,
+        downloadPath: '/api/finance/invoices/inv-demo-5b-q1/download',
+        createdByUid: 'usr-seed-system',
+        createdByName: 'System Seed (Synthetic Demo)',
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      };
+      pushSeedInvoiceAndPdf(invOverdue, 'Issued Class V Quarter 1 tuition invoice.');
+    }
+
+    store.financeCounters.set(`${DEMO_SCHOOL.id}:invoice`, 4);
+    store.financeCounters.set(`${DEMO_SCHOOL.id}:receipt`, 1);
   }
 
   // If server-side bootstrap password is configured via process.env, provision initial school_admin

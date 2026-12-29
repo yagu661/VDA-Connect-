@@ -7,6 +7,7 @@ import {
   ClipboardList,
   Clock,
   Download,
+  IndianRupee,
   MapPin,
   Paperclip,
   RefreshCw,
@@ -29,13 +30,14 @@ import type {
 } from '@packages/types';
 import { authApi, type LinkedChildSummary } from './authApi';
 import { ParentAcademicProgressPanel } from './ParentAcademicProgressPanel';
+import { ParentFeeCentrePanel } from './ParentFeeCentrePanel';
 
 interface ParentTimetableCalendarPanelProps {
   accessToken: string;
   childrenList: LinkedChildSummary[];
 }
 
-type ParentSectionTab = 'timetable' | 'calendar' | 'homework' | 'progress' | 'alerts';
+type ParentSectionTab = 'timetable' | 'calendar' | 'homework' | 'progress' | 'fees' | 'alerts';
 type TimetableMode = 'today' | 'weekly';
 
 const EVENT_META: Record<
@@ -309,6 +311,7 @@ export function ParentTimetableCalendarPanel({
             { id: 'calendar', label: 'Academic Calendar', icon: CalendarDays },
             { id: 'homework', label: 'Homework', icon: ClipboardList },
             { id: 'progress', label: 'Progress & Reports', icon: TrendingUp },
+            { id: 'fees', label: 'Fees & Receipts', icon: IndianRupee },
             {
               id: 'alerts',
               label: unreadCount > 0 ? `Alerts (${unreadCount})` : 'Alerts & Preferences',
@@ -854,6 +857,13 @@ export function ParentTimetableCalendarPanel({
         {/* ACADEMIC PROGRESS & REPORT CARDS TAB */}
         {sectionTab === 'progress' && selectedStudentId && (
           <ParentAcademicProgressPanel
+            accessToken={accessToken}
+            studentId={selectedStudentId}
+          />
+        )}
+
+        {sectionTab === 'fees' && selectedStudentId && (
+          <ParentFeeCentrePanel
             accessToken={accessToken}
             studentId={selectedStudentId}
           />

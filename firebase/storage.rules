@@ -75,5 +75,14 @@ service firebase.storage {
     match /schools/{schoolId}/report-cards/{reportCardId}/{fileName} {
       allow read, write: if false;
     }
+
+    // Phase 3D — Fee invoices and digital receipts are strictly private & server-mediated.
+    match /schools/{schoolId}/fee-receipts/{receiptId}/{fileName} {
+      allow read, write: if false;
+    }
+
+    match /schools/{schoolId}/fee-invoices/{invoiceId}/{fileName} {
+      allow read, write: if false;
+    }
   }
 }
