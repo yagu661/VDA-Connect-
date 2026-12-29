@@ -812,3 +812,142 @@ export const homeworkReminderRunSchema = z.object({
   daysAhead: z.coerce.number().int().min(0).max(7).default(1),
 });
 
+/** Phase 3C — Academic Progress, Assessments & Report Cards Validation Schemas */
+
+export const assessmentTermIdSchema = z.enum(['term_1', 'term_2', 'term_3', 'final']);
+
+export const assessmentStatusSchema = z.enum(['draft', 'submitted', 'reviewed', 'published']);
+
+export const markEntryStatusSchema = z.enum(['present', 'absent', 'exempt']);
+
+export const gradeBandSchema = z
+  .object({
+    minPercentage: z.coerce.number().min(0).max(100),
+    maxPercentage: z.coerce.number().min(0).max(100),
+    grade: z.string().trim().min(1).max(8),
+    label: z.string().trim().min(1).max(40),
+    pass: z.boolean(),
+  })
+  .refine((b) => b.maxPercentage >= b.minPercentage, {
+    message: 'Grade band maximum percentage must be >= minimum percentage.',
+  });
+
+export const gradingConfigUpsertSchema = z.object({
+  academicYearId: z.string().trim().min(2).max(80),
+  passPercentage: z.coerce.number().min(1).max(100),
+  bands: z.array(gradeBandSchema).min(2, 'Define at least 2 grade bands.').max(12),
+});
+
+export const assessmentCreateSchema = z
+  .object({
+    academicYearId: z.string().trim().min(2, 'Select an academic year.').max(80),
+    termId: assessmentTermIdSchema,
+    classId: z.string().trim().min(2, 'Select a class.').max(80),
+    subjectId: z.string().trim().min(2, 'Select a subject.').max(80),
+    title: z.string().trim().min(3, 'Assessment title must be at least 3 characters.').max(140),
+    assessmentDateIso: isoCalendarDateSchema,
+    maxMarks: z.coerce.number().finite().min(1, 'Maximum marks must be at least 1.').max(1000),
+    passingMarks: z.coerce.number().finite().min(0, 'Passing marks cannot be negative.').max(1000),
+  })
+  .refine((d) => d.passingMarks <= d.maxMarks, {
+    message: 'Passing marks cannot exceed maximum marks.',
+    path: ['passingMarks'],
+  });
+
+export const assessmentUpdateSchema = z
+  .object({
+    termId: assessmentTermIdSchema.optional(),
+    title: z.string().trim().min(3).max(140).optional(),
+    assessmentDateIso: isoCalendarDateSchema.optional(),
+    maxMarks: z.coerce.number().finite().min(1).max(1000).optional(),
+    passingMarks: z.coerce.number().finite().min(0).max(1000).optional(),
+  })
+  .refine((d) => Object.keys(d).length > 0, {
+    message: 'Provide at least one assessment field to update.',
+  });
+
+export const marksEntryItemSchema = z
+  .object({
+    studentId: z.string().trim().min(2).max(100),
+    status: markEntryStatusSchema,
+    marksObtained: z.coerce.number().finite().min(0).max(1000).nullable(),
+    remarks: z.string().trim().max(300).optional(),
+  })
+  .refine(
+    (entry) =>
+      entry.status === 'present'
+        ? entry.marksObtained !== null && Number.isFinite(entry.marksObtained)
+        : entry.marksObtained === null,
+    {
+      message: 'Present entries require numeric marks; absent/exempt entries must have null marks.',
+    }
+  );
+
+export const marksEntryBulkSchema = z
+  .object({
+    entries: z.array(marksEntryItemSchema).min(1, 'Provide at least one mark entry.').max(200),
+  })
+  .refine((d) => new Set(d.entries.map((e) => e.studentId)).size === d.entries.length, {
+    message: 'Duplicate student entries are not permitted in one marks submission.',
+  });
+
+export const assessmentReviewSchema = z
+  .object({
+    decision: z.enum(['approve', 'reject']),
+    note: z.string().trim().max(400).optional(),
+  })
+  .refine((d) => d.decision !== 'reject' || Boolean(d.note && d.note.trim().length >= 5), {
+    message: 'Provide a clear reason (at least 5 characters) when returning an assessment.',
+    path: ['note'],
+  });
+
+export const assessmentCorrectionRequestCreateSchema = z
+  .object({
+    studentId: z.string().trim().min(2).max(100),
+    requestedStatus: markEntryStatusSchema,
+    requestedMarks: z.coerce.number().finite().min(0).max(1000).nullable(),
+    requestedRemarks: z.string().trim().max(300).optional(),
+    reason: z
+      .string()
+      .trim()
+      .min(5, 'Explain why this published result requires correction (at least 5 characters).')
+      .max(400),
+  })
+  .refine(
+    (d) =>
+      d.requestedStatus === 'present'
+        ? d.requestedMarks !== null && Number.isFinite(d.requestedMarks)
+        : d.requestedMarks === null,
+    {
+      message: 'Present correction requires numeric marks; absent/exempt must have null marks.',
+    }
+  );
+
+export const assessmentCorrectionReviewSchema = z
+  .object({
+    decision: z.enum(['approve', 'reject']),
+    note: z.string().trim().max(400).optional(),
+    notifyParents: z.boolean().default(true),
+  })
+  .refine((d) => d.decision !== 'reject' || Boolean(d.note && d.note.trim().length >= 5), {
+    message: 'Provide a clear reason (at least 5 characters) when rejecting a correction.',
+    path: ['note'],
+  });
+
+export const reportCardGenerateSchema = z.object({
+  academicYearId: z.string().trim().min(2).max(80),
+  termId: assessmentTermIdSchema,
+  classId: z.string().trim().min(2).max(80),
+  studentIds: z.array(z.string().trim().min(2).max(100)).max(200).optional(),
+  teacherRemarks: z.string().trim().max(500).optional(),
+  adminRemarks: z.string().trim().max(500).optional(),
+  publishImmediately: z.boolean().default(false),
+  notifyParents: z.boolean().default(true),
+});
+
+export const reportCardPublishSchema = z.object({
+  notifyParents: z.boolean().default(true),
+  adminRemarks: z.string().trim().max(500).optional(),
+});
+
+

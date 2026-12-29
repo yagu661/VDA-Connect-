@@ -1,12 +1,19 @@
 import { DEMO_SCHOOL, DEMO_STUDENTS } from '../packages/synthetic-data';
 import {
+  aggregateEvaluatedResults,
+  createDefaultGradingConfig,
+  evaluateSingleAssessmentResult,
   maskIndianMobile,
   normalizeIndianMobile,
   toIndianE164,
 } from '../packages/business-logic';
 import type {
+  AssessmentDTO,
+  AssessmentHistoryEntryDTO,
+  AssessmentMarkEntryDTO,
   AuditLogEntry,
   CalendarEventDTO,
+  GradingConfigDTO,
   HomeworkDTO,
   HomeworkHistoryEntryDTO,
   ImportJobStatus,
@@ -15,12 +22,15 @@ import type {
   ParentChildLink,
   ParentHomeworkTrackingDTO,
   PersistedNotificationDTO,
+  ReportCardDTO,
+  ResultCorrectionRequestDTO,
   ScheduleConfigDTO,
   StudentCredentialMeta,
   TimetableDTO,
   TimetableHistoryEntryDTO,
   UserRole,
 } from '../packages/types';
+import { generateReportCardPdf } from './reportCardPdf';
 import {
   computeMobileBlindIndex,
   generateRandomId,
@@ -330,6 +340,14 @@ export interface AuthDataStore {
   homeworkHistory: HomeworkHistoryEntryDTO[];
   homeworkTracking: Map<string, ParentHomeworkTrackingDTO>;
   homeworkAttachmentBlobs: Map<string, Buffer>;
+  // Phase 3C — Academic Progress, Assessments, Corrections, Grading Config & Report Cards
+  gradingConfigs: Map<string, GradingConfigDTO>;
+  assessments: Map<string, AssessmentDTO>;
+  assessmentMarks: Map<string, AssessmentMarkEntryDTO>;
+  assessmentHistory: AssessmentHistoryEntryDTO[];
+  resultCorrections: Map<string, ResultCorrectionRequestDTO>;
+  reportCards: Map<string, ReportCardDTO>;
+  reportCardBlobs: Map<string, Buffer>;
 }
 
 /**
@@ -378,6 +396,13 @@ export function createSeededAuthStore(options?: { seedSyntheticDemo?: boolean })
     homeworkHistory: [],
     homeworkTracking: new Map(),
     homeworkAttachmentBlobs: new Map(),
+    gradingConfigs: new Map(),
+    assessments: new Map(),
+    assessmentMarks: new Map(),
+    assessmentHistory: [],
+    resultCorrections: new Map(),
+    reportCards: new Map(),
+    reportCardBlobs: new Map(),
   };
 
   if (seedDemo) {
@@ -810,6 +835,311 @@ export function createSeededAuthStore(options?: { seedSyntheticDemo?: boolean })
         actorName: hw.teacherName,
         actorRole: 'teacher',
         createdAtIso: nowIso,
+      });
+    }
+
+    // Phase 3C — Seed default grading config, synthetic published assessments, marks & 1 sample report card PDF
+    const gradingCfg = createDefaultGradingConfig(DEMO_SCHOOL.id, defaultYearId, nowIso);
+    store.gradingConfigs.set(`${DEMO_SCHOOL.id}:${defaultYearId}`, gradingCfg);
+
+    const aarav = DEMO_STUDENTS.find((s) => s.classId === 'cls-8a');
+    const ananya = DEMO_STUDENTS.find((s) => s.classId === 'cls-5b');
+
+    const demoAssessments: AssessmentDTO[] = [
+      {
+        id: 'asmt-demo-8a-math-t1',
+        schoolId: DEMO_SCHOOL.id,
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        termId: 'term_1',
+        termLabel: 'Term 1',
+        classId: 'cls-8a',
+        classDisplayName: 'Class VIII - Section A',
+        gradeName: 'Class VIII',
+        sectionName: 'Section A',
+        subjectId: 'sub-math',
+        subjectName: 'Mathematics',
+        teacherUid: 'usr-demo-tch-math',
+        teacherName: 'Rituparna Ghosh',
+        title: 'Term 1 Unit Assessment — Algebra (Demo)',
+        assessmentDateIso: '2026-07-18',
+        maxMarks: 50,
+        passingMarks: 17,
+        status: 'published',
+        version: 1,
+        totalStudentsCount: 1,
+        enteredCount: 1,
+        absentCount: 0,
+        exemptCount: 0,
+        missingCount: 0,
+        publishedAtIso: nowIso,
+        publishedByName: 'System Seed (Synthetic Demo)',
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      },
+      {
+        id: 'asmt-demo-8a-sci-t1',
+        schoolId: DEMO_SCHOOL.id,
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        termId: 'term_1',
+        termLabel: 'Term 1',
+        classId: 'cls-8a',
+        classDisplayName: 'Class VIII - Section A',
+        gradeName: 'Class VIII',
+        sectionName: 'Section A',
+        subjectId: 'sub-sci',
+        subjectName: 'Physical Science',
+        teacherUid: 'usr-demo-tch-sci',
+        teacherName: 'Nandini Bose',
+        title: 'Term 1 Theory — Force & Motion (Demo)',
+        assessmentDateIso: '2026-07-22',
+        maxMarks: 50,
+        passingMarks: 17,
+        status: 'published',
+        version: 1,
+        totalStudentsCount: 1,
+        enteredCount: 1,
+        absentCount: 0,
+        exemptCount: 0,
+        missingCount: 0,
+        publishedAtIso: nowIso,
+        publishedByName: 'System Seed (Synthetic Demo)',
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      },
+      {
+        id: 'asmt-demo-8a-math-t2',
+        schoolId: DEMO_SCHOOL.id,
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        termId: 'term_2',
+        termLabel: 'Term 2',
+        classId: 'cls-8a',
+        classDisplayName: 'Class VIII - Section A',
+        gradeName: 'Class VIII',
+        sectionName: 'Section A',
+        subjectId: 'sub-math',
+        subjectName: 'Mathematics',
+        teacherUid: 'usr-demo-tch-math',
+        teacherName: 'Rituparna Ghosh',
+        title: 'Term 2 Mid-Term Examination (Demo)',
+        assessmentDateIso: '2026-10-12',
+        maxMarks: 100,
+        passingMarks: 33,
+        status: 'published',
+        version: 1,
+        totalStudentsCount: 1,
+        enteredCount: 1,
+        absentCount: 0,
+        exemptCount: 0,
+        missingCount: 0,
+        publishedAtIso: nowIso,
+        publishedByName: 'System Seed (Synthetic Demo)',
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      },
+      {
+        id: 'asmt-demo-8a-sci-t2',
+        schoolId: DEMO_SCHOOL.id,
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        termId: 'term_2',
+        termLabel: 'Term 2',
+        classId: 'cls-8a',
+        classDisplayName: 'Class VIII - Section A',
+        gradeName: 'Class VIII',
+        sectionName: 'Section A',
+        subjectId: 'sub-sci',
+        subjectName: 'Physical Science',
+        teacherUid: 'usr-demo-tch-sci',
+        teacherName: 'Nandini Bose',
+        title: 'Term 2 Lab & Written Assessment (Demo)',
+        assessmentDateIso: '2026-10-16',
+        maxMarks: 80,
+        passingMarks: 27,
+        status: 'published',
+        version: 1,
+        totalStudentsCount: 1,
+        enteredCount: 1,
+        absentCount: 0,
+        exemptCount: 0,
+        missingCount: 0,
+        publishedAtIso: nowIso,
+        publishedByName: 'System Seed (Synthetic Demo)',
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      },
+      {
+        id: 'asmt-demo-5b-evs-t1',
+        schoolId: DEMO_SCHOOL.id,
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        termId: 'term_1',
+        termLabel: 'Term 1',
+        classId: 'cls-5b',
+        classDisplayName: 'Class V - Section B',
+        gradeName: 'Class V',
+        sectionName: 'Section B',
+        subjectId: 'sub-evs',
+        subjectName: 'Environmental Studies',
+        teacherUid: 'usr-demo-tch-evs',
+        teacherName: 'Moumita Pal',
+        title: 'Term 1 Project & Quiz — Ecosystems (Demo)',
+        assessmentDateIso: '2026-07-20',
+        maxMarks: 50,
+        passingMarks: 17,
+        status: 'published',
+        version: 1,
+        totalStudentsCount: 1,
+        enteredCount: 1,
+        absentCount: 0,
+        exemptCount: 0,
+        missingCount: 0,
+        publishedAtIso: nowIso,
+        publishedByName: 'System Seed (Synthetic Demo)',
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      },
+    ];
+
+    for (const a of demoAssessments) {
+      store.assessments.set(`${DEMO_SCHOOL.id}:${a.id}`, a);
+      store.assessmentHistory.push({
+        id: `ah-seed-${a.id}`,
+        schoolId: DEMO_SCHOOL.id,
+        assessmentId: a.id,
+        classId: a.classId,
+        version: 1,
+        action: 'published',
+        summary: `Seeded synthetic published assessment "${a.title}".`,
+        snapshotStatus: 'published',
+        actorUid: a.teacherUid,
+        actorName: a.teacherName,
+        actorRole: 'teacher',
+        createdAtIso: nowIso,
+      });
+    }
+
+    if (aarav) {
+      const aaravMarks: Array<{ id: string; score: number; remark: string }> = [
+        { id: 'asmt-demo-8a-math-t1', score: 42, remark: 'Strong algebraic reasoning.' },
+        { id: 'asmt-demo-8a-sci-t1', score: 44, remark: 'Clear diagrams and definitions.' },
+        { id: 'asmt-demo-8a-math-t2', score: 89, remark: 'Consistent improvement across sections.' },
+        { id: 'asmt-demo-8a-sci-t2', score: 69, remark: 'Good lab observation accuracy.' },
+      ];
+      for (const m of aaravMarks) {
+        const asmt = store.assessments.get(`${DEMO_SCHOOL.id}:${m.id}`)!;
+        store.assessmentMarks.set(`${DEMO_SCHOOL.id}:${m.id}:${aarav.id}`, {
+          assessmentId: m.id,
+          schoolId: DEMO_SCHOOL.id,
+          classId: aarav.classId,
+          studentId: aarav.id,
+          studentName: aarav.displayName,
+          admissionCode: aarav.admissionCode,
+          rollNumber: aarav.rollNumber,
+          status: 'present',
+          marksObtained: m.score,
+          remarks: m.remark,
+          updatedAtIso: nowIso,
+          updatedByUid: asmt.teacherUid,
+          updatedByName: asmt.teacherName,
+        });
+      }
+
+      // Seed 1 published Term 1 report card PDF for Aarav (Demo)
+      const t1Subjects = ['asmt-demo-8a-math-t1', 'asmt-demo-8a-sci-t1'].map((aid) => {
+        const a = store.assessments.get(`${DEMO_SCHOOL.id}:${aid}`)!;
+        const entry = store.assessmentMarks.get(`${DEMO_SCHOOL.id}:${aid}:${aarav.id}`)!;
+        const evaluated = evaluateSingleAssessmentResult(entry, a, gradingCfg);
+        return {
+          subjectId: a.subjectId,
+          subjectName: a.subjectName,
+          marksObtained: evaluated.marksObtained,
+          maxMarks: a.maxMarks,
+          passingMarks: a.passingMarks,
+          percentage: evaluated.percentage,
+          grade: evaluated.grade,
+          status: evaluated.resultStatus,
+          assessmentCount: 1,
+          missingCount: 0,
+          remarks: entry.remarks,
+        };
+      });
+      const t1Agg = aggregateEvaluatedResults(
+        t1Subjects.map((s) => ({
+          maxMarks: s.maxMarks,
+          entryStatus: 'present' as const,
+          marksObtained: s.marksObtained,
+          resultStatus: s.status,
+        })),
+        gradingCfg
+      );
+      const rcBase = {
+        id: 'rc-demo-8a-t1-aarav',
+        schoolId: DEMO_SCHOOL.id,
+        academicYearId: defaultYearId,
+        academicYearLabel: '2026-27',
+        termId: 'term_1' as const,
+        termLabel: 'Term 1',
+        classId: aarav.classId,
+        classDisplayName: 'Class VIII - Section A',
+        studentId: aarav.id,
+        studentName: aarav.displayName,
+        admissionCode: aarav.admissionCode,
+        rollNumber: aarav.rollNumber,
+        version: 1,
+        status: 'published' as const,
+        subjects: t1Subjects,
+        totalMarksObtained: t1Agg.totalMarksObtained,
+        totalMaxMarks: t1Agg.totalMaxMarks,
+        overallPercentage: t1Agg.percentage,
+        overallGrade: t1Agg.grade,
+        resultStatus: t1Agg.resultStatus,
+        isComplete: t1Agg.isComplete,
+        absentCount: t1Agg.absentCount,
+        exemptCount: t1Agg.exemptCount,
+        missingAssessmentsCount: t1Agg.missingCount,
+        teacherRemarks: 'Attentive in class with steady analytical progress.',
+        adminRemarks: 'Term 1 official synthetic demo report card.',
+        generatedAtIso: nowIso,
+        generatedByUid: 'usr-seed-system',
+        generatedByName: 'System Seed (Synthetic Demo)',
+        publishedAtIso: nowIso,
+        publishedByUid: 'usr-seed-system',
+        publishedByName: 'System Seed (Synthetic Demo)',
+      };
+      const pdfBytes = generateReportCardPdf(rcBase, {
+        name: DEMO_SCHOOL.name,
+        motto: DEMO_SCHOOL.motto,
+        location: DEMO_SCHOOL.location,
+      });
+      const rc: ReportCardDTO = {
+        ...rcBase,
+        pdfSha256: 'seed-sha256-verified',
+        pdfSizeBytes: pdfBytes.byteLength,
+        downloadPath: `/api/report-cards/${rcBase.id}/download`,
+      };
+      store.reportCards.set(`${DEMO_SCHOOL.id}:${rc.id}`, rc);
+      store.reportCardBlobs.set(`${DEMO_SCHOOL.id}:${rc.id}`, pdfBytes);
+    }
+
+    if (ananya) {
+      const asmt = store.assessments.get(`${DEMO_SCHOOL.id}:asmt-demo-5b-evs-t1`)!;
+      store.assessmentMarks.set(`${DEMO_SCHOOL.id}:asmt-demo-5b-evs-t1:${ananya.id}`, {
+        assessmentId: asmt.id,
+        schoolId: DEMO_SCHOOL.id,
+        classId: ananya.classId,
+        studentId: ananya.id,
+        studentName: ananya.displayName,
+        admissionCode: ananya.admissionCode,
+        rollNumber: ananya.rollNumber,
+        status: 'present',
+        marksObtained: 46,
+        remarks: 'Creative project presentation.',
+        updatedAtIso: nowIso,
+        updatedByUid: asmt.teacherUid,
+        updatedByName: asmt.teacherName,
       });
     }
   }

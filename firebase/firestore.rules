@@ -235,6 +235,49 @@ service cloud.firestore {
         }
       }
 
+      // Phase 3C — Academic Progress, Assessments, Corrections & Report Cards.
+      // All mutations execute strictly via authenticated, server-validated Admin SDK routes.
+      match /gradingConfigs/{yearId} {
+        allow read: if belongsToSchool(schoolId);
+        allow write: if false;
+      }
+
+      match /assessments/{assessmentId} {
+        allow read: if isAdmin(schoolId) || isTeacherAssignedToClass(schoolId, resource.data.classId);
+        allow write: if false;
+      }
+
+      match /assessmentMarks/{markId} {
+        allow read: if isAdmin(schoolId) || isTeacherAssignedToClass(schoolId, resource.data.classId);
+        allow write: if false;
+      }
+
+      match /assessmentHistory/{eventId} {
+        allow read: if isAdmin(schoolId);
+        allow write: if false;
+      }
+
+      match /resultCorrections/{requestId} {
+        allow read: if isAdmin(schoolId)
+          || (belongsToSchool(schoolId) && resource.data.requestedByUid == request.auth.uid);
+        allow write: if false;
+      }
+
+      match /reportCards/{reportCardId} {
+        allow read: if isAdmin(schoolId)
+          || (resource.data.status == 'published'
+              && isApprovedParentOf(schoolId, resource.data.studentId));
+        allow write: if false;
+      }
+
+      match /reportCardBlobs/{reportCardId} {
+        allow read, write: if false;
+
+        match /chunks/{chunkIndex} {
+          allow read, write: if false;
+        }
+      }
+
       // Exam schedules (countdown notifications require isAdminVerified == true)
       match /exams/{examId} {
         allow read: if belongsToSchool(schoolId);

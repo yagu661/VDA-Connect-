@@ -1,13 +1,21 @@
 import type {
   AcademicYearDTO,
   AcademicYearStatus,
+  AssessmentDTO,
+  AssessmentHistoryEntryDTO,
+  AssessmentMarkEntryDTO,
+  AssessmentStatus,
+  AssessmentTermId,
   AuditLogEntry,
   AuthSessionUser,
   CalendarEventDTO,
   CalendarEventStatus,
   CalendarEventType,
   ClassSectionDTO,
+  CorrectionRequestStatus,
   DayOfWeek,
+  GradeBandDTO,
+  GradingConfigDTO,
   HomeworkAttachmentDTO,
   HomeworkDTO,
   HomeworkFeedItemDTO,
@@ -27,10 +35,14 @@ import type {
   ParentRegistrationInitResponse,
   PeriodSlotDTO,
   PersistedNotificationDTO,
+  ReportCardDTO,
+  ReportCardStatus,
+  ResultCorrectionRequestDTO,
   ScheduleConfigDTO,
   SchoolProfileDTO,
   StaffAccountStatus,
   StaffAccountSummary,
+  StudentAcademicProgressDTO,
   StudentEnrollmentStatus,
   StudentHistoryEventDTO,
   StudentImportCommitResult,
@@ -40,6 +52,7 @@ import type {
   StudentSelfProfileDTO,
   StudentSummaryDTO,
   SubjectDTO,
+  MarkEntryStatus,
   TeacherAssignmentDTO,
   TeacherClassDetailDTO,
   TeacherClassStudentRowDTO,
@@ -1192,5 +1205,324 @@ export const authApi = {
     apiRequest<{ tracking: ParentHomeworkTrackingDTO }>(
       `/api/parent/homework/${encodeURIComponent(homeworkId)}/tracking`,
       { method: 'PUT', token, body }
+    ),
+
+  // ===========================================================================
+  // Phase 3C: Academic Progress, Assessments, Corrections & Report Cards
+  // ===========================================================================
+
+  getGradingConfig: (token: string, params: { schoolId?: string; academicYearId?: string } = {}) =>
+    apiRequest<{ gradingConfig: GradingConfigDTO }>(
+      `/api/admin/grading-config${buildQuery(params)}`,
+      { token }
+    ),
+
+  upsertGradingConfig: (
+    token: string,
+    schoolId: string,
+    body: { academicYearId: string; passPercentage: number; bands: GradeBandDTO[] }
+  ) =>
+    apiRequest<{ gradingConfig: GradingConfigDTO }>(
+      `/api/admin/grading-config${buildQuery({ schoolId })}`,
+      { method: 'PUT', token, body }
+    ),
+
+  // Teacher assessments & marks entry
+  listTeacherAssessments: (
+    token: string,
+    params: {
+      classId?: string;
+      termId?: AssessmentTermId;
+      status?: AssessmentStatus;
+      limit?: number;
+    } = {}
+  ) =>
+    apiRequest<{ assessments: AssessmentDTO[] }>(
+      `/api/teacher/assessments${buildQuery(params)}`,
+      { token }
+    ),
+
+  createAssessment: (
+    token: string,
+    body: {
+      academicYearId: string;
+      termId: AssessmentTermId;
+      classId: string;
+      subjectId: string;
+      title: string;
+      assessmentDateIso: string;
+      maxMarks: number;
+      passingMarks: number;
+    }
+  ) =>
+    apiRequest<{ assessment: AssessmentDTO }>('/api/teacher/assessments', {
+      method: 'POST',
+      token,
+      body,
+    }),
+
+  getTeacherAssessmentDetail: (token: string, assessmentId: string) =>
+    apiRequest<{
+      assessment: AssessmentDTO;
+      students: Array<{
+        studentId: string;
+        displayName: string;
+        admissionCode: string;
+        rollNumber: number;
+        entry: AssessmentMarkEntryDTO | null;
+      }>;
+    }>(`/api/teacher/assessments/${encodeURIComponent(assessmentId)}`, { token }),
+
+  updateAssessment: (
+    token: string,
+    assessmentId: string,
+    body: {
+      termId?: AssessmentTermId;
+      title?: string;
+      assessmentDateIso?: string;
+      maxMarks?: number;
+      passingMarks?: number;
+    }
+  ) =>
+    apiRequest<{ assessment: AssessmentDTO }>(
+      `/api/teacher/assessments/${encodeURIComponent(assessmentId)}`,
+      { method: 'PATCH', token, body }
+    ),
+
+  saveAssessmentMarks: (
+    token: string,
+    assessmentId: string,
+    body: {
+      entries: Array<{
+        studentId: string;
+        status: MarkEntryStatus;
+        marksObtained: number | null;
+        remarks?: string;
+      }>;
+    }
+  ) =>
+    apiRequest<{ assessment: AssessmentDTO }>(
+      `/api/teacher/assessments/${encodeURIComponent(assessmentId)}/marks`,
+      { method: 'PUT', token, body }
+    ),
+
+  submitAssessment: (token: string, assessmentId: string) =>
+    apiRequest<{ assessment: AssessmentDTO }>(
+      `/api/teacher/assessments/${encodeURIComponent(assessmentId)}/submit`,
+      { method: 'POST', token }
+    ),
+
+  listTeacherAssessmentHistory: (token: string, assessmentId: string) =>
+    apiRequest<{ history: AssessmentHistoryEntryDTO[] }>(
+      `/api/teacher/assessments/${encodeURIComponent(assessmentId)}/history`,
+      { token }
+    ),
+
+  createCorrectionRequest: (
+    token: string,
+    assessmentId: string,
+    body: {
+      studentId: string;
+      requestedStatus: MarkEntryStatus;
+      requestedMarks: number | null;
+      requestedRemarks?: string;
+      reason: string;
+    }
+  ) =>
+    apiRequest<{ correction: ResultCorrectionRequestDTO }>(
+      `/api/teacher/assessments/${encodeURIComponent(assessmentId)}/correction-requests`,
+      { method: 'POST', token, body }
+    ),
+
+  listTeacherCorrectionRequests: (token: string, status?: CorrectionRequestStatus) =>
+    apiRequest<{ corrections: ResultCorrectionRequestDTO[] }>(
+      `/api/teacher/correction-requests${buildQuery({ status })}`,
+      { token }
+    ),
+
+  // Admin oversight, review, publication & correction approvals
+  listAdminAssessments: (
+    token: string,
+    params: {
+      schoolId?: string;
+      academicYearId?: string;
+      termId?: AssessmentTermId;
+      classId?: string;
+      subjectId?: string;
+      status?: AssessmentStatus;
+    } = {}
+  ) =>
+    apiRequest<{ assessments: AssessmentDTO[] }>(
+      `/api/admin/assessments${buildQuery(params)}`,
+      { token }
+    ),
+
+  getAdminAssessmentDetail: (token: string, assessmentId: string, schoolId?: string) =>
+    apiRequest<{
+      assessment: AssessmentDTO;
+      students: Array<{
+        studentId: string;
+        displayName: string;
+        admissionCode: string;
+        rollNumber: number;
+        entry: AssessmentMarkEntryDTO | null;
+      }>;
+    }>(
+      `/api/admin/assessments/${encodeURIComponent(assessmentId)}${buildQuery({ schoolId })}`,
+      { token }
+    ),
+
+  reviewAssessment: (
+    token: string,
+    assessmentId: string,
+    schoolId: string,
+    body: { decision: 'approve' | 'reject'; note?: string }
+  ) =>
+    apiRequest<{ assessment: AssessmentDTO }>(
+      `/api/admin/assessments/${encodeURIComponent(assessmentId)}/review${buildQuery({ schoolId })}`,
+      { method: 'POST', token, body }
+    ),
+
+  publishAssessment: (
+    token: string,
+    assessmentId: string,
+    schoolId: string,
+    body: { notifyParents?: boolean } = {}
+  ) =>
+    apiRequest<{
+      assessment: AssessmentDTO;
+      notifications: { createdCount: number; skippedDuplicates: number; skippedByPreference: number };
+    }>(
+      `/api/admin/assessments/${encodeURIComponent(assessmentId)}/publish${buildQuery({ schoolId })}`,
+      { method: 'POST', token, body }
+    ),
+
+  listAdminAssessmentHistory: (token: string, assessmentId: string, schoolId?: string) =>
+    apiRequest<{ history: AssessmentHistoryEntryDTO[] }>(
+      `/api/admin/assessments/${encodeURIComponent(assessmentId)}/history${buildQuery({ schoolId })}`,
+      { token }
+    ),
+
+  listAdminCorrectionRequests: (
+    token: string,
+    params: { schoolId?: string; status?: CorrectionRequestStatus } = {}
+  ) =>
+    apiRequest<{ corrections: ResultCorrectionRequestDTO[] }>(
+      `/api/admin/correction-requests${buildQuery(params)}`,
+      { token }
+    ),
+
+  reviewCorrectionRequest: (
+    token: string,
+    requestId: string,
+    schoolId: string,
+    body: { decision: 'approve' | 'reject'; note?: string; notifyParents?: boolean }
+  ) =>
+    apiRequest<{ correction: ResultCorrectionRequestDTO }>(
+      `/api/admin/correction-requests/${encodeURIComponent(requestId)}/review${buildQuery({ schoolId })}`,
+      { method: 'POST', token, body }
+    ),
+
+  // Report cards (generation, publishing & Bearer-authenticated PDF download)
+  listAdminReportCards: (
+    token: string,
+    params: {
+      schoolId?: string;
+      classId?: string;
+      termId?: AssessmentTermId;
+      status?: ReportCardStatus;
+    } = {}
+  ) =>
+    apiRequest<{ reportCards: ReportCardDTO[] }>(
+      `/api/admin/report-cards${buildQuery(params)}`,
+      { token }
+    ),
+
+  generateReportCards: (
+    token: string,
+    schoolId: string,
+    body: {
+      academicYearId: string;
+      termId: AssessmentTermId;
+      classId: string;
+      studentIds?: string[];
+      teacherRemarks?: string;
+      adminRemarks?: string;
+      publishImmediately?: boolean;
+      notifyParents?: boolean;
+    }
+  ) =>
+    apiRequest<{ generated: ReportCardDTO[]; notificationsCreated: number }>(
+      `/api/admin/report-cards/generate${buildQuery({ schoolId })}`,
+      { method: 'POST', token, body }
+    ),
+
+  publishReportCard: (
+    token: string,
+    reportCardId: string,
+    schoolId: string,
+    body: { notifyParents?: boolean; adminRemarks?: string } = {}
+  ) =>
+    apiRequest<{
+      reportCard: ReportCardDTO;
+      notifications: { createdCount: number; skippedDuplicates: number; skippedByPreference: number };
+    }>(
+      `/api/admin/report-cards/${encodeURIComponent(reportCardId)}/publish${buildQuery({ schoolId })}`,
+      { method: 'POST', token, body }
+    ),
+
+  /** Fetches report card PDF via Authorization Bearer header (never query string token). */
+  downloadReportCardPdf: async (
+    token: string,
+    reportCard: Pick<ReportCardDTO, 'downloadPath' | 'studentName' | 'termLabel' | 'version'>
+  ): Promise<void> => {
+    const res = await fetch(reportCard.downloadPath, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Requested-With': 'VDA-Connect',
+      },
+      credentials: 'same-origin',
+    });
+    if (!res.ok) {
+      let message = 'Unable to download report card PDF right now.';
+      let code = 'DOWNLOAD_FAILED';
+      try {
+        const errObj = (await res.json()) as Record<string, unknown>;
+        if (typeof errObj.error === 'string') message = errObj.error;
+        if (typeof errObj.code === 'string') code = errObj.code;
+      } catch {
+        // non-JSON error body
+      }
+      throw new ApiClientError(res.status, code, message);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const safeName = `${reportCard.studentName}-${reportCard.termLabel}-v${reportCard.version}.pdf`
+      .replace(/[^a-zA-Z0-9._-]+/g, '-');
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = safeName;
+      a.rel = 'noopener';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  },
+
+  // Parent academic progress & published report cards
+  getParentChildProgress: (token: string, studentId: string) =>
+    apiRequest<{ progress: StudentAcademicProgressDTO }>(
+      `/api/parent/children/${encodeURIComponent(studentId)}/progress`,
+      { token }
+    ),
+
+  listParentReportCards: (token: string, studentId?: string) =>
+    apiRequest<{ reportCards: ReportCardDTO[] }>(
+      `/api/parent/report-cards${buildQuery({ studentId })}`,
+      { token }
     ),
 };

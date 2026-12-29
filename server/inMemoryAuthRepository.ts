@@ -1,15 +1,25 @@
 import crypto from 'crypto';
 import type {
+  AssessmentDTO,
+  AssessmentHistoryEntryDTO,
+  AssessmentMarkEntryDTO,
+  AssessmentStatus,
+  AssessmentTermId,
   AuditLogEntry,
   CalendarEventDTO,
   CalendarEventStatus,
   CalendarEventType,
+  CorrectionRequestStatus,
+  GradingConfigDTO,
   HomeworkDTO,
   HomeworkHistoryEntryDTO,
   HomeworkStatus,
   NotificationPreferences,
   ParentHomeworkTrackingDTO,
   PersistedNotificationDTO,
+  ReportCardDTO,
+  ReportCardStatus,
+  ResultCorrectionRequestDTO,
   ScheduleConfigDTO,
   StudentCredentialMeta,
   TimetableDTO,
@@ -3143,5 +3153,269 @@ export class InMemoryAuthRepository implements AuthRepository {
   ): Promise<ParentHomeworkTrackingDTO | null> {
     const found = this.store.homeworkTracking.get(`${schoolId}:${studentId}:${homeworkId}`);
     return found ? structuredClone(found) : null;
+  }
+
+  // --- Phase 3C: Grading Config, Assessments, Marks, History, Corrections & Report Cards ---
+
+  async getGradingConfig(
+    schoolId: string,
+    academicYearId: string
+  ): Promise<GradingConfigDTO | null> {
+    const found = this.store.gradingConfigs.get(`${schoolId}:${academicYearId}`);
+    return found ? structuredClone(found) : null;
+  }
+
+  async saveGradingConfigAtomic(
+    config: GradingConfigDTO,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<GradingConfigDTO>> {
+    this.store.gradingConfigs.set(
+      `${config.schoolId}:${config.academicYearId}`,
+      structuredClone(config)
+    );
+    await this.appendAuditLog(audit);
+    return { ok: true, value: structuredClone(config) };
+  }
+
+  async listAssessments(params: {
+    schoolId: string;
+    academicYearId?: string;
+    termId?: AssessmentTermId;
+    classId?: string;
+    classIds?: string[];
+    subjectId?: string;
+    teacherUid?: string;
+    status?: AssessmentStatus;
+    limit?: number;
+  }): Promise<AssessmentDTO[]> {
+    const safeLimit = Math.min(Math.max(1, params.limit ?? 100), 200);
+    const classSet = params.classIds ? new Set(params.classIds) : null;
+    const rows: AssessmentDTO[] = [];
+    for (const a of this.store.assessments.values()) {
+      if (a.schoolId !== params.schoolId) continue;
+      if (params.academicYearId && a.academicYearId !== params.academicYearId) continue;
+      if (params.termId && a.termId !== params.termId) continue;
+      if (params.classId && a.classId !== params.classId) continue;
+      if (classSet && !classSet.has(a.classId)) continue;
+      if (params.subjectId && a.subjectId !== params.subjectId) continue;
+      if (params.teacherUid && a.teacherUid !== params.teacherUid) continue;
+      if (params.status && a.status !== params.status) continue;
+      rows.push(structuredClone(a));
+    }
+    return rows
+      .sort((a, b) => b.assessmentDateIso.localeCompare(a.assessmentDateIso) || b.updatedAtIso.localeCompare(a.updatedAtIso))
+      .slice(0, safeLimit);
+  }
+
+  async getAssessment(schoolId: string, assessmentId: string): Promise<AssessmentDTO | null> {
+    const found = this.store.assessments.get(`${schoolId}:${assessmentId}`);
+    return found ? structuredClone(found) : null;
+  }
+
+  async saveAssessmentAtomic(params: {
+    assessment: AssessmentDTO;
+    historyEntry: AssessmentHistoryEntryDTO;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<AssessmentDTO>> {
+    this.store.assessments.set(
+      `${params.assessment.schoolId}:${params.assessment.id}`,
+      structuredClone(params.assessment)
+    );
+    this.store.assessmentHistory.unshift(structuredClone(params.historyEntry));
+    await this.appendAuditLog(params.audit);
+    return { ok: true, value: structuredClone(params.assessment) };
+  }
+
+  async listAssessmentHistory(
+    schoolId: string,
+    assessmentId: string,
+    limit = 60
+  ): Promise<AssessmentHistoryEntryDTO[]> {
+    const safeLimit = Math.min(Math.max(1, limit), MAX_PAGE_SIZE);
+    return this.store.assessmentHistory
+      .filter((h) => h.schoolId === schoolId && h.assessmentId === assessmentId)
+      .sort((a, b) => b.version - a.version || b.createdAtIso.localeCompare(a.createdAtIso))
+      .slice(0, safeLimit)
+      .map((h) => structuredClone(h));
+  }
+
+  async listMarksForAssessment(
+    schoolId: string,
+    assessmentId: string
+  ): Promise<AssessmentMarkEntryDTO[]> {
+    const prefix = `${schoolId}:${assessmentId}:`;
+    const rows: AssessmentMarkEntryDTO[] = [];
+    for (const [k, v] of this.store.assessmentMarks.entries()) {
+      if (k.startsWith(prefix)) rows.push(structuredClone(v));
+    }
+    return rows.sort((a, b) => a.rollNumber - b.rollNumber || a.studentName.localeCompare(b.studentName));
+  }
+
+  async listMarksForStudent(
+    schoolId: string,
+    studentId: string
+  ): Promise<AssessmentMarkEntryDTO[]> {
+    const rows: AssessmentMarkEntryDTO[] = [];
+    for (const v of this.store.assessmentMarks.values()) {
+      if (v.schoolId === schoolId && v.studentId === studentId) {
+        rows.push(structuredClone(v));
+      }
+    }
+    return rows.sort((a, b) => b.updatedAtIso.localeCompare(a.updatedAtIso));
+  }
+
+  async saveAssessmentMarksAtomic(params: {
+    assessment: AssessmentDTO;
+    entries: AssessmentMarkEntryDTO[];
+    historyEntry: AssessmentHistoryEntryDTO;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<AssessmentDTO>> {
+    for (const entry of params.entries) {
+      this.store.assessmentMarks.set(
+        `${params.assessment.schoolId}:${params.assessment.id}:${entry.studentId}`,
+        structuredClone(entry)
+      );
+    }
+    this.store.assessments.set(
+      `${params.assessment.schoolId}:${params.assessment.id}`,
+      structuredClone(params.assessment)
+    );
+    this.store.assessmentHistory.unshift(structuredClone(params.historyEntry));
+    await this.appendAuditLog(params.audit);
+    return { ok: true, value: structuredClone(params.assessment) };
+  }
+
+  async createResultCorrectionAtomic(
+    request: ResultCorrectionRequestDTO,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<ResultCorrectionRequestDTO>> {
+    this.store.resultCorrections.set(
+      `${request.schoolId}:${request.id}`,
+      structuredClone(request)
+    );
+    await this.appendAuditLog(audit);
+    return { ok: true, value: structuredClone(request) };
+  }
+
+  async getResultCorrection(
+    schoolId: string,
+    requestId: string
+  ): Promise<ResultCorrectionRequestDTO | null> {
+    const found = this.store.resultCorrections.get(`${schoolId}:${requestId}`);
+    return found ? structuredClone(found) : null;
+  }
+
+  async listResultCorrections(params: {
+    schoolId: string;
+    status?: CorrectionRequestStatus;
+    requestedByUid?: string;
+    limit?: number;
+  }): Promise<ResultCorrectionRequestDTO[]> {
+    const safeLimit = Math.min(Math.max(1, params.limit ?? 100), MAX_PAGE_SIZE);
+    const rows: ResultCorrectionRequestDTO[] = [];
+    for (const r of this.store.resultCorrections.values()) {
+      if (r.schoolId !== params.schoolId) continue;
+      if (params.status && r.status !== params.status) continue;
+      if (params.requestedByUid && r.requestedByUid !== params.requestedByUid) continue;
+      rows.push(structuredClone(r));
+    }
+    return rows
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+      .slice(0, safeLimit);
+  }
+
+  async resolveResultCorrectionAtomic(params: {
+    request: ResultCorrectionRequestDTO;
+    updatedAssessment?: AssessmentDTO;
+    updatedMark?: AssessmentMarkEntryDTO;
+    historyEntry?: AssessmentHistoryEntryDTO;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<ResultCorrectionRequestDTO>> {
+    this.store.resultCorrections.set(
+      `${params.request.schoolId}:${params.request.id}`,
+      structuredClone(params.request)
+    );
+    if (params.updatedMark) {
+      this.store.assessmentMarks.set(
+        `${params.request.schoolId}:${params.updatedMark.assessmentId}:${params.updatedMark.studentId}`,
+        structuredClone(params.updatedMark)
+      );
+    }
+    if (params.updatedAssessment) {
+      this.store.assessments.set(
+        `${params.request.schoolId}:${params.updatedAssessment.id}`,
+        structuredClone(params.updatedAssessment)
+      );
+    }
+    if (params.historyEntry) {
+      this.store.assessmentHistory.unshift(structuredClone(params.historyEntry));
+    }
+    await this.appendAuditLog(params.audit);
+    return { ok: true, value: structuredClone(params.request) };
+  }
+
+  async saveReportCardAtomic(params: {
+    reportCard: ReportCardDTO;
+    pdfBytes?: Buffer;
+    supersededIds?: string[];
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<ReportCardDTO>> {
+    if (params.supersededIds) {
+      for (const oldId of params.supersededIds) {
+        const key = `${params.reportCard.schoolId}:${oldId}`;
+        const existing = this.store.reportCards.get(key);
+        if (existing && existing.status === 'published') {
+          this.store.reportCards.set(key, { ...existing, status: 'superseded' });
+        }
+      }
+    }
+    this.store.reportCards.set(
+      `${params.reportCard.schoolId}:${params.reportCard.id}`,
+      structuredClone(params.reportCard)
+    );
+    if (params.pdfBytes) {
+      this.store.reportCardBlobs.set(
+        `${params.reportCard.schoolId}:${params.reportCard.id}`,
+        Buffer.from(params.pdfBytes)
+      );
+    }
+    await this.appendAuditLog(params.audit);
+    return { ok: true, value: structuredClone(params.reportCard) };
+  }
+
+  async getReportCard(schoolId: string, reportCardId: string): Promise<ReportCardDTO | null> {
+    const found = this.store.reportCards.get(`${schoolId}:${reportCardId}`);
+    return found ? structuredClone(found) : null;
+  }
+
+  async listReportCards(params: {
+    schoolId: string;
+    classId?: string;
+    termId?: AssessmentTermId;
+    studentId?: string;
+    studentIds?: string[];
+    status?: ReportCardStatus;
+    limit?: number;
+  }): Promise<ReportCardDTO[]> {
+    const safeLimit = Math.min(Math.max(1, params.limit ?? 100), 200);
+    const idSet = params.studentIds ? new Set(params.studentIds) : null;
+    const rows: ReportCardDTO[] = [];
+    for (const rc of this.store.reportCards.values()) {
+      if (rc.schoolId !== params.schoolId) continue;
+      if (params.classId && rc.classId !== params.classId) continue;
+      if (params.termId && rc.termId !== params.termId) continue;
+      if (params.studentId && rc.studentId !== params.studentId) continue;
+      if (idSet && !idSet.has(rc.studentId)) continue;
+      if (params.status && rc.status !== params.status) continue;
+      rows.push(structuredClone(rc));
+    }
+    return rows
+      .sort((a, b) => b.generatedAtIso.localeCompare(a.generatedAtIso) || a.rollNumber - b.rollNumber)
+      .slice(0, safeLimit);
+  }
+
+  async getReportCardPdfBlob(schoolId: string, reportCardId: string): Promise<Buffer | null> {
+    const buf = this.store.reportCardBlobs.get(`${schoolId}:${reportCardId}`);
+    return buf ? Buffer.from(buf) : null;
   }
 }

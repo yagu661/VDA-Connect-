@@ -10,6 +10,7 @@ import {
   MapPin,
   Paperclip,
   RefreshCw,
+  TrendingUp,
   User,
 } from 'lucide-react';
 import { BookLoader, Button, Card, EmptyState } from '@packages/ui';
@@ -27,13 +28,14 @@ import type {
   PersistedNotificationDTO,
 } from '@packages/types';
 import { authApi, type LinkedChildSummary } from './authApi';
+import { ParentAcademicProgressPanel } from './ParentAcademicProgressPanel';
 
 interface ParentTimetableCalendarPanelProps {
   accessToken: string;
   childrenList: LinkedChildSummary[];
 }
 
-type ParentSectionTab = 'timetable' | 'calendar' | 'homework' | 'alerts';
+type ParentSectionTab = 'timetable' | 'calendar' | 'homework' | 'progress' | 'alerts';
 type TimetableMode = 'today' | 'weekly';
 
 const EVENT_META: Record<
@@ -306,6 +308,7 @@ export function ParentTimetableCalendarPanel({
             { id: 'timetable', label: 'Timetable', icon: Clock },
             { id: 'calendar', label: 'Academic Calendar', icon: CalendarDays },
             { id: 'homework', label: 'Homework', icon: ClipboardList },
+            { id: 'progress', label: 'Progress & Reports', icon: TrendingUp },
             {
               id: 'alerts',
               label: unreadCount > 0 ? `Alerts (${unreadCount})` : 'Alerts & Preferences',
@@ -848,6 +851,14 @@ export function ParentTimetableCalendarPanel({
           </div>
         )}
 
+        {/* ACADEMIC PROGRESS & REPORT CARDS TAB */}
+        {sectionTab === 'progress' && selectedStudentId && (
+          <ParentAcademicProgressPanel
+            accessToken={accessToken}
+            studentId={selectedStudentId}
+          />
+        )}
+
         {/* ALERTS & PREFERENCES TAB */}
         {sectionTab === 'alerts' && (
           <div className="space-y-5">
@@ -912,6 +923,18 @@ export function ParentTimetableCalendarPanel({
                       className="accent-primary"
                     />
                     Homework & due-date reminders
+                  </label>
+                  <label className="inline-flex items-center gap-2 cursor-pointer text-ink-secondary">
+                    <input
+                      type="checkbox"
+                      checked={prefs.resultsUpdatesEnabled !== false}
+                      disabled={prefsBusy}
+                      onChange={(e) =>
+                        void handleUpdatePrefs({ resultsUpdatesEnabled: e.target.checked })
+                      }
+                      className="accent-primary"
+                    />
+                    Results & report card alerts
                   </label>
                   <label className="inline-flex items-center gap-2 cursor-pointer text-ink-secondary">
                     <input

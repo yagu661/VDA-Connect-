@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Award,
   BookOpen,
   ChevronRight,
   ClipboardList,
@@ -18,13 +19,14 @@ import type {
 } from '@packages/types';
 import { authApi } from './authApi';
 import { TeacherHomeworkTab } from './TeacherHomeworkTab';
+import { TeacherAssessmentsTab } from './TeacherAssessmentsTab';
 
 interface TeacherWorkspacePanelProps {
   accessToken: string;
 }
 
 export function TeacherWorkspacePanel({ accessToken }: TeacherWorkspacePanelProps) {
-  const [workspaceTab, setWorkspaceTab] = useState<'roster' | 'homework'>('roster');
+  const [workspaceTab, setWorkspaceTab] = useState<'roster' | 'homework' | 'assessments'>('roster');
   const [profile, setProfile] = useState<TeacherWorkspaceProfileDTO | null>(null);
   const [assignments, setAssignments] = useState<TeacherWorkspaceAssignmentDTO[]>([]);
   const [selectedClassId, setSelectedClassId] = useState<string | null>(null);
@@ -237,10 +239,26 @@ export function TeacherWorkspacePanel({ accessToken }: TeacherWorkspacePanelProp
               <ClipboardList className="h-3.5 w-3.5" aria-hidden="true" />
               Homework & Assignments
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={workspaceTab === 'assessments'}
+              onClick={() => setWorkspaceTab('assessments')}
+              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium cursor-pointer transition-colors min-h-[36px] ${
+                workspaceTab === 'assessments'
+                  ? 'bg-surface text-ink shadow-sm'
+                  : 'text-ink-secondary hover:text-ink'
+              }`}
+            >
+              <Award className="h-3.5 w-3.5" aria-hidden="true" />
+              Assessments & Marks
+            </button>
           </div>
 
           {workspaceTab === 'homework' ? (
             <TeacherHomeworkTab accessToken={accessToken} assignments={assignments} />
+          ) : workspaceTab === 'assessments' ? (
+            <TeacherAssessmentsTab accessToken={accessToken} assignments={assignments} />
           ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           {/* Assigned Class Selector */}

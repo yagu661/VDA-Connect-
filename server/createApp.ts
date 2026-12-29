@@ -1612,6 +1612,372 @@ export function createApiRouter(options?: CreateAppOptions) {
     })
   );
 
+  // ===========================================================================
+  // Phase 3C — Academic Progress, Assessment Management & Report Cards
+  // ===========================================================================
+
+  const validTerms = new Set(['term_1', 'term_2', 'term_3', 'final']);
+  const parseTerm = (raw: unknown) =>
+    typeof raw === 'string' && validTerms.has(raw)
+      ? (raw as 'term_1' | 'term_2' | 'term_3' | 'final')
+      : undefined;
+
+  const validAssessmentStatuses = new Set(['draft', 'submitted', 'reviewed', 'published']);
+  const parseAssessmentStatus = (raw: unknown) =>
+    typeof raw === 'string' && validAssessmentStatuses.has(raw)
+      ? (raw as 'draft' | 'submitted' | 'reviewed' | 'published')
+      : undefined;
+
+  const validCorrectionStatuses = new Set(['pending', 'approved', 'rejected']);
+  const parseCorrectionStatus = (raw: unknown) =>
+    typeof raw === 'string' && validCorrectionStatuses.has(raw)
+      ? (raw as 'pending' | 'approved' | 'rejected')
+      : undefined;
+
+  const validReportCardStatuses = new Set(['draft', 'published', 'superseded']);
+  const parseReportCardStatus = (raw: unknown) =>
+    typeof raw === 'string' && validReportCardStatuses.has(raw)
+      ? (raw as 'draft' | 'published' | 'superseded')
+      : undefined;
+
+  // Grading configuration (admin)
+  router.get(
+    '/admin/grading-config',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const academicYearId =
+        typeof req.query.academicYearId === 'string' && req.query.academicYearId.trim()
+          ? req.query.academicYearId.trim()
+          : 'ay-2026-27';
+      const gradingConfig = await service.getGradingConfig(req.authUser!, schoolId, academicYearId);
+      res.json({ gradingConfig });
+    })
+  );
+
+  router.put(
+    '/admin/grading-config',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const gradingConfig = await service.upsertGradingConfig(req.authUser!, schoolId, req.body);
+      res.json({ gradingConfig });
+    })
+  );
+
+  // Teacher assessment management & marks entry
+  router.get(
+    '/teacher/assessments',
+    withAuth(async (req, res) => {
+      const classId =
+        typeof req.query.classId === 'string' && req.query.classId.trim()
+          ? req.query.classId.trim()
+          : undefined;
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const assessments = await service.listTeacherAssessments(req.authUser!, {
+        classId,
+        termId: parseTerm(req.query.termId),
+        status: parseAssessmentStatus(req.query.status),
+        limit: Number.isFinite(limitRaw) ? limitRaw : undefined,
+      });
+      res.json({ assessments });
+    })
+  );
+
+  router.post(
+    '/teacher/assessments',
+    withAuth(async (req, res) => {
+      const assessment = await service.createAssessment(req.authUser!, req.body);
+      res.status(201).json({ assessment });
+    })
+  );
+
+  router.get(
+    '/teacher/assessments/:assessmentId',
+    withAuth(async (req, res) => {
+      const detail = await service.getAssessmentDetailForStaff(
+        req.authUser!,
+        req.authUser!.schoolId,
+        String(req.params.assessmentId)
+      );
+      res.json(detail);
+    })
+  );
+
+  router.patch(
+    '/teacher/assessments/:assessmentId',
+    withAuth(async (req, res) => {
+      const assessment = await service.updateAssessment(
+        req.authUser!,
+        String(req.params.assessmentId),
+        req.body
+      );
+      res.json({ assessment });
+    })
+  );
+
+  router.put(
+    '/teacher/assessments/:assessmentId/marks',
+    withAuth(async (req, res) => {
+      const assessment = await service.saveAssessmentMarks(
+        req.authUser!,
+        String(req.params.assessmentId),
+        req.body
+      );
+      res.json({ assessment });
+    })
+  );
+
+  router.post(
+    '/teacher/assessments/:assessmentId/submit',
+    withAuth(async (req, res) => {
+      const assessment = await service.submitAssessment(
+        req.authUser!,
+        String(req.params.assessmentId)
+      );
+      res.json({ assessment });
+    })
+  );
+
+  router.get(
+    '/teacher/assessments/:assessmentId/history',
+    withAuth(async (req, res) => {
+      const history = await service.listAssessmentHistoryForStaff(
+        req.authUser!,
+        req.authUser!.schoolId,
+        String(req.params.assessmentId)
+      );
+      res.json({ history });
+    })
+  );
+
+  router.post(
+    '/teacher/assessments/:assessmentId/correction-requests',
+    withAuth(async (req, res) => {
+      const correction = await service.createResultCorrectionRequest(
+        req.authUser!,
+        String(req.params.assessmentId),
+        req.body
+      );
+      res.status(201).json({ correction });
+    })
+  );
+
+  router.get(
+    '/teacher/correction-requests',
+    withAuth(async (req, res) => {
+      const corrections = await service.listCorrectionRequests(
+        req.authUser!,
+        req.authUser!.schoolId,
+        parseCorrectionStatus(req.query.status)
+      );
+      res.json({ corrections });
+    })
+  );
+
+  // Admin assessment oversight, review, publication & correction approvals
+  router.get(
+    '/admin/assessments',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const academicYearId =
+        typeof req.query.academicYearId === 'string' && req.query.academicYearId.trim()
+          ? req.query.academicYearId.trim()
+          : undefined;
+      const classId =
+        typeof req.query.classId === 'string' && req.query.classId.trim()
+          ? req.query.classId.trim()
+          : undefined;
+      const subjectId =
+        typeof req.query.subjectId === 'string' && req.query.subjectId.trim()
+          ? req.query.subjectId.trim()
+          : undefined;
+      const assessments = await service.listAdminAssessments(req.authUser!, schoolId, {
+        academicYearId,
+        termId: parseTerm(req.query.termId),
+        classId,
+        subjectId,
+        status: parseAssessmentStatus(req.query.status),
+      });
+      res.json({ assessments });
+    })
+  );
+
+  router.get(
+    '/admin/assessments/:assessmentId',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const detail = await service.getAssessmentDetailForStaff(
+        req.authUser!,
+        schoolId,
+        String(req.params.assessmentId)
+      );
+      res.json(detail);
+    })
+  );
+
+  router.post(
+    '/admin/assessments/:assessmentId/review',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const assessment = await service.reviewAssessment(
+        req.authUser!,
+        schoolId,
+        String(req.params.assessmentId),
+        req.body
+      );
+      res.json({ assessment });
+    })
+  );
+
+  router.post(
+    '/admin/assessments/:assessmentId/publish',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const notifyParents = req.body?.notifyParents !== false;
+      const result = await service.publishAssessment(
+        req.authUser!,
+        schoolId,
+        String(req.params.assessmentId),
+        notifyParents
+      );
+      res.json(result);
+    })
+  );
+
+  router.get(
+    '/admin/assessments/:assessmentId/history',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const history = await service.listAssessmentHistoryForStaff(
+        req.authUser!,
+        schoolId,
+        String(req.params.assessmentId)
+      );
+      res.json({ history });
+    })
+  );
+
+  router.get(
+    '/admin/correction-requests',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const corrections = await service.listCorrectionRequests(
+        req.authUser!,
+        schoolId,
+        parseCorrectionStatus(req.query.status)
+      );
+      res.json({ corrections });
+    })
+  );
+
+  router.post(
+    '/admin/correction-requests/:requestId/review',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const correction = await service.reviewResultCorrectionRequest(
+        req.authUser!,
+        schoolId,
+        String(req.params.requestId),
+        req.body
+      );
+      res.json({ correction });
+    })
+  );
+
+  // Report cards (admin generation/publishing + server-mediated PDF stream)
+  router.get(
+    '/admin/report-cards',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const classId =
+        typeof req.query.classId === 'string' && req.query.classId.trim()
+          ? req.query.classId.trim()
+          : undefined;
+      const reportCards = await service.listAdminReportCards(req.authUser!, schoolId, {
+        classId,
+        termId: parseTerm(req.query.termId),
+        status: parseReportCardStatus(req.query.status),
+      });
+      res.json({ reportCards });
+    })
+  );
+
+  router.post(
+    '/admin/report-cards/generate',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const result = await service.generateReportCards(req.authUser!, schoolId, req.body);
+      res.status(201).json(result);
+    })
+  );
+
+  router.post(
+    '/admin/report-cards/:reportCardId/publish',
+    withAuth(async (req, res) => {
+      const schoolId =
+        typeof req.query.schoolId === 'string' ? req.query.schoolId : req.authUser!.schoolId;
+      const result = await service.publishReportCard(
+        req.authUser!,
+        schoolId,
+        String(req.params.reportCardId),
+        req.body
+      );
+      res.json(result);
+    })
+  );
+
+  router.get(
+    '/report-cards/:reportCardId/download',
+    withAuth(async (req, res) => {
+      const file = await service.downloadReportCardPdf(
+        req.authUser!,
+        String(req.params.reportCardId)
+      );
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${file.fileName.replace(/["\\\r\n]/g, '_')}"`
+      );
+      res.send(file.bytes);
+    })
+  );
+
+  // Parent academic progress & published report cards
+  router.get(
+    '/parent/children/:studentId/progress',
+    withAuth(async (req, res) => {
+      const progress = await service.getParentChildAcademicProgress(
+        req.authUser!,
+        String(req.params.studentId)
+      );
+      res.json({ progress });
+    })
+  );
+
+  router.get(
+    '/parent/report-cards',
+    withAuth(async (req, res) => {
+      const studentId =
+        typeof req.query.studentId === 'string' && req.query.studentId.trim()
+          ? req.query.studentId.trim()
+          : undefined;
+      const reportCards = await service.listParentReportCards(req.authUser!, studentId);
+      res.json({ reportCards });
+    })
+  );
+
   // Centralized error responder (never leaks stack traces or secrets)
   router.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof AuthServiceError) {

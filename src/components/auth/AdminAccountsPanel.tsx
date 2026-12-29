@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Award,
   Building2,
   CalendarDays,
   ClipboardList,
@@ -28,6 +29,7 @@ import { AdminStaffTab } from './AdminStaffTab';
 import { AdminTimetableTab } from './AdminTimetableTab';
 import { AdminCalendarTab } from './AdminCalendarTab';
 import { AdminHomeworkTab } from './AdminHomeworkTab';
+import { AdminAcademicsReportsTab } from './AdminAcademicsReportsTab';
 
 interface AdminAccountsPanelProps {
   schoolId: string;
@@ -40,7 +42,7 @@ interface AdminAccountsPanelProps {
   onNavigateSignIn: () => void;
 }
 
-type AdminTab = 'school' | 'timetable' | 'calendar' | 'homework' | 'students' | 'parents' | 'import' | 'staff' | 'audit';
+type AdminTab = 'school' | 'timetable' | 'calendar' | 'homework' | 'academics' | 'students' | 'parents' | 'import' | 'staff' | 'audit';
 
 const ROLE_LABELS: Record<UserRole, string> = {
   super_admin: 'Super Admin',
@@ -67,6 +69,9 @@ const AUDIT_ENTITY_TYPES: Array<{ value: '' | AuditLogEntry['entityType']; label
   { value: 'timetable', label: 'Timetables' },
   { value: 'calendar_event', label: 'Academic calendar' },
   { value: 'homework', label: 'Homework & assignments' },
+  { value: 'assessment', label: 'Assessments & marks' },
+  { value: 'report_card', label: 'Report cards' },
+  { value: 'grading_config', label: 'Grading rules' },
 ];
 
 export function AdminAccountsPanel({
@@ -268,6 +273,7 @@ export function AdminAccountsPanel({
             { id: 'timetable', label: 'Timetables', icon: Clock },
             { id: 'calendar', label: 'Academic Calendar', icon: CalendarDays },
             { id: 'homework', label: 'Homework', icon: ClipboardList },
+            { id: 'academics', label: 'Assessments & Reports', icon: Award },
             { id: 'students', label: 'Students', icon: GraduationCap },
             { id: 'parents', label: 'Parents & Links', icon: Users },
             { id: 'import', label: 'Roster Imports', icon: FileSpreadsheet },
@@ -330,6 +336,16 @@ export function AdminAccountsPanel({
 
       {adminTab === 'homework' && (
         <AdminHomeworkTab
+          accessToken={accessToken}
+          schoolId={schoolId}
+          onDataChanged={() => {
+            void loadAuditLogs(null);
+          }}
+        />
+      )}
+
+      {adminTab === 'academics' && (
+        <AdminAcademicsReportsTab
           accessToken={accessToken}
           schoolId={schoolId}
           onDataChanged={() => {

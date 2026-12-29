@@ -1,13 +1,19 @@
 import crypto from 'crypto';
 import {
+  aggregateEvaluatedResults,
+  ASSESSMENT_TERM_LABELS,
   canAssignRole,
   canInitiateStudentPasswordReset,
   canManageAccount,
+  canTransitionAssessmentStatus,
+  computeAssessmentAggregates,
+  createDefaultGradingConfig,
   createNotificationDedupeKey,
   DEFAULT_NOTIFICATION_PREFERENCES,
   detectTimetableConflicts,
   evaluateHomeworkDueState,
   evaluateNotificationDispatch,
+  evaluateSingleAssessmentResult,
   formatStudentUsernameForDisplay,
   getRolePermissionMatrix,
   INDEPENDENT_STUDENT_LOGIN_ENABLED,
@@ -15,13 +21,21 @@ import {
   isSameSchoolScope,
   maskIndianMobile,
   normalizeIndianMobile,
+  resolveGradeFromPercentage,
+  roundTwoDecimals,
   toIndianE164,
   validateHomeworkAttachment,
+  validateMarkAgainstAssessment,
 } from '../packages/business-logic';
 import {
   academicYearCreateSchema,
   academicYearSchema,
   academicYearUpdateSchema,
+  assessmentCorrectionRequestCreateSchema,
+  assessmentCorrectionReviewSchema,
+  assessmentCreateSchema,
+  assessmentReviewSchema,
+  assessmentUpdateSchema,
   bootstrapAdminSchema,
   calendarEventCreateSchema,
   calendarEventPublishSchema,
@@ -30,12 +44,14 @@ import {
   classUpdateSchema,
   forgotPasswordRequestSchema,
   forgotPasswordResetSchema,
+  gradingConfigUpsertSchema,
   homeworkAttachmentUploadSchema,
   homeworkCreateSchema,
   homeworkPublishSchema,
   homeworkReminderRunSchema,
   homeworkTrackingUpdateSchema,
   homeworkUpdateSchema,
+  marksEntryBulkSchema,
   notificationPreferencesUpdateSchema,
   otpVerifyRequestSchema,
   parentAccountStatusUpdateSchema,
@@ -44,6 +60,8 @@ import {
   parentLoginSchema,
   parentMobileLookupSchema,
   parentRegistrationCompleteSchema,
+  reportCardGenerateSchema,
+  reportCardPublishSchema,
   scheduleConfigUpsertSchema,
   schoolProfileUpdateSchema,
   staffAccountCreateSchema,
@@ -63,12 +81,20 @@ import {
 } from '../packages/validation';
 import type {
   AcademicYearDTO,
+  AssessmentDTO,
+  AssessmentHistoryAction,
+  AssessmentHistoryEntryDTO,
+  AssessmentMarkEntryDTO,
+  AssessmentStatus,
+  AssessmentTermId,
   AuditLogEntry,
   AuthSessionUser,
   CalendarEventDTO,
   CalendarEventType,
   ClassSectionDTO,
+  CorrectionRequestStatus,
   DayOfWeek,
+  GradingConfigDTO,
   HomeworkAttachmentDTO,
   HomeworkDTO,
   HomeworkFeedItemDTO,
@@ -77,6 +103,7 @@ import type {
   HomeworkReminderRunResult,
   HomeworkStatus,
   NotificationPreferences,
+  SubjectResultStatus,
   OneTimeStudentCredential,
   OtpChallengePurpose,
   OtpVerifyResponse,
@@ -87,9 +114,17 @@ import type {
   ParentRegistrationCompleteResponse,
   ParentRegistrationInitResponse,
   PersistedNotificationDTO,
+  ProgressAssessmentPointDTO,
+  ProgressSubjectSummaryDTO,
+  ProgressTermSummaryDTO,
+  ReportCardDTO,
+  ReportCardStatus,
+  ReportCardSubjectRowDTO,
+  ResultCorrectionRequestDTO,
   ScheduleConfigDTO,
   SchoolProfileDTO,
   StaffAccountSummary,
+  StudentAcademicProgressDTO,
   StudentHistoryEventDTO,
   StudentImportCommitResult,
   StudentImportIssue,
@@ -108,6 +143,7 @@ import type {
   TimetableDTO,
   TimetableHistoryEntryDTO,
 } from '../packages/types';
+import { generateReportCardPdf } from './reportCardPdf';
 import {
   assertTeacherAssignedToClass,
   assertTeacherRole,
@@ -242,6 +278,10 @@ export class AuthService {
   private readonly publishedHomeworkByClassCache = new Map<
     string,
     { value: HomeworkDTO[]; expiresAtMs: number }
+  >();
+  private readonly parentProgressCache = new Map<
+    string,
+    { value: StudentAcademicProgressDTO; expiresAtMs: number }
   >();
 
   constructor(options: AuthServiceOptions) {
@@ -5966,5 +6006,1812 @@ export class AuthService {
       skippedByPreference,
       skippedCompleted,
     };
+  }
+
+  // ===========================================================================
+  // Phase 3C — Academic Progress, Assessment Management & Report Cards
+  // ===========================================================================
+
+  private invalidateProgressCacheForSchool(schoolId: string, studentId?: string): void {
+    const prefix = studentId ? `${schoolId}:${studentId}` : `${schoolId}:`;
+    for (const key of Array.from(this.parentProgressCache.keys())) {
+      if (key.startsWith(prefix)) {
+        this.parentProgressCache.delete(key);
+      }
+    }
+  }
+
+  private async resolveGradingConfig(
+    schoolId: string,
+    academicYearId: string
+  ): Promise<GradingConfigDTO> {
+    const existing = await this.repo.getGradingConfig(schoolId, academicYearId);
+    if (existing) return existing;
+    return createDefaultGradingConfig(schoolId, academicYearId, new Date(this.now()).toISOString());
+  }
+
+  private async assertTeacherAuthorizedForAssessmentSubject(
+    actor: AuthSessionUser,
+    classId: string,
+    subjectId: string,
+    academicYearId: string
+  ) {
+    assertTeacherRole(actor, this.authzErrorFactory);
+    const [assignments, cls, subject, year] = await Promise.all([
+      this.repo.listTeacherAssignments(actor.schoolId, actor.uid),
+      this.repo.getClass(actor.schoolId, classId),
+      this.repo.getSubject(actor.schoolId, subjectId),
+      this.repo.getAcademicYear(actor.schoolId, academicYearId),
+    ]);
+    const assignment = assertTeacherAssignedToClass(
+      actor,
+      classId,
+      assignments,
+      this.authzErrorFactory
+    );
+    if (!cls || !isSameSchoolScope(actor.schoolId, cls.schoolId) || !cls.isActive) {
+      throw new AuthServiceError(404, 'CLASS_NOT_FOUND', 'Class was not found or is inactive.');
+    }
+    if (!year || !isSameSchoolScope(actor.schoolId, year.schoolId)) {
+      throw new AuthServiceError(404, 'ACADEMIC_YEAR_NOT_FOUND', 'Academic year was not found.');
+    }
+    if (year.status === 'archived') {
+      throw new AuthServiceError(
+        409,
+        'ACADEMIC_YEAR_ARCHIVED',
+        'Archived academic years are read-only and cannot modify assessments.'
+      );
+    }
+    if (cls.academicYearId !== academicYearId) {
+      throw new AuthServiceError(
+        400,
+        'CLASS_ACADEMIC_YEAR_MISMATCH',
+        'Selected class does not belong to the chosen academic year.'
+      );
+    }
+    if (!subject || !isSameSchoolScope(actor.schoolId, subject.schoolId) || !subject.isActive) {
+      throw new AuthServiceError(404, 'SUBJECT_NOT_FOUND', 'Subject was not found or is inactive.');
+    }
+    if (subject.classIds && subject.classIds.length > 0 && !subject.classIds.includes(cls.id)) {
+      throw new AuthServiceError(
+        400,
+        'SUBJECT_CLASS_MISMATCH',
+        `Subject "${subject.name}" is not mapped to ${cls.displayName}.`
+      );
+    }
+    if (!assignment.isClassTeacher && !assignment.subjectIds.includes(subject.id)) {
+      throw new AuthServiceError(
+        403,
+        'SUBJECT_ACCESS_DENIED',
+        `You are not assigned to manage marks for ${subject.name} in ${cls.displayName}.`
+      );
+    }
+    return { cls, subject, year };
+  }
+
+  private buildAssessmentHistoryEntry(params: {
+    assessment: AssessmentDTO;
+    action: AssessmentHistoryAction;
+    summary: string;
+    actor: AuthSessionUser;
+    nowIso: string;
+  }): AssessmentHistoryEntryDTO {
+    return {
+      id: generateRandomId('ah'),
+      schoolId: params.assessment.schoolId,
+      assessmentId: params.assessment.id,
+      classId: params.assessment.classId,
+      version: params.assessment.version,
+      action: params.action,
+      summary: params.summary,
+      snapshotStatus: params.assessment.status,
+      actorUid: params.actor.uid,
+      actorName: params.actor.displayName,
+      actorRole: params.actor.role,
+      createdAtIso: params.nowIso,
+    };
+  }
+
+  /** Lock-screen safe notifications — NEVER includes confidential marks, percentages, or grades. */
+  private async notifyParentsOfAcademicEvent(params: {
+    schoolId: string;
+    classId: string;
+    specificStudentId?: string;
+    entityType: 'assessment' | 'report_card';
+    entityId: string;
+    dedupeSuffix: string;
+    title: string;
+    body: string;
+    nowMs: number;
+  }): Promise<{ createdCount: number; skippedDuplicates: number; skippedByPreference: number }> {
+    const parents = await this.repo.listApprovedParentsForClasses(params.schoolId, [params.classId]);
+    const school = await this.repo.getSchool(params.schoolId);
+    const nowIso = new Date(params.nowMs).toISOString();
+    const todayIso = nowIso.slice(0, 10);
+    const currentTimeHHMM = nowIso.slice(11, 16);
+
+    const toCreate: PersistedNotificationDTO[] = [];
+    let skippedByPreference = 0;
+
+    for (const parent of parents) {
+      if (params.specificStudentId && !parent.studentIds.includes(params.specificStudentId)) {
+        continue;
+      }
+      const prefs =
+        (await this.repo.getNotificationPreferences(params.schoolId, parent.parentUid)) ??
+        DEFAULT_NOTIFICATION_PREFERENCES;
+      const decision = evaluateNotificationDispatch({
+        category: 'results',
+        preferences: prefs,
+        currentTimeHHMM,
+      });
+      if (!decision.shouldCreate) {
+        skippedByPreference += 1;
+        continue;
+      }
+      const dedupeKey = createNotificationDedupeKey({
+        schoolId: params.schoolId,
+        recipientUserId: parent.parentUid,
+        category: 'results',
+        entityId: `${params.entityId}:${params.dedupeSuffix}`,
+        dateIso: todayIso,
+      });
+      toCreate.push({
+        id: this.deterministicNotificationId(dedupeKey),
+        schoolId: params.schoolId,
+        recipientUid: parent.parentUid,
+        recipientRole: 'parent',
+        category: 'results',
+        title: params.title,
+        body: params.body,
+        entityType: params.entityType,
+        entityId: params.entityId,
+        dedupeKey,
+        relatedStudentId: params.specificStudentId ?? parent.studentIds[0],
+        relatedClassId: params.classId,
+        destinationRoute: '/auth?view=progress',
+        suppressedByQuietHours: decision.suppressedByQuietHours,
+        isRead: false,
+        createdAtIso: nowIso,
+        isSyntheticDemo: Boolean(school?.isDemoInstance),
+      });
+    }
+
+    const result =
+      toCreate.length > 0
+        ? await this.repo.createNotificationsDeduplicated(toCreate)
+        : { createdCount: 0, skippedDuplicates: 0 };
+
+    return { ...result, skippedByPreference };
+  }
+
+  // --- Admin Grading Config ---
+
+  async getGradingConfig(
+    actor: AuthSessionUser,
+    schoolId: string,
+    academicYearId: string
+  ): Promise<GradingConfigDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    return this.resolveGradingConfig(scopedSchoolId, academicYearId);
+  }
+
+  async upsertGradingConfig(
+    actor: AuthSessionUser,
+    schoolId: string,
+    rawBody: unknown
+  ): Promise<GradingConfigDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = gradingConfigUpsertSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid grading configuration.'
+      );
+    }
+    const year = await this.repo.getAcademicYear(scopedSchoolId, parsed.data.academicYearId);
+    if (!year) {
+      throw new AuthServiceError(404, 'ACADEMIC_YEAR_NOT_FOUND', 'Academic year was not found.');
+    }
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const config: GradingConfigDTO = {
+      schoolId: scopedSchoolId,
+      academicYearId: year.id,
+      passPercentage: parsed.data.passPercentage,
+      bands: [...parsed.data.bands].sort((a, b) => b.minPercentage - a.minPercentage),
+      updatedAtIso: nowIso,
+      updatedByUid: actor.uid,
+      updatedByName: actor.displayName,
+    };
+    const outcome = await this.repo.saveGradingConfigAtomic(config, {
+      id: generateRandomId('aud'),
+      schoolId: scopedSchoolId,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      action: `Updated grading scale (${year.label})`,
+      entityType: 'grading_config',
+      timestampLabel: formatShortTimestamp(nowMs),
+      summary: `Set pass threshold to ${config.passPercentage}% with ${config.bands.length} grade bands.`,
+      createdAtMs: nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateProgressCacheForSchool(scopedSchoolId);
+    return outcome.value;
+  }
+
+  // --- Teacher Assessment Management ---
+
+  async listTeacherAssessments(
+    actor: AuthSessionUser,
+    filters: { classId?: string; termId?: AssessmentTermId; status?: AssessmentStatus; limit?: number }
+  ): Promise<AssessmentDTO[]> {
+    assertTeacherRole(actor, this.authzErrorFactory);
+    const assignments = await this.repo.listTeacherAssignments(actor.schoolId, actor.uid);
+    const activeAssignments = assignments.filter((a) => a.isActive);
+    const allowedClassIds = activeAssignments.map((a) => a.classId);
+    if (allowedClassIds.length === 0) return [];
+    if (filters.classId && !allowedClassIds.includes(filters.classId)) {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'You are not assigned to this class.');
+    }
+    return this.repo.listAssessments({
+      schoolId: actor.schoolId,
+      classId: filters.classId,
+      classIds: filters.classId ? undefined : allowedClassIds,
+      termId: filters.termId,
+      status: filters.status,
+      limit: filters.limit ?? 80,
+    });
+  }
+
+  async createAssessment(
+    actor: AuthSessionUser,
+    rawBody: unknown
+  ): Promise<AssessmentDTO> {
+    const parsed = assessmentCreateSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid assessment details.'
+      );
+    }
+    const { cls, subject, year } = await this.assertTeacherAuthorizedForAssessmentSubject(
+      actor,
+      parsed.data.classId,
+      parsed.data.subjectId,
+      parsed.data.academicYearId
+    );
+
+    // Duplicate prevention: same year, term, class, subject, and normalized title
+    const existing = await this.repo.listAssessments({
+      schoolId: actor.schoolId,
+      academicYearId: year.id,
+      termId: parsed.data.termId,
+      classId: cls.id,
+      subjectId: subject.id,
+      limit: 100,
+    });
+    const normTitle = parsed.data.title.trim().toLowerCase();
+    if (existing.some((a) => a.title.trim().toLowerCase() === normTitle)) {
+      throw new AuthServiceError(
+        409,
+        'DUPLICATE_ASSESSMENT',
+        `An assessment titled "${parsed.data.title}" already exists for ${subject.name} in ${ASSESSMENT_TERM_LABELS[parsed.data.termId]}.`
+      );
+    }
+
+    const totalStudentsCount = await this.repo.countActiveStudentsInClass({
+      schoolId: actor.schoolId,
+      academicYear: year.label,
+      classId: cls.id,
+      sectionName: cls.sectionName,
+    });
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const assessment: AssessmentDTO = {
+      id: generateRandomId('asmt'),
+      schoolId: actor.schoolId,
+      academicYearId: year.id,
+      academicYearLabel: year.label,
+      termId: parsed.data.termId,
+      termLabel: ASSESSMENT_TERM_LABELS[parsed.data.termId],
+      classId: cls.id,
+      classDisplayName: cls.displayName,
+      gradeName: cls.gradeName,
+      sectionName: cls.sectionName,
+      subjectId: subject.id,
+      subjectName: subject.name,
+      teacherUid: actor.uid,
+      teacherName: actor.displayName,
+      title: parsed.data.title.trim(),
+      assessmentDateIso: parsed.data.assessmentDateIso,
+      maxMarks: parsed.data.maxMarks,
+      passingMarks: parsed.data.passingMarks,
+      status: 'draft',
+      version: 1,
+      totalStudentsCount,
+      enteredCount: 0,
+      absentCount: 0,
+      exemptCount: 0,
+      missingCount: totalStudentsCount,
+      createdAtIso: nowIso,
+      updatedAtIso: nowIso,
+    };
+
+    const outcome = await this.repo.saveAssessmentAtomic({
+      assessment,
+      historyEntry: this.buildAssessmentHistoryEntry({
+        assessment,
+        action: 'created_draft',
+        summary: `Created draft assessment "${assessment.title}" (${assessment.maxMarks} max marks).`,
+        actor,
+        nowIso,
+      }),
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: actor.schoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: `Created assessment "${assessment.title}"`,
+        entityType: 'assessment',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: `${assessment.classDisplayName} · ${assessment.subjectName} · ${assessment.termLabel}.`,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return outcome.value;
+  }
+
+  async getAssessmentDetailForStaff(
+    actor: AuthSessionUser,
+    schoolId: string,
+    assessmentId: string
+  ): Promise<{
+    assessment: AssessmentDTO;
+    students: Array<{
+      studentId: string;
+      displayName: string;
+      admissionCode: string;
+      rollNumber: number;
+      entry: AssessmentMarkEntryDTO | null;
+    }>;
+  }> {
+    const isAdmin = actor.role === 'school_admin' || actor.role === 'super_admin';
+    const scopedSchoolId = isAdmin ? this.assertAdmin(actor, schoolId) : actor.schoolId;
+    const assessment = await this.repo.getAssessment(scopedSchoolId, assessmentId);
+    if (!assessment) {
+      throw new AuthServiceError(404, 'ASSESSMENT_NOT_FOUND', 'Assessment was not found.');
+    }
+    if (!isAdmin) {
+      await this.assertTeacherAuthorizedForAssessmentSubject(
+        actor,
+        assessment.classId,
+        assessment.subjectId,
+        assessment.academicYearId
+      );
+    }
+
+    const [rosterPage, marks] = await Promise.all([
+      this.repo.listStudentsPaginated({
+        schoolId: scopedSchoolId,
+        classId: assessment.classId,
+        academicYear: assessment.academicYearLabel,
+        enrollmentStatus: 'active',
+        limit: 200,
+      }),
+      this.repo.listMarksForAssessment(scopedSchoolId, assessmentId),
+    ]);
+    const markByStudent = new Map<string, AssessmentMarkEntryDTO>();
+    for (const m of marks) markByStudent.set(m.studentId, m);
+
+    return {
+      assessment,
+      students: rosterPage.items
+        .sort((a, b) => a.rollNumber - b.rollNumber)
+        .map((s) => ({
+          studentId: s.studentId,
+          displayName: s.displayName,
+          admissionCode: s.admissionCode,
+          rollNumber: s.rollNumber,
+          entry: markByStudent.get(s.studentId) ?? null,
+        })),
+    };
+  }
+
+  async updateAssessment(
+    actor: AuthSessionUser,
+    assessmentId: string,
+    rawBody: unknown
+  ): Promise<AssessmentDTO> {
+    assertTeacherRole(actor, this.authzErrorFactory);
+    const parsed = assessmentUpdateSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid assessment update.'
+      );
+    }
+    const existing = await this.repo.getAssessment(actor.schoolId, assessmentId);
+    if (!existing) {
+      throw new AuthServiceError(404, 'ASSESSMENT_NOT_FOUND', 'Assessment was not found.');
+    }
+    if (existing.status === 'published') {
+      throw new AuthServiceError(
+        409,
+        'ASSESSMENT_PUBLISHED_IMMUTABLE',
+        'Published assessments cannot be edited directly. Submit a correction request instead.'
+      );
+    }
+    if (existing.status !== 'draft') {
+      throw new AuthServiceError(
+        409,
+        'ASSESSMENT_LOCKED',
+        'Only draft assessments can be edited before submission.'
+      );
+    }
+    await this.assertTeacherAuthorizedForAssessmentSubject(
+      actor,
+      existing.classId,
+      existing.subjectId,
+      existing.academicYearId
+    );
+    const nextMax = parsed.data.maxMarks ?? existing.maxMarks;
+    const nextPass = parsed.data.passingMarks ?? existing.passingMarks;
+    if (nextPass > nextMax) {
+      throw new AuthServiceError(
+        400,
+        'INVALID_PASSING_MARKS',
+        'Passing marks cannot exceed maximum marks.'
+      );
+    }
+    // Verify no existing mark exceeds lowered maxMarks
+    if (nextMax < existing.maxMarks) {
+      const existingMarks = await this.repo.listMarksForAssessment(actor.schoolId, assessmentId);
+      if (existingMarks.some((m) => m.marksObtained !== null && m.marksObtained > nextMax)) {
+        throw new AuthServiceError(
+          409,
+          'MARKS_EXCEED_NEW_MAX',
+          'Existing entered marks exceed the new maximum marks value.'
+        );
+      }
+    }
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const nextTerm = parsed.data.termId ?? existing.termId;
+    const updated: AssessmentDTO = {
+      ...existing,
+      termId: nextTerm,
+      termLabel: ASSESSMENT_TERM_LABELS[nextTerm],
+      title: parsed.data.title?.trim() ?? existing.title,
+      assessmentDateIso: parsed.data.assessmentDateIso ?? existing.assessmentDateIso,
+      maxMarks: nextMax,
+      passingMarks: nextPass,
+      version: existing.version + 1,
+      updatedAtIso: nowIso,
+    };
+
+    const outcome = await this.repo.saveAssessmentAtomic({
+      assessment: updated,
+      historyEntry: this.buildAssessmentHistoryEntry({
+        assessment: updated,
+        action: 'updated',
+        summary: `Updated draft assessment "${updated.title}" (${updated.maxMarks} max / ${updated.passingMarks} pass).`,
+        actor,
+        nowIso,
+      }),
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: actor.schoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: `Updated assessment "${updated.title}"`,
+        entityType: 'assessment',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: `Draft v${updated.version} updated for ${updated.classDisplayName} · ${updated.subjectName}.`,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return outcome.value;
+  }
+
+  async saveAssessmentMarks(
+    actor: AuthSessionUser,
+    assessmentId: string,
+    rawBody: unknown
+  ): Promise<AssessmentDTO> {
+    assertTeacherRole(actor, this.authzErrorFactory);
+    const parsed = marksEntryBulkSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid marks entries.'
+      );
+    }
+    const existing = await this.repo.getAssessment(actor.schoolId, assessmentId);
+    if (!existing) {
+      throw new AuthServiceError(404, 'ASSESSMENT_NOT_FOUND', 'Assessment was not found.');
+    }
+    if (existing.status === 'published') {
+      throw new AuthServiceError(
+        409,
+        'ASSESSMENT_PUBLISHED_IMMUTABLE',
+        'Published results cannot be overwritten. Use the authorized correction request workflow.'
+      );
+    }
+    if (existing.status !== 'draft') {
+      throw new AuthServiceError(
+        409,
+        'ASSESSMENT_LOCKED',
+        'Marks cannot be modified after submission unless returned to draft by an administrator.'
+      );
+    }
+    await this.assertTeacherAuthorizedForAssessmentSubject(
+      actor,
+      existing.classId,
+      existing.subjectId,
+      existing.academicYearId
+    );
+
+    const rosterPage = await this.repo.listStudentsPaginated({
+      schoolId: actor.schoolId,
+      classId: existing.classId,
+      academicYear: existing.academicYearLabel,
+      enrollmentStatus: 'active',
+      limit: 200,
+    });
+    const rosterById = new Map(rosterPage.items.map((s) => [s.studentId, s]));
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const validatedEntries: AssessmentMarkEntryDTO[] = [];
+
+    for (const item of parsed.data.entries) {
+      const student = rosterById.get(item.studentId);
+      if (!student) {
+        throw new AuthServiceError(
+          400,
+          'STUDENT_NOT_IN_CLASS',
+          'One or more students do not belong to this active class roster.'
+        );
+      }
+      const check = validateMarkAgainstAssessment(
+        { status: item.status, marksObtained: item.marksObtained },
+        existing
+      );
+      if (!check.valid) {
+        throw new AuthServiceError(400, 'INVALID_MARKS', check.reason || 'Invalid marks value.');
+      }
+      validatedEntries.push({
+        assessmentId: existing.id,
+        schoolId: actor.schoolId,
+        classId: existing.classId,
+        studentId: student.studentId,
+        studentName: student.displayName,
+        admissionCode: student.admissionCode,
+        rollNumber: student.rollNumber,
+        status: item.status,
+        marksObtained: item.status === 'present' ? roundTwoDecimals(item.marksObtained!) : null,
+        remarks: item.remarks?.trim() || undefined,
+        updatedAtIso: nowIso,
+        updatedByUid: actor.uid,
+        updatedByName: actor.displayName,
+      });
+    }
+
+    const prevMarks = await this.repo.listMarksForAssessment(actor.schoolId, assessmentId);
+    const mergedMap = new Map(prevMarks.map((m) => [m.studentId, m]));
+    for (const entry of validatedEntries) mergedMap.set(entry.studentId, entry);
+    const mergedList = Array.from(mergedMap.values());
+    const totalStudentsCount = rosterPage.items.length;
+    const agg = computeAssessmentAggregates(mergedList, totalStudentsCount);
+
+    const updatedAssessment: AssessmentDTO = {
+      ...existing,
+      version: existing.version + 1,
+      totalStudentsCount,
+      ...agg,
+      updatedAtIso: nowIso,
+    };
+
+    const outcome = await this.repo.saveAssessmentMarksAtomic({
+      assessment: updatedAssessment,
+      entries: validatedEntries,
+      historyEntry: this.buildAssessmentHistoryEntry({
+        assessment: updatedAssessment,
+        action: 'marks_saved',
+        summary: `Saved ${validatedEntries.length} mark entry/entries (${agg.enteredCount}/${totalStudentsCount} entered, ${agg.missingCount} missing).`,
+        actor,
+        nowIso,
+      }),
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: actor.schoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: `Saved marks for "${updatedAssessment.title}"`,
+        entityType: 'assessment',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: `Updated ${validatedEntries.length} student row(s); missing: ${agg.missingCount}, absent: ${agg.absentCount}, exempt: ${agg.exemptCount}.`,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return outcome.value;
+  }
+
+  async submitAssessment(actor: AuthSessionUser, assessmentId: string): Promise<AssessmentDTO> {
+    assertTeacherRole(actor, this.authzErrorFactory);
+    const existing = await this.repo.getAssessment(actor.schoolId, assessmentId);
+    if (!existing) {
+      throw new AuthServiceError(404, 'ASSESSMENT_NOT_FOUND', 'Assessment was not found.');
+    }
+    if (!canTransitionAssessmentStatus(existing.status, 'submitted', actor.role)) {
+      throw new AuthServiceError(
+        409,
+        'INVALID_STATE_TRANSITION',
+        `Cannot submit assessment from "${existing.status}" status.`
+      );
+    }
+    await this.assertTeacherAuthorizedForAssessmentSubject(
+      actor,
+      existing.classId,
+      existing.subjectId,
+      existing.academicYearId
+    );
+    if (existing.totalStudentsCount > 0 && existing.enteredCount === 0) {
+      throw new AuthServiceError(
+        400,
+        'NO_MARKS_ENTERED',
+        'Enter at least one student mark (or absent/exempt status) before submitting.'
+      );
+    }
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const updated: AssessmentDTO = {
+      ...existing,
+      status: 'submitted',
+      version: existing.version + 1,
+      submittedAtIso: nowIso,
+      submittedByUid: actor.uid,
+      submittedByName: actor.displayName,
+      updatedAtIso: nowIso,
+    };
+
+    const outcome = await this.repo.saveAssessmentAtomic({
+      assessment: updated,
+      historyEntry: this.buildAssessmentHistoryEntry({
+        assessment: updated,
+        action: 'submitted',
+        summary: `Submitted for administrator review (${updated.enteredCount}/${updated.totalStudentsCount} entered, ${updated.missingCount} missing).`,
+        actor,
+        nowIso,
+      }),
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: actor.schoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: `Submitted assessment "${updated.title}"`,
+        entityType: 'assessment',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: `${updated.classDisplayName} · ${updated.subjectName} submitted for review.`,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return outcome.value;
+  }
+
+  async listAssessmentHistoryForStaff(
+    actor: AuthSessionUser,
+    schoolId: string,
+    assessmentId: string,
+    limit = 60
+  ): Promise<AssessmentHistoryEntryDTO[]> {
+    const isAdmin = actor.role === 'school_admin' || actor.role === 'super_admin';
+    const scopedSchoolId = isAdmin ? this.assertAdmin(actor, schoolId) : actor.schoolId;
+    const existing = await this.repo.getAssessment(scopedSchoolId, assessmentId);
+    if (!existing) {
+      throw new AuthServiceError(404, 'ASSESSMENT_NOT_FOUND', 'Assessment was not found.');
+    }
+    if (!isAdmin) {
+      await this.assertTeacherAuthorizedForAssessmentSubject(
+        actor,
+        existing.classId,
+        existing.subjectId,
+        existing.academicYearId
+      );
+    }
+    return this.repo.listAssessmentHistory(scopedSchoolId, assessmentId, limit);
+  }
+
+  // --- Admin Assessment Oversight, Review & Publish ---
+
+  async listAdminAssessments(
+    actor: AuthSessionUser,
+    schoolId: string,
+    filters: {
+      academicYearId?: string;
+      termId?: AssessmentTermId;
+      classId?: string;
+      subjectId?: string;
+      status?: AssessmentStatus;
+      limit?: number;
+    }
+  ): Promise<AssessmentDTO[]> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    return this.repo.listAssessments({
+      schoolId: scopedSchoolId,
+      ...filters,
+      limit: filters.limit ?? 120,
+    });
+  }
+
+  async reviewAssessment(
+    actor: AuthSessionUser,
+    schoolId: string,
+    assessmentId: string,
+    rawBody: unknown
+  ): Promise<AssessmentDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = assessmentReviewSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid review decision.'
+      );
+    }
+    const existing = await this.repo.getAssessment(scopedSchoolId, assessmentId);
+    if (!existing) {
+      throw new AuthServiceError(404, 'ASSESSMENT_NOT_FOUND', 'Assessment was not found.');
+    }
+    const targetStatus: AssessmentStatus = parsed.data.decision === 'approve' ? 'reviewed' : 'draft';
+    if (!canTransitionAssessmentStatus(existing.status, targetStatus, actor.role)) {
+      throw new AuthServiceError(
+        409,
+        'INVALID_STATE_TRANSITION',
+        `Cannot move assessment from "${existing.status}" to "${targetStatus}".`
+      );
+    }
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const updated: AssessmentDTO = {
+      ...existing,
+      status: targetStatus,
+      version: existing.version + 1,
+      lastReviewNote: parsed.data.note?.trim() || undefined,
+      reviewedAtIso: nowIso,
+      reviewedByUid: actor.uid,
+      reviewedByName: actor.displayName,
+      updatedAtIso: nowIso,
+    };
+
+    const outcome = await this.repo.saveAssessmentAtomic({
+      assessment: updated,
+      historyEntry: this.buildAssessmentHistoryEntry({
+        assessment: updated,
+        action: parsed.data.decision === 'approve' ? 'reviewed_approved' : 'reviewed_rejected',
+        summary:
+          parsed.data.decision === 'approve'
+            ? `Approved during review${updated.lastReviewNote ? `: ${updated.lastReviewNote}` : '.'}`
+            : `Returned to draft for revision: ${updated.lastReviewNote}`,
+        actor,
+        nowIso,
+      }),
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: scopedSchoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action:
+          parsed.data.decision === 'approve'
+            ? `Reviewed & approved "${updated.title}"`
+            : `Returned "${updated.title}" to draft`,
+        entityType: 'assessment',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: `${updated.classDisplayName} · ${updated.subjectName}.`,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return outcome.value;
+  }
+
+  async publishAssessment(
+    actor: AuthSessionUser,
+    schoolId: string,
+    assessmentId: string,
+    notifyParents = true
+  ): Promise<{
+    assessment: AssessmentDTO;
+    notifications: { createdCount: number; skippedDuplicates: number; skippedByPreference: number };
+  }> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const existing = await this.repo.getAssessment(scopedSchoolId, assessmentId);
+    if (!existing) {
+      throw new AuthServiceError(404, 'ASSESSMENT_NOT_FOUND', 'Assessment was not found.');
+    }
+    if (existing.status === 'published') {
+      const notifications = notifyParents
+        ? await this.notifyParentsOfAcademicEvent({
+            schoolId: scopedSchoolId,
+            classId: existing.classId,
+            entityType: 'assessment',
+            entityId: existing.id,
+            dedupeSuffix: `v${existing.version}`,
+            title: `Results published: ${existing.subjectName}`,
+            body: `Published assessment results for ${existing.termLabel} are now available inside VDA Connect.`,
+            nowMs: this.now(),
+          })
+        : { createdCount: 0, skippedDuplicates: 0, skippedByPreference: 0 };
+      return { assessment: existing, notifications };
+    }
+    if (!canTransitionAssessmentStatus(existing.status, 'published', actor.role)) {
+      throw new AuthServiceError(
+        409,
+        'INVALID_STATE_TRANSITION',
+        `Assessment must be reviewed before publishing (current status: "${existing.status}").`
+      );
+    }
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const updated: AssessmentDTO = {
+      ...existing,
+      status: 'published',
+      version: existing.version + 1,
+      publishedAtIso: nowIso,
+      publishedByUid: actor.uid,
+      publishedByName: actor.displayName,
+      updatedAtIso: nowIso,
+    };
+
+    const outcome = await this.repo.saveAssessmentAtomic({
+      assessment: updated,
+      historyEntry: this.buildAssessmentHistoryEntry({
+        assessment: updated,
+        action: 'published',
+        summary: `Published assessment results (${updated.enteredCount}/${updated.totalStudentsCount} entered, ${updated.missingCount} missing).`,
+        actor,
+        nowIso,
+      }),
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: scopedSchoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: `Published assessment "${updated.title}"`,
+        entityType: 'assessment',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: `${updated.classDisplayName} · ${updated.subjectName} · ${updated.termLabel}.`,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    this.invalidateProgressCacheForSchool(scopedSchoolId);
+
+    const notifications = notifyParents
+      ? await this.notifyParentsOfAcademicEvent({
+          schoolId: scopedSchoolId,
+          classId: updated.classId,
+          entityType: 'assessment',
+          entityId: updated.id,
+          dedupeSuffix: `v${updated.version}`,
+          title: `Results published: ${updated.subjectName}`,
+          body: `Published assessment results for ${updated.termLabel} are now available inside VDA Connect.`,
+          nowMs,
+        })
+      : { createdCount: 0, skippedDuplicates: 0, skippedByPreference: 0 };
+
+    return { assessment: outcome.value, notifications };
+  }
+
+  // --- Authorized Correction Requests Workflow (for Published Results) ---
+
+  async createResultCorrectionRequest(
+    actor: AuthSessionUser,
+    assessmentId: string,
+    rawBody: unknown
+  ): Promise<ResultCorrectionRequestDTO> {
+    assertTeacherRole(actor, this.authzErrorFactory);
+    const parsed = assessmentCorrectionRequestCreateSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid correction request.'
+      );
+    }
+    const assessment = await this.repo.getAssessment(actor.schoolId, assessmentId);
+    if (!assessment) {
+      throw new AuthServiceError(404, 'ASSESSMENT_NOT_FOUND', 'Assessment was not found.');
+    }
+    if (assessment.status !== 'published') {
+      throw new AuthServiceError(
+        409,
+        'CORRECTION_NOT_REQUIRED',
+        'Only published assessments use the formal correction request workflow.'
+      );
+    }
+    await this.assertTeacherAuthorizedForAssessmentSubject(
+      actor,
+      assessment.classId,
+      assessment.subjectId,
+      assessment.academicYearId
+    );
+    const check = validateMarkAgainstAssessment(
+      { status: parsed.data.requestedStatus, marksObtained: parsed.data.requestedMarks },
+      assessment
+    );
+    if (!check.valid) {
+      throw new AuthServiceError(400, 'INVALID_MARKS', check.reason || 'Invalid correction marks.');
+    }
+
+    const marks = await this.repo.listMarksForAssessment(actor.schoolId, assessmentId);
+    const prev = marks.find((m) => m.studentId === parsed.data.studentId);
+    const student = await this.repo.getStudent(parsed.data.studentId, actor.schoolId);
+    if (!student || student.classId !== assessment.classId) {
+      throw new AuthServiceError(404, 'STUDENT_NOT_FOUND', 'Student was not found in this assessment class.');
+    }
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const reqDoc: ResultCorrectionRequestDTO = {
+      id: generateRandomId('corr'),
+      schoolId: actor.schoolId,
+      assessmentId: assessment.id,
+      assessmentTitle: assessment.title,
+      classId: assessment.classId,
+      classDisplayName: assessment.classDisplayName,
+      subjectId: assessment.subjectId,
+      subjectName: assessment.subjectName,
+      studentId: student.studentId,
+      studentName: student.displayName,
+      previousStatus: prev?.status ?? 'absent',
+      previousMarks: prev?.marksObtained ?? null,
+      requestedStatus: parsed.data.requestedStatus,
+      requestedMarks:
+        parsed.data.requestedStatus === 'present'
+          ? roundTwoDecimals(parsed.data.requestedMarks!)
+          : null,
+      requestedRemarks: parsed.data.requestedRemarks?.trim() || undefined,
+      reason: parsed.data.reason.trim(),
+      status: 'pending',
+      requestedByUid: actor.uid,
+      requestedByName: actor.displayName,
+      createdAtIso: nowIso,
+    };
+
+    const outcome = await this.repo.createResultCorrectionAtomic(reqDoc, {
+      id: generateRandomId('aud'),
+      schoolId: actor.schoolId,
+      actorRole: actor.role,
+      actorName: actor.displayName,
+      action: `Requested result correction`,
+      entityType: 'assessment',
+      timestampLabel: formatShortTimestamp(nowMs),
+      summary: `${assessment.title} · ${student.displayName}: ${reqDoc.reason}`,
+      createdAtMs: nowMs,
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+    return outcome.value;
+  }
+
+  async listCorrectionRequests(
+    actor: AuthSessionUser,
+    schoolId: string,
+    status?: CorrectionRequestStatus
+  ): Promise<ResultCorrectionRequestDTO[]> {
+    if (actor.role === 'teacher') {
+      return this.repo.listResultCorrections({
+        schoolId: actor.schoolId,
+        requestedByUid: actor.uid,
+        status,
+        limit: 80,
+      });
+    }
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    return this.repo.listResultCorrections({
+      schoolId: scopedSchoolId,
+      status,
+      limit: 100,
+    });
+  }
+
+  async reviewResultCorrectionRequest(
+    actor: AuthSessionUser,
+    schoolId: string,
+    requestId: string,
+    rawBody: unknown
+  ): Promise<ResultCorrectionRequestDTO> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = assessmentCorrectionReviewSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid correction review decision.'
+      );
+    }
+    const reqDoc = await this.repo.getResultCorrection(scopedSchoolId, requestId);
+    if (!reqDoc) {
+      throw new AuthServiceError(404, 'CORRECTION_NOT_FOUND', 'Correction request was not found.');
+    }
+    if (reqDoc.status !== 'pending') {
+      throw new AuthServiceError(
+        409,
+        'CORRECTION_ALREADY_RESOLVED',
+        `This correction request has already been ${reqDoc.status}.`
+      );
+    }
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const resolved: ResultCorrectionRequestDTO = {
+      ...reqDoc,
+      status: parsed.data.decision === 'approve' ? 'approved' : 'rejected',
+      reviewedByUid: actor.uid,
+      reviewedByName: actor.displayName,
+      reviewNote: parsed.data.note?.trim() || undefined,
+      reviewedAtIso: nowIso,
+    };
+
+    if (parsed.data.decision === 'reject') {
+      const outcome = await this.repo.resolveResultCorrectionAtomic({
+        request: resolved,
+        audit: {
+          id: generateRandomId('aud'),
+          schoolId: scopedSchoolId,
+          actorRole: actor.role,
+          actorName: actor.displayName,
+          action: 'Rejected result correction request',
+          entityType: 'assessment',
+          timestampLabel: formatShortTimestamp(nowMs),
+          summary: `${reqDoc.assessmentTitle} · ${reqDoc.studentName}: ${resolved.reviewNote}`,
+          createdAtMs: nowMs,
+        },
+      });
+      if (!outcome.ok) {
+        throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+      }
+      return outcome.value;
+    }
+
+    // Approve & apply atomically
+    const [assessment, student, existingMarks] = await Promise.all([
+      this.repo.getAssessment(scopedSchoolId, reqDoc.assessmentId),
+      this.repo.getStudent(reqDoc.studentId, scopedSchoolId),
+      this.repo.listMarksForAssessment(scopedSchoolId, reqDoc.assessmentId),
+    ]);
+    if (!assessment || !student) {
+      throw new AuthServiceError(404, 'ASSESSMENT_NOT_FOUND', 'Linked assessment or student record is missing.');
+    }
+
+    const updatedMark: AssessmentMarkEntryDTO = {
+      assessmentId: assessment.id,
+      schoolId: scopedSchoolId,
+      classId: assessment.classId,
+      studentId: student.studentId,
+      studentName: student.displayName,
+      admissionCode: student.admissionCode,
+      rollNumber: student.rollNumber,
+      status: reqDoc.requestedStatus,
+      marksObtained: reqDoc.requestedMarks,
+      remarks: reqDoc.requestedRemarks,
+      updatedAtIso: nowIso,
+      updatedByUid: actor.uid,
+      updatedByName: actor.displayName,
+    };
+    const mergedMarks = [
+      ...existingMarks.filter((m) => m.studentId !== student.studentId),
+      updatedMark,
+    ];
+    const agg = computeAssessmentAggregates(mergedMarks, assessment.totalStudentsCount);
+    const updatedAssessment: AssessmentDTO = {
+      ...assessment,
+      ...agg,
+      version: assessment.version + 1,
+      updatedAtIso: nowIso,
+    };
+    const historyEntry = this.buildAssessmentHistoryEntry({
+      assessment: updatedAssessment,
+      action: 'correction_applied',
+      summary: `Approved correction for ${student.displayName}: ${reqDoc.reason}`,
+      actor,
+      nowIso,
+    });
+
+    const outcome = await this.repo.resolveResultCorrectionAtomic({
+      request: resolved,
+      updatedAssessment,
+      updatedMark,
+      historyEntry,
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: scopedSchoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: 'Approved & applied published result correction',
+        entityType: 'assessment',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: `${assessment.title} · ${student.displayName} updated to v${updatedAssessment.version}.`,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!outcome.ok) {
+      throw new AuthServiceError(outcome.statusCode, outcome.code, outcome.message);
+    }
+
+    this.invalidateProgressCacheForSchool(scopedSchoolId, student.studentId);
+
+    if (parsed.data.notifyParents) {
+      await this.notifyParentsOfAcademicEvent({
+        schoolId: scopedSchoolId,
+        classId: assessment.classId,
+        specificStudentId: student.studentId,
+        entityType: 'assessment',
+        entityId: assessment.id,
+        dedupeSuffix: `corr:${resolved.id}`,
+        title: `Result updated: ${assessment.subjectName}`,
+        body: `An authorized correction was applied to a published assessment result. Sign in to VDA Connect to view the updated record.`,
+        nowMs,
+      });
+    }
+
+    return outcome.value;
+  }
+
+  // --- Report Card Generation, Publication & Server-Mediated PDF Download ---
+
+  async listAdminReportCards(
+    actor: AuthSessionUser,
+    schoolId: string,
+    filters: { classId?: string; termId?: AssessmentTermId; status?: ReportCardStatus; limit?: number }
+  ): Promise<ReportCardDTO[]> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    return this.repo.listReportCards({
+      schoolId: scopedSchoolId,
+      ...filters,
+      limit: filters.limit ?? 100,
+    });
+  }
+
+  async generateReportCards(
+    actor: AuthSessionUser,
+    schoolId: string,
+    rawBody: unknown
+  ): Promise<{ generated: ReportCardDTO[]; notificationsCreated: number }> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = reportCardGenerateSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new AuthServiceError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Invalid report card generation request.'
+      );
+    }
+
+    const [cls, year, school, gradingCfg, publishedAssessments, rosterPage] = await Promise.all([
+      this.repo.getClass(scopedSchoolId, parsed.data.classId),
+      this.repo.getAcademicYear(scopedSchoolId, parsed.data.academicYearId),
+      this.repo.getSchool(scopedSchoolId),
+      this.resolveGradingConfig(scopedSchoolId, parsed.data.academicYearId),
+      this.repo.listAssessments({
+        schoolId: scopedSchoolId,
+        academicYearId: parsed.data.academicYearId,
+        termId: parsed.data.termId,
+        classId: parsed.data.classId,
+        status: 'published',
+        limit: 200,
+      }),
+      this.repo.listStudentsPaginated({
+        schoolId: scopedSchoolId,
+        classId: parsed.data.classId,
+        enrollmentStatus: 'active',
+        limit: 200,
+      }),
+    ]);
+
+    if (!cls || !year || !school) {
+      throw new AuthServiceError(404, 'NOT_FOUND', 'Selected class or academic year was not found.');
+    }
+    if (publishedAssessments.length === 0) {
+      throw new AuthServiceError(
+        400,
+        'NO_PUBLISHED_ASSESSMENTS',
+        'No published assessments exist for this class and term yet.'
+      );
+    }
+
+    const requestedSet =
+      parsed.data.studentIds && parsed.data.studentIds.length > 0
+        ? new Set(parsed.data.studentIds)
+        : null;
+    const students = rosterPage.items.filter(
+      (s) => s.academicYear === year.label && (!requestedSet || requestedSet.has(s.studentId))
+    );
+    if (students.length === 0) {
+      throw new AuthServiceError(400, 'NO_STUDENTS_FOUND', 'No active students matched this class/selection.');
+    }
+
+    // Load marks for all published assessments in parallel (no N+1 per student!)
+    const marksLists = await Promise.all(
+      publishedAssessments.map((a) => this.repo.listMarksForAssessment(scopedSchoolId, a.id))
+    );
+    const marksByAssessmentAndStudent = new Map<string, AssessmentMarkEntryDTO>();
+    for (const list of marksLists) {
+      for (const m of list) {
+        marksByAssessmentAndStudent.set(`${m.assessmentId}:${m.studentId}`, m);
+      }
+    }
+
+    const existingCards = await this.repo.listReportCards({
+      schoolId: scopedSchoolId,
+      classId: cls.id,
+      termId: parsed.data.termId,
+      limit: 200,
+    });
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const generated: ReportCardDTO[] = [];
+    let notificationsCreated = 0;
+
+    for (const student of students) {
+      // Group assessments by subject cleanly
+      const bySubject = new Map<
+        string,
+        {
+          subjectId: string;
+          subjectName: string;
+          items: Array<{
+            maxMarks: number;
+            passingMarks: number;
+            entryStatus: 'present' | 'absent' | 'exempt' | 'missing';
+            marksObtained: number | null;
+            resultStatus: 'pass' | 'fail' | 'absent' | 'exempt' | 'incomplete';
+            remarks?: string;
+          }>;
+        }
+      >();
+      const allEvalItems: Array<{
+        maxMarks: number;
+        entryStatus: 'present' | 'absent' | 'exempt' | 'missing';
+        marksObtained: number | null;
+        resultStatus: 'pass' | 'fail' | 'absent' | 'exempt' | 'incomplete';
+      }> = [];
+
+      for (const asmt of publishedAssessments) {
+        const entry = marksByAssessmentAndStudent.get(`${asmt.id}:${student.studentId}`);
+        const ev = evaluateSingleAssessmentResult(entry, asmt, gradingCfg);
+        allEvalItems.push({
+          maxMarks: asmt.maxMarks,
+          entryStatus: ev.entryStatus,
+          marksObtained: ev.marksObtained,
+          resultStatus: ev.resultStatus,
+        });
+        const bucket = bySubject.get(asmt.subjectId) ?? {
+          subjectId: asmt.subjectId,
+          subjectName: asmt.subjectName,
+          items: [],
+        };
+        bucket.items.push({
+          maxMarks: asmt.maxMarks,
+          passingMarks: asmt.passingMarks,
+          entryStatus: ev.entryStatus,
+          marksObtained: ev.marksObtained,
+          resultStatus: ev.resultStatus,
+          remarks: entry?.remarks,
+        });
+        bySubject.set(asmt.subjectId, bucket);
+      }
+
+      const subjectRows: ReportCardSubjectRowDTO[] = Array.from(bySubject.values())
+        .sort((a, b) => a.subjectName.localeCompare(b.subjectName))
+        .map((sub) => {
+          const agg = aggregateEvaluatedResults(sub.items, gradingCfg);
+          const status =
+            agg.scoredAssessments === 0 && agg.absentCount > 0 && agg.missingCount === 0
+              ? 'absent'
+              : agg.scoredAssessments === 0 && agg.exemptCount > 0 && agg.missingCount === 0 && agg.absentCount === 0
+              ? 'exempt'
+              : agg.resultStatus;
+          return {
+            subjectId: sub.subjectId,
+            subjectName: sub.subjectName,
+            marksObtained: agg.scoredAssessments > 0 ? agg.totalMarksObtained : null,
+            maxMarks: agg.totalMaxMarks || sub.items.reduce((s, i) => s + i.maxMarks, 0),
+            passingMarks: roundTwoDecimals(sub.items.reduce((s, i) => s + i.passingMarks, 0)),
+            percentage: agg.percentage,
+            grade: agg.grade,
+            status,
+            assessmentCount: agg.totalAssessments,
+            missingCount: agg.missingCount,
+            remarks: sub.items.map((i) => i.remarks).filter(Boolean).join(' · ') || undefined,
+          };
+        });
+
+      const overall = aggregateEvaluatedResults(allEvalItems, gradingCfg);
+      const priorForStudent = existingCards.filter((c) => c.studentId === student.studentId);
+      const nextVersion =
+        priorForStudent.length > 0 ? Math.max(...priorForStudent.map((c) => c.version)) + 1 : 1;
+      const supersededIds = parsed.data.publishImmediately
+        ? priorForStudent.filter((c) => c.status === 'published').map((c) => c.id)
+        : [];
+
+      const rcId = generateRandomId('rc');
+      const rcBase = {
+        id: rcId,
+        schoolId: scopedSchoolId,
+        academicYearId: year.id,
+        academicYearLabel: year.label,
+        termId: parsed.data.termId,
+        termLabel: ASSESSMENT_TERM_LABELS[parsed.data.termId],
+        classId: cls.id,
+        classDisplayName: cls.displayName,
+        studentId: student.studentId,
+        studentName: student.displayName,
+        admissionCode: student.admissionCode,
+        rollNumber: student.rollNumber,
+        version: nextVersion,
+        status: parsed.data.publishImmediately ? ('published' as const) : ('draft' as const),
+        subjects: subjectRows,
+        totalMarksObtained: overall.totalMarksObtained,
+        totalMaxMarks: overall.totalMaxMarks,
+        overallPercentage: overall.percentage,
+        overallGrade: overall.grade,
+        resultStatus: overall.resultStatus,
+        isComplete: overall.isComplete,
+        absentCount: overall.absentCount,
+        exemptCount: overall.exemptCount,
+        missingAssessmentsCount: overall.missingCount,
+        teacherRemarks: parsed.data.teacherRemarks?.trim() || undefined,
+        adminRemarks: parsed.data.adminRemarks?.trim() || undefined,
+        generatedAtIso: nowIso,
+        generatedByUid: actor.uid,
+        generatedByName: actor.displayName,
+        publishedAtIso: parsed.data.publishImmediately ? nowIso : undefined,
+        publishedByUid: parsed.data.publishImmediately ? actor.uid : undefined,
+        publishedByName: parsed.data.publishImmediately ? actor.displayName : undefined,
+      };
+      const pdfBytes = generateReportCardPdf(rcBase, {
+        name: school.name,
+        motto: school.motto,
+        location: school.location,
+        contactEmail: school.contactEmail,
+        contactPhone: school.contactPhone,
+      });
+      const pdfSha256 = crypto.createHash('sha256').update(pdfBytes).digest('hex');
+      const reportCard: ReportCardDTO = {
+        ...rcBase,
+        pdfSha256,
+        pdfSizeBytes: pdfBytes.byteLength,
+        downloadPath: `/api/report-cards/${rcId}/download`,
+      };
+
+      const saved = await this.repo.saveReportCardAtomic({
+        reportCard,
+        pdfBytes,
+        supersededIds,
+        audit: {
+          id: generateRandomId('aud'),
+          schoolId: scopedSchoolId,
+          actorRole: actor.role,
+          actorName: actor.displayName,
+          action: parsed.data.publishImmediately
+            ? `Generated & published report card (${reportCard.termLabel})`
+            : `Generated draft report card (${reportCard.termLabel})`,
+          entityType: 'report_card',
+          timestampLabel: formatShortTimestamp(nowMs),
+          summary: `${student.displayName} (${cls.displayName}) · v${nextVersion}.`,
+          createdAtMs: nowMs,
+        },
+      });
+      if (saved.ok) {
+        generated.push(saved.value);
+        this.invalidateProgressCacheForSchool(scopedSchoolId, student.studentId);
+        if (parsed.data.publishImmediately && parsed.data.notifyParents) {
+          const ntf = await this.notifyParentsOfAcademicEvent({
+            schoolId: scopedSchoolId,
+            classId: cls.id,
+            specificStudentId: student.studentId,
+            entityType: 'report_card',
+            entityId: saved.value.id,
+            dedupeSuffix: `v${saved.value.version}`,
+            title: `Report card published (${reportCard.termLabel})`,
+            body: `An official ${reportCard.termLabel} report card is now ready to download in VDA Connect.`,
+            nowMs,
+          });
+          notificationsCreated += ntf.createdCount;
+        }
+      }
+    }
+
+    return { generated, notificationsCreated };
+  }
+
+  async publishReportCard(
+    actor: AuthSessionUser,
+    schoolId: string,
+    reportCardId: string,
+    rawBody: unknown
+  ): Promise<{
+    reportCard: ReportCardDTO;
+    notifications: { createdCount: number; skippedDuplicates: number; skippedByPreference: number };
+  }> {
+    const scopedSchoolId = this.assertAdmin(actor, schoolId);
+    const parsed = reportCardPublishSchema.safeParse(rawBody ?? {});
+    if (!parsed.success) {
+      throw new AuthServiceError(400, 'VALIDATION_ERROR', 'Invalid report card publish payload.');
+    }
+    const existing = await this.repo.getReportCard(scopedSchoolId, reportCardId);
+    if (!existing) {
+      throw new AuthServiceError(404, 'REPORT_CARD_NOT_FOUND', 'Report card was not found.');
+    }
+    if (existing.status === 'superseded') {
+      throw new AuthServiceError(
+        409,
+        'REPORT_CARD_SUPERSEDED',
+        'Superseded report cards are archived and cannot be republished.'
+      );
+    }
+
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    if (existing.status === 'published') {
+      const notifications = parsed.data.notifyParents
+        ? await this.notifyParentsOfAcademicEvent({
+            schoolId: scopedSchoolId,
+            classId: existing.classId,
+            specificStudentId: existing.studentId,
+            entityType: 'report_card',
+            entityId: existing.id,
+            dedupeSuffix: `v${existing.version}`,
+            title: `Report card published (${existing.termLabel})`,
+            body: `An official ${existing.termLabel} report card is now ready to download in VDA Connect.`,
+            nowMs,
+          })
+        : { createdCount: 0, skippedDuplicates: 0, skippedByPreference: 0 };
+      return { reportCard: existing, notifications };
+    }
+
+    const [school, priorCards] = await Promise.all([
+      this.repo.getSchool(scopedSchoolId),
+      this.repo.listReportCards({
+        schoolId: scopedSchoolId,
+        studentId: existing.studentId,
+        termId: existing.termId,
+        status: 'published',
+        limit: 20,
+      }),
+    ]);
+    const supersededIds = priorCards.filter((c) => c.id !== existing.id).map((c) => c.id);
+
+    const rcBase = {
+      ...existing,
+      status: 'published' as const,
+      adminRemarks: parsed.data.adminRemarks?.trim() || existing.adminRemarks,
+      publishedAtIso: nowIso,
+      publishedByUid: actor.uid,
+      publishedByName: actor.displayName,
+    };
+    const pdfBytes = generateReportCardPdf(rcBase, {
+      name: school?.name || 'Vaishno Devi Academy',
+      motto: school?.motto,
+      location: school?.location,
+      contactEmail: school?.contactEmail,
+      contactPhone: school?.contactPhone,
+    });
+    const updated: ReportCardDTO = {
+      ...rcBase,
+      pdfSha256: crypto.createHash('sha256').update(pdfBytes).digest('hex'),
+      pdfSizeBytes: pdfBytes.byteLength,
+    };
+
+    const saved = await this.repo.saveReportCardAtomic({
+      reportCard: updated,
+      pdfBytes,
+      supersededIds,
+      audit: {
+        id: generateRandomId('aud'),
+        schoolId: scopedSchoolId,
+        actorRole: actor.role,
+        actorName: actor.displayName,
+        action: `Published report card (${updated.termLabel})`,
+        entityType: 'report_card',
+        timestampLabel: formatShortTimestamp(nowMs),
+        summary: `Published report card v${updated.version} for ${updated.studentName}.`,
+        createdAtMs: nowMs,
+      },
+    });
+    if (!saved.ok) {
+      throw new AuthServiceError(saved.statusCode, saved.code, saved.message);
+    }
+
+    this.invalidateProgressCacheForSchool(scopedSchoolId, updated.studentId);
+
+    const notifications = parsed.data.notifyParents
+      ? await this.notifyParentsOfAcademicEvent({
+          schoolId: scopedSchoolId,
+          classId: updated.classId,
+          specificStudentId: updated.studentId,
+          entityType: 'report_card',
+          entityId: updated.id,
+          dedupeSuffix: `v${updated.version}`,
+          title: `Report card published (${updated.termLabel})`,
+          body: `An official ${updated.termLabel} report card is now ready to download in VDA Connect.`,
+          nowMs,
+        })
+      : { createdCount: 0, skippedDuplicates: 0, skippedByPreference: 0 };
+
+    return { reportCard: saved.value, notifications };
+  }
+
+  async downloadReportCardPdf(
+    actor: AuthSessionUser,
+    reportCardId: string
+  ): Promise<{ fileName: string; bytes: Buffer }> {
+    const rc = await this.repo.getReportCard(actor.schoolId, reportCardId);
+    if (!rc || !isSameSchoolScope(actor.schoolId, rc.schoolId)) {
+      // 404 prevents leaking existence of report card IDs across schools
+      throw new AuthServiceError(404, 'REPORT_CARD_NOT_FOUND', 'Report card was not found.');
+    }
+
+    if (actor.role === 'school_admin' || actor.role === 'super_admin') {
+      // Authorized within same school (draft/published/superseded)
+    } else if (actor.role === 'parent') {
+      if (rc.status !== 'published') {
+        throw new AuthServiceError(403, 'FORBIDDEN', 'This report card is not published yet.');
+      }
+      const links = await this.repo.listApprovedParentLinks(actor.schoolId, actor.uid);
+      const isLinked = links.some(
+        (l) => l.verificationStatus === 'school_approved' && l.studentId === rc.studentId
+      );
+      if (!isLinked) {
+        throw new AuthServiceError(403, 'FORBIDDEN', 'You are not authorized to download this report card.');
+      }
+    } else {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'You are not authorized to download report cards.');
+    }
+
+    const bytes = await this.repo.getReportCardPdfBlob(rc.schoolId, rc.id);
+    if (!bytes) {
+      throw new AuthServiceError(404, 'REPORT_CARD_PDF_MISSING', 'Report card PDF file is unavailable.');
+    }
+
+    const safeCode = rc.admissionCode.replace(/[^A-Za-z0-9_-]/g, '_');
+    const safeTerm = rc.termId.replace(/[^A-Za-z0-9_-]/g, '_');
+    return {
+      fileName: `ReportCard_${safeCode}_${safeTerm}_v${rc.version}.pdf`,
+      bytes,
+    };
+  }
+
+  // --- Parent Academic Progress Dashboard (Published Data Only) ---
+
+  async listParentReportCards(
+    actor: AuthSessionUser,
+    studentId?: string
+  ): Promise<ReportCardDTO[]> {
+    if (actor.role !== 'parent') {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'Only parent accounts can access this endpoint.');
+    }
+    const links = await this.repo.listApprovedParentLinks(actor.schoolId, actor.uid);
+    const approvedIds = links
+      .filter((l) => l.verificationStatus === 'school_approved')
+      .map((l) => l.studentId);
+    if (approvedIds.length === 0) return [];
+    if (studentId && !approvedIds.includes(studentId)) {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'You are not linked to this student.');
+    }
+    return this.repo.listReportCards({
+      schoolId: actor.schoolId,
+      studentId,
+      studentIds: studentId ? undefined : approvedIds,
+      status: 'published',
+      limit: 60,
+    });
+  }
+
+  async getParentChildAcademicProgress(
+    actor: AuthSessionUser,
+    studentId: string
+  ): Promise<StudentAcademicProgressDTO> {
+    if (actor.role !== 'parent') {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'Only parent accounts can access this endpoint.');
+    }
+    const links = await this.repo.listApprovedParentLinks(actor.schoolId, actor.uid);
+    const isLinked = links.some(
+      (l) => l.verificationStatus === 'school_approved' && l.studentId === studentId
+    );
+    if (!isLinked) {
+      throw new AuthServiceError(403, 'FORBIDDEN', 'You are not linked to this student.');
+    }
+
+    const cacheKey = `${actor.schoolId}:${studentId}`;
+    const cached = this.parentProgressCache.get(cacheKey);
+    if (cached && cached.expiresAtMs > this.now()) {
+      return cached.value;
+    }
+
+    const student = await this.repo.getStudent(studentId, actor.schoolId);
+    if (!student || !isSameSchoolScope(actor.schoolId, student.schoolId)) {
+      throw new AuthServiceError(404, 'STUDENT_NOT_FOUND', 'Student record was not found.');
+    }
+
+    const [cls, publishedAssessments, studentMarks, reportCards] = await Promise.all([
+      this.repo.getClass(actor.schoolId, student.classId),
+      this.repo.listAssessments({
+        schoolId: actor.schoolId,
+        classId: student.classId,
+        status: 'published',
+        limit: 120,
+      }),
+      this.repo.listMarksForStudent(actor.schoolId, student.studentId),
+      this.repo.listReportCards({
+        schoolId: actor.schoolId,
+        studentId: student.studentId,
+        status: 'published',
+        limit: 30,
+      }),
+    ]);
+
+    const yearId = cls?.academicYearId ?? publishedAssessments[0]?.academicYearId ?? 'ay-2026-27';
+    const gradingConfig = await this.resolveGradingConfig(actor.schoolId, yearId);
+    const markByAssessment = new Map(studentMarks.map((m) => [m.assessmentId, m]));
+
+    const points: ProgressAssessmentPointDTO[] = [];
+    const bySubject = new Map<string, { subjectName: string; items: ProgressAssessmentPointDTO[] }>();
+    const byTerm = new Map<AssessmentTermId, ProgressAssessmentPointDTO[]>();
+
+    for (const asmt of [...publishedAssessments].sort((a, b) =>
+      a.assessmentDateIso.localeCompare(b.assessmentDateIso)
+    )) {
+      const entry = markByAssessment.get(asmt.id);
+      const ev = evaluateSingleAssessmentResult(entry, asmt, gradingConfig);
+      const point: ProgressAssessmentPointDTO = {
+        assessmentId: asmt.id,
+        title: asmt.title,
+        termId: asmt.termId,
+        termLabel: asmt.termLabel,
+        subjectId: asmt.subjectId,
+        subjectName: asmt.subjectName,
+        assessmentDateIso: asmt.assessmentDateIso,
+        maxMarks: asmt.maxMarks,
+        passingMarks: asmt.passingMarks,
+        entryStatus: ev.entryStatus,
+        marksObtained: ev.marksObtained,
+        percentage: ev.percentage,
+        grade: ev.grade,
+        resultStatus: ev.resultStatus,
+        remarks: entry?.remarks,
+      };
+      points.push(point);
+
+      const subBucket = bySubject.get(asmt.subjectId) ?? {
+        subjectName: asmt.subjectName,
+        items: [],
+      };
+      subBucket.items.push(point);
+      bySubject.set(asmt.subjectId, subBucket);
+
+      const termBucket = byTerm.get(asmt.termId) ?? [];
+      termBucket.push(point);
+      byTerm.set(asmt.termId, termBucket);
+    }
+
+    const subjects: ProgressSubjectSummaryDTO[] = Array.from(bySubject.entries())
+      .map(([subjectId, bucket]) => {
+        const agg = aggregateEvaluatedResults(bucket.items, gradingConfig);
+        const resultStatus: SubjectResultStatus =
+          agg.scoredAssessments === 0 && agg.absentCount > 0 && agg.missingCount === 0
+            ? 'absent'
+            : agg.scoredAssessments === 0 && agg.exemptCount > 0 && agg.missingCount === 0 && agg.absentCount === 0
+            ? 'exempt'
+            : agg.resultStatus;
+        return {
+          subjectId,
+          subjectName: bucket.subjectName,
+          scoredAssessments: agg.scoredAssessments,
+          totalAssessments: agg.totalAssessments,
+          absentCount: agg.absentCount,
+          exemptCount: agg.exemptCount,
+          missingCount: agg.missingCount,
+          marksObtained: agg.totalMarksObtained,
+          maxMarks: agg.totalMaxMarks,
+          percentage: agg.percentage,
+          grade: agg.grade,
+          resultStatus,
+        };
+      })
+      .sort((a, b) => a.subjectName.localeCompare(b.subjectName));
+
+    const termOrder: AssessmentTermId[] = ['term_1', 'term_2', 'term_3', 'final'];
+    const terms: ProgressTermSummaryDTO[] = termOrder
+      .filter((tid) => byTerm.has(tid))
+      .map((tid) => {
+        const agg = aggregateEvaluatedResults(byTerm.get(tid)!, gradingConfig);
+        return {
+          termId: tid,
+          termLabel: ASSESSMENT_TERM_LABELS[tid],
+          scoredAssessments: agg.scoredAssessments,
+          totalAssessments: agg.totalAssessments,
+          absentCount: agg.absentCount,
+          exemptCount: agg.exemptCount,
+          missingCount: agg.missingCount,
+          marksObtained: agg.totalMarksObtained,
+          maxMarks: agg.totalMaxMarks,
+          percentage: agg.percentage,
+          grade: agg.grade,
+          resultStatus: agg.resultStatus,
+          isComplete: agg.isComplete,
+        };
+      });
+
+    const overall = aggregateEvaluatedResults(points, gradingConfig);
+    const gradeInfo = resolveGradeFromPercentage(overall.percentage, gradingConfig);
+    const payload: StudentAcademicProgressDTO = {
+      student: {
+        studentId: student.studentId,
+        displayName: student.displayName,
+        admissionCode: student.admissionCode,
+        classId: student.classId,
+        classDisplayName: cls?.displayName ?? `${student.className} - ${student.sectionName}`,
+        rollNumber: student.rollNumber,
+        academicYear: student.academicYear,
+      },
+      gradingConfig,
+      summary: {
+        totalAssessments: overall.totalAssessments,
+        scoredAssessments: overall.scoredAssessments,
+        absentCount: overall.absentCount,
+        exemptCount: overall.exemptCount,
+        missingAssessmentsCount: overall.missingCount,
+        totalMarksObtained: overall.totalMarksObtained,
+        totalMaxMarks: overall.totalMaxMarks,
+        overallPercentage: overall.percentage,
+        overallGrade: overall.percentage === null ? overall.grade : gradeInfo.grade,
+        resultStatus: overall.resultStatus,
+        isComplete: overall.isComplete,
+      },
+      subjects,
+      terms,
+      assessments: points,
+      reportCards,
+    };
+
+    this.parentProgressCache.set(cacheKey, {
+      value: payload,
+      expiresAtMs: this.now() + PHASE3A_CACHE_TTL_MS,
+    });
+    return payload;
   }
 }

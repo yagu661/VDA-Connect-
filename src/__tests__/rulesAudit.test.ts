@@ -289,4 +289,58 @@ describe('Draft Firebase security rules & index consistency audit', () => {
       ])
     ).toBe(true);
   });
+
+  it('locks Phase 3C grading, assessments, marks, history, corrections, reportCards, PDF blobs, and Storage path', () => {
+    for (const pattern of [
+      /match \/gradingConfigs\/\{yearId\} \{[\s\S]*?\}/,
+      /match \/assessments\/\{assessmentId\} \{[\s\S]*?\}/,
+      /match \/assessmentMarks\/\{markId\} \{[\s\S]*?\}/,
+      /match \/assessmentHistory\/\{eventId\} \{[\s\S]*?\}/,
+      /match \/resultCorrections\/\{requestId\} \{[\s\S]*?\}/,
+      /match \/reportCards\/\{reportCardId\} \{[\s\S]*?\}/,
+    ]) {
+      const m = firestoreRules.match(pattern);
+      expect(m).not.toBeNull();
+      expect(m![0]).toContain('allow write: if false;');
+    }
+
+    const rcBlock = firestoreRules.match(/match \/reportCards\/\{reportCardId\} \{[\s\S]*?\}/);
+    expect(rcBlock![0]).toContain("resource.data.status == 'published'");
+    expect(rcBlock![0]).toContain('isApprovedParentOf(schoolId, resource.data.studentId)');
+
+    const blobBlock = firestoreRules.match(
+      /match \/reportCardBlobs\/\{reportCardId\} \{[\s\S]*?\n      \}/
+    );
+    expect(blobBlock).not.toBeNull();
+    expect(blobBlock![0]).toContain('allow read, write: if false;');
+
+    const storageRcBlock = storageRules.match(
+      /match \/schools\/\{schoolId\}\/report-cards\/\{reportCardId\}\/\{fileName\} \{[\s\S]*?\}/
+    );
+    expect(storageRcBlock).not.toBeNull();
+    expect(storageRcBlock![0]).toContain('allow read, write: if false;');
+
+    const hasIndex = (
+      collectionGroup: string,
+      fields: Array<[string, 'ASCENDING' | 'DESCENDING']>
+    ) =>
+      firestoreIndexes.indexes.some(
+        (idx) =>
+          idx.collectionGroup === collectionGroup &&
+          idx.fields.length === fields.length &&
+          fields.every(([fp, order], i) => idx.fields[i].fieldPath === fp && idx.fields[i].order === order)
+      );
+
+    expect(hasIndex('assessments', [['classId', 'ASCENDING'], ['termId', 'ASCENDING'], ['assessmentDateIso', 'DESCENDING']])).toBe(true);
+    expect(hasIndex('assessments', [['classId', 'ASCENDING'], ['status', 'ASCENDING'], ['assessmentDateIso', 'DESCENDING']])).toBe(true);
+    expect(hasIndex('assessments', [['academicYearId', 'ASCENDING'], ['status', 'ASCENDING'], ['assessmentDateIso', 'DESCENDING']])).toBe(true);
+    expect(hasIndex('assessments', [['teacherUid', 'ASCENDING'], ['assessmentDateIso', 'DESCENDING']])).toBe(true);
+    expect(hasIndex('assessmentMarks', [['assessmentId', 'ASCENDING'], ['rollNumber', 'ASCENDING']])).toBe(true);
+    expect(hasIndex('assessmentMarks', [['studentId', 'ASCENDING'], ['updatedAtIso', 'DESCENDING']])).toBe(true);
+    expect(hasIndex('assessmentHistory', [['assessmentId', 'ASCENDING'], ['version', 'DESCENDING']])).toBe(true);
+    expect(hasIndex('resultCorrections', [['status', 'ASCENDING'], ['createdAtIso', 'DESCENDING']])).toBe(true);
+    expect(hasIndex('resultCorrections', [['requestedByUid', 'ASCENDING'], ['createdAtIso', 'DESCENDING']])).toBe(true);
+    expect(hasIndex('reportCards', [['studentId', 'ASCENDING'], ['status', 'ASCENDING'], ['generatedAtIso', 'DESCENDING']])).toBe(true);
+    expect(hasIndex('reportCards', [['classId', 'ASCENDING'], ['termId', 'ASCENDING'], ['rollNumber', 'ASCENDING']])).toBe(true);
+  });
 });

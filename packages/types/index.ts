@@ -205,6 +205,7 @@ export interface NotificationPreferences {
   feeRemindersEnabled: boolean;
   timetableUpdatesEnabled?: boolean;
   calendarEventsEnabled?: boolean;
+  resultsUpdatesEnabled?: boolean;
   quietHoursEnabled: boolean;
   quietHoursStart: string; // "21:30"
   quietHoursEnd: string;   // "06:30"
@@ -248,7 +249,10 @@ export interface AuditLogEntry {
     | 'teacher_assignment'
     | 'timetable'
     | 'calendar_event'
-    | 'homework';
+    | 'homework'
+    | 'assessment'
+    | 'report_card'
+    | 'grading_config';
   timestampLabel: string;
   summary: string;
 }
@@ -887,7 +891,7 @@ export interface PersistedNotificationDTO {
   category: NotificationCategory;
   title: string;
   body: string;
-  entityType: 'timetable' | 'calendar_event' | 'homework' | 'system';
+  entityType: 'timetable' | 'calendar_event' | 'homework' | 'assessment' | 'report_card' | 'system';
   entityId: string;
   dedupeKey: string;
   relatedStudentId?: string;
@@ -1020,4 +1024,278 @@ export interface HomeworkReminderRunResult {
   skippedByPreference: number;
   skippedCompleted: number;
 }
+
+/** Phase 3C — Academic Progress, Assessment Management & Report Cards Types */
+
+export type AssessmentTermId = 'term_1' | 'term_2' | 'term_3' | 'final';
+
+export type AssessmentStatus = 'draft' | 'submitted' | 'reviewed' | 'published';
+
+export type MarkEntryStatus = 'present' | 'absent' | 'exempt';
+
+export type CorrectionRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export type ReportCardStatus = 'draft' | 'published' | 'superseded';
+
+export type SubjectResultStatus = 'pass' | 'fail' | 'absent' | 'exempt' | 'incomplete';
+
+export type OverallResultStatus = 'pass' | 'fail' | 'incomplete';
+
+export type AssessmentHistoryAction =
+  | 'created_draft'
+  | 'updated'
+  | 'marks_saved'
+  | 'submitted'
+  | 'reviewed_approved'
+  | 'reviewed_rejected'
+  | 'published'
+  | 'correction_applied';
+
+export interface GradeBandDTO {
+  minPercentage: number;
+  maxPercentage: number;
+  grade: string;
+  label: string;
+  pass: boolean;
+}
+
+export interface GradingConfigDTO {
+  schoolId: string;
+  academicYearId: string;
+  passPercentage: number;
+  bands: GradeBandDTO[];
+  updatedAtIso: string;
+  updatedByUid?: string;
+  updatedByName?: string;
+}
+
+export interface AssessmentDTO {
+  id: string;
+  schoolId: string;
+  academicYearId: string;
+  academicYearLabel: string;
+  termId: AssessmentTermId;
+  termLabel: string;
+  classId: string;
+  classDisplayName: string;
+  gradeName: string;
+  sectionName: string;
+  subjectId: string;
+  subjectName: string;
+  teacherUid: string;
+  teacherName: string;
+  title: string;
+  assessmentDateIso: string; // YYYY-MM-DD
+  maxMarks: number;
+  passingMarks: number;
+  status: AssessmentStatus;
+  version: number;
+  totalStudentsCount: number;
+  enteredCount: number;
+  absentCount: number;
+  exemptCount: number;
+  missingCount: number;
+  lastReviewNote?: string;
+  submittedAtIso?: string;
+  submittedByUid?: string;
+  submittedByName?: string;
+  reviewedAtIso?: string;
+  reviewedByUid?: string;
+  reviewedByName?: string;
+  publishedAtIso?: string;
+  publishedByUid?: string;
+  publishedByName?: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface AssessmentMarkEntryDTO {
+  assessmentId: string;
+  schoolId: string;
+  classId: string;
+  studentId: string;
+  studentName: string;
+  admissionCode: string;
+  rollNumber: number;
+  status: MarkEntryStatus;
+  marksObtained: number | null;
+  remarks?: string;
+  updatedAtIso: string;
+  updatedByUid: string;
+  updatedByName: string;
+}
+
+export interface AssessmentHistoryEntryDTO {
+  id: string;
+  schoolId: string;
+  assessmentId: string;
+  classId: string;
+  version: number;
+  action: AssessmentHistoryAction;
+  summary: string;
+  snapshotStatus: AssessmentStatus;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+  createdAtIso: string;
+}
+
+export interface ResultCorrectionRequestDTO {
+  id: string;
+  schoolId: string;
+  assessmentId: string;
+  assessmentTitle: string;
+  classId: string;
+  classDisplayName: string;
+  subjectId: string;
+  subjectName: string;
+  studentId: string;
+  studentName: string;
+  previousStatus: MarkEntryStatus;
+  previousMarks: number | null;
+  requestedStatus: MarkEntryStatus;
+  requestedMarks: number | null;
+  requestedRemarks?: string;
+  reason: string;
+  status: CorrectionRequestStatus;
+  requestedByUid: string;
+  requestedByName: string;
+  reviewedByUid?: string;
+  reviewedByName?: string;
+  reviewNote?: string;
+  createdAtIso: string;
+  reviewedAtIso?: string;
+}
+
+export interface ReportCardSubjectRowDTO {
+  subjectId: string;
+  subjectName: string;
+  marksObtained: number | null;
+  maxMarks: number;
+  passingMarks: number;
+  percentage: number | null;
+  grade: string;
+  status: SubjectResultStatus;
+  assessmentCount: number;
+  missingCount: number;
+  remarks?: string;
+}
+
+export interface ReportCardDTO {
+  id: string;
+  schoolId: string;
+  academicYearId: string;
+  academicYearLabel: string;
+  termId: AssessmentTermId;
+  termLabel: string;
+  classId: string;
+  classDisplayName: string;
+  studentId: string;
+  studentName: string;
+  admissionCode: string;
+  rollNumber: number;
+  version: number;
+  status: ReportCardStatus;
+  subjects: ReportCardSubjectRowDTO[];
+  totalMarksObtained: number;
+  totalMaxMarks: number;
+  overallPercentage: number | null;
+  overallGrade: string;
+  resultStatus: OverallResultStatus;
+  isComplete: boolean;
+  absentCount: number;
+  exemptCount: number;
+  missingAssessmentsCount: number;
+  teacherRemarks?: string;
+  adminRemarks?: string;
+  pdfSha256: string;
+  pdfSizeBytes: number;
+  downloadPath: string;
+  generatedAtIso: string;
+  generatedByUid: string;
+  generatedByName: string;
+  publishedAtIso?: string;
+  publishedByUid?: string;
+  publishedByName?: string;
+}
+
+export interface ProgressAssessmentPointDTO {
+  assessmentId: string;
+  title: string;
+  termId: AssessmentTermId;
+  termLabel: string;
+  subjectId: string;
+  subjectName: string;
+  assessmentDateIso: string;
+  maxMarks: number;
+  passingMarks: number;
+  entryStatus: MarkEntryStatus | 'missing';
+  marksObtained: number | null;
+  percentage: number | null;
+  grade: string;
+  resultStatus: SubjectResultStatus;
+  remarks?: string;
+}
+
+export interface ProgressSubjectSummaryDTO {
+  subjectId: string;
+  subjectName: string;
+  scoredAssessments: number;
+  totalAssessments: number;
+  absentCount: number;
+  exemptCount: number;
+  missingCount: number;
+  marksObtained: number;
+  maxMarks: number;
+  percentage: number | null;
+  grade: string;
+  resultStatus: SubjectResultStatus;
+}
+
+export interface ProgressTermSummaryDTO {
+  termId: AssessmentTermId;
+  termLabel: string;
+  scoredAssessments: number;
+  totalAssessments: number;
+  absentCount: number;
+  exemptCount: number;
+  missingCount: number;
+  marksObtained: number;
+  maxMarks: number;
+  percentage: number | null;
+  grade: string;
+  resultStatus: OverallResultStatus;
+  isComplete: boolean;
+}
+
+export interface StudentAcademicProgressDTO {
+  student: {
+    studentId: string;
+    displayName: string;
+    admissionCode: string;
+    classId: string;
+    classDisplayName: string;
+    rollNumber: number;
+    academicYear: string;
+  };
+  gradingConfig: GradingConfigDTO;
+  summary: {
+    totalAssessments: number;
+    scoredAssessments: number;
+    absentCount: number;
+    exemptCount: number;
+    missingAssessmentsCount: number;
+    totalMarksObtained: number;
+    totalMaxMarks: number;
+    overallPercentage: number | null;
+    overallGrade: string;
+    resultStatus: OverallResultStatus;
+    isComplete: boolean;
+  };
+  subjects: ProgressSubjectSummaryDTO[];
+  terms: ProgressTermSummaryDTO[];
+  assessments: ProgressAssessmentPointDTO[];
+  reportCards: ReportCardDTO[];
+}
+
 

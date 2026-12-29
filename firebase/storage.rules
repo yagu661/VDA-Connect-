@@ -70,5 +70,10 @@ service firebase.storage {
     match /schools/{schoolId}/homework-attachments/{homeworkId}/{fileName} {
       allow read, write: if false;
     }
+
+    // Phase 3C — Report card PDFs are strictly private & server-mediated (never public URLs).
+    match /schools/{schoolId}/report-cards/{reportCardId}/{fileName} {
+      allow read, write: if false;
+    }
   }
 }

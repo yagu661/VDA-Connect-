@@ -1,14 +1,21 @@
 import type {
+  AssessmentMarkEntryDTO,
+  AssessmentStatus,
+  AssessmentTermId,
   DayOfWeek,
   ExamSchedule,
+  GradingConfigDTO,
   HomeworkDueState,
   HomeworkStatus,
+  MarkEntryStatus,
   NotificationCategory,
   NotificationPreferences,
+  OverallResultStatus,
   ParentChildLink,
   PeriodSlotDTO,
   ScheduleConfigDTO,
   StudentRecord,
+  SubjectResultStatus,
   TeacherRecord,
   TimetableConflictDTO,
   TimetableDTO,
@@ -45,7 +52,12 @@ export type PermissionAction =
   | 'view_school_calendar'
   | 'manage_own_homework'
   | 'manage_all_homework'
-  | 'view_child_homework';
+  | 'view_child_homework'
+  | 'manage_own_assessments'
+  | 'manage_all_assessments'
+  | 'review_and_publish_results'
+  | 'request_result_correction'
+  | 'view_child_progress';
 
 export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[]> = {
   super_admin: [
@@ -60,6 +72,8 @@ export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[
     'manage_calendar_events',
     'view_school_calendar',
     'manage_all_homework',
+    'manage_all_assessments',
+    'review_and_publish_results',
     'manage_fees',
     'view_audit_logs',
   ],
@@ -74,6 +88,8 @@ export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[
     'manage_calendar_events',
     'view_school_calendar',
     'manage_all_homework',
+    'manage_all_assessments',
+    'review_and_publish_results',
     'manage_fees',
     'view_audit_logs',
   ],
@@ -85,11 +101,14 @@ export const ROLE_PERMISSION_MATRIX: Record<UserRole, readonly PermissionAction[
     'publish_homework',
     'manage_own_homework',
     'enter_marks',
+    'manage_own_assessments',
+    'request_result_correction',
   ],
   parent: [
     'view_child_dashboard',
     'view_child_timetable',
     'view_child_homework',
+    'view_child_progress',
     'view_school_calendar',
     'reset_linked_student_password',
   ],
@@ -741,6 +760,13 @@ export function evaluateNotificationDispatch(params: {
       reason: 'Parent disabled homework reminder notifications.',
     };
   }
+  if (params.category === 'results' && prefs.resultsUpdatesEnabled === false) {
+    return {
+      shouldCreate: false,
+      suppressedByQuietHours: false,
+      reason: 'Parent disabled academic results notifications.',
+    };
+  }
   if (
     (params.category === 'event' || params.category === 'exam_countdown') &&
     (params.category === 'event'
@@ -914,4 +940,307 @@ export function evaluateHomeworkDueState(
   if (diffDays <= 2) return 'due_soon';
   return 'upcoming';
 }
+
+/**
+ * Phase 3C — Pure Assessment Validation, Grading & Results Calculation Engine
+ */
+
+export const ASSESSMENT_TERM_LABELS: Record<AssessmentTermId, string> = {
+  term_1: 'Term 1',
+  term_2: 'Term 2',
+  term_3: 'Term 3',
+  final: 'Final Examination',
+};
+
+export function createDefaultGradingConfig(
+  schoolId: string,
+  academicYearId: string,
+  nowIso = new Date().toISOString()
+): GradingConfigDTO {
+  return {
+    schoolId,
+    academicYearId,
+    passPercentage: 33,
+    bands: [
+      { minPercentage: 91, maxPercentage: 100, grade: 'A1', label: 'Outstanding', pass: true },
+      { minPercentage: 81, maxPercentage: 90.99, grade: 'A2', label: 'Excellent', pass: true },
+      { minPercentage: 71, maxPercentage: 80.99, grade: 'B1', label: 'Very Good', pass: true },
+      { minPercentage: 61, maxPercentage: 70.99, grade: 'B2', label: 'Good', pass: true },
+      { minPercentage: 51, maxPercentage: 60.99, grade: 'C1', label: 'Above Average', pass: true },
+      { minPercentage: 41, maxPercentage: 50.99, grade: 'C2', label: 'Average', pass: true },
+      { minPercentage: 33, maxPercentage: 40.99, grade: 'D', label: 'Pass', pass: true },
+      { minPercentage: 0, maxPercentage: 32.99, grade: 'E', label: 'Needs Improvement', pass: false },
+    ],
+    updatedAtIso: nowIso,
+  };
+}
+
+export function roundTwoDecimals(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+export function calculatePercentage(
+  marksObtained: number | null,
+  maxMarks: number
+): number | null {
+  if (marksObtained === null || !Number.isFinite(marksObtained) || !Number.isFinite(maxMarks) || maxMarks <= 0) {
+    return null;
+  }
+  return roundTwoDecimals((marksObtained / maxMarks) * 100);
+}
+
+export function resolveGradeFromPercentage(
+  percentage: number | null,
+  config: Pick<GradingConfigDTO, 'passPercentage' | 'bands'>
+): { grade: string; label: string; pass: boolean } {
+  if (percentage === null || !Number.isFinite(percentage)) {
+    return { grade: '—', label: 'Not graded', pass: false };
+  }
+  const clamped = Math.max(0, Math.min(100, percentage));
+  const sorted = [...config.bands].sort((a, b) => b.minPercentage - a.minPercentage);
+  const match = sorted.find((b) => clamped >= b.minPercentage && clamped <= b.maxPercentage)
+    ?? sorted.find((b) => clamped >= b.minPercentage);
+  if (match) {
+    return {
+      grade: match.grade,
+      label: match.label,
+      pass: match.pass && clamped >= config.passPercentage,
+    };
+  }
+  return {
+    grade: clamped >= config.passPercentage ? 'D' : 'E',
+    label: clamped >= config.passPercentage ? 'Pass' : 'Needs Improvement',
+    pass: clamped >= config.passPercentage,
+  };
+}
+
+export function validateMarkAgainstAssessment(
+  entry: { status: MarkEntryStatus; marksObtained: number | null },
+  assessment: { maxMarks: number }
+): { valid: boolean; reason?: string } {
+  if (entry.status === 'present') {
+    if (entry.marksObtained === null || !Number.isFinite(entry.marksObtained)) {
+      return { valid: false, reason: 'Present students must have numeric marks recorded.' };
+    }
+    if (entry.marksObtained < 0) {
+      return { valid: false, reason: 'Marks cannot be negative.' };
+    }
+    if (entry.marksObtained > assessment.maxMarks) {
+      return {
+        valid: false,
+        reason: `Marks (${entry.marksObtained}) cannot exceed maximum marks (${assessment.maxMarks}).`,
+      };
+    }
+    return { valid: true };
+  }
+  if (entry.marksObtained !== null) {
+    return {
+      valid: false,
+      reason: `Students marked "${entry.status}" must not carry numeric marks.`,
+    };
+  }
+  return { valid: true };
+}
+
+/**
+ * Enforces Draft -> Submitted -> Reviewed -> Published workflow.
+ * Rejection back to Draft is allowed strictly for school_admin/super_admin from Submitted/Reviewed.
+ * Published results are immutable through standard transitions (use authorized correction workflow).
+ */
+export function canTransitionAssessmentStatus(
+  from: AssessmentStatus,
+  to: AssessmentStatus,
+  actorRole: UserRole
+): boolean {
+  const isAdmin = actorRole === 'school_admin' || actorRole === 'super_admin';
+  if (from === 'published') return false;
+  if (from === 'draft' && to === 'submitted') {
+    return actorRole === 'teacher' || isAdmin;
+  }
+  if (from === 'submitted' && (to === 'reviewed' || to === 'draft')) {
+    return isAdmin;
+  }
+  if (from === 'reviewed' && (to === 'published' || to === 'draft')) {
+    return isAdmin;
+  }
+  return false;
+}
+
+export function computeAssessmentAggregates(
+  entries: Array<Pick<AssessmentMarkEntryDTO, 'status' | 'marksObtained'>>,
+  totalStudentsCount: number
+): {
+  enteredCount: number;
+  absentCount: number;
+  exemptCount: number;
+  missingCount: number;
+} {
+  let enteredCount = 0;
+  let absentCount = 0;
+  let exemptCount = 0;
+  for (const e of entries) {
+    if (e.status === 'absent') {
+      absentCount += 1;
+      enteredCount += 1;
+    } else if (e.status === 'exempt') {
+      exemptCount += 1;
+      enteredCount += 1;
+    } else if (e.marksObtained !== null && Number.isFinite(e.marksObtained)) {
+      enteredCount += 1;
+    }
+  }
+  return {
+    enteredCount,
+    absentCount,
+    exemptCount,
+    missingCount: Math.max(0, totalStudentsCount - enteredCount),
+  };
+}
+
+/**
+ * Evaluates a single student's mark for one assessment without silently turning
+ * missing or absent marks into zero.
+ */
+export function evaluateSingleAssessmentResult(
+  entry: Pick<AssessmentMarkEntryDTO, 'status' | 'marksObtained'> | null | undefined,
+  assessment: { maxMarks: number; passingMarks: number },
+  gradingConfig: Pick<GradingConfigDTO, 'passPercentage' | 'bands'>
+): {
+  entryStatus: MarkEntryStatus | 'missing';
+  marksObtained: number | null;
+  percentage: number | null;
+  grade: string;
+  resultStatus: SubjectResultStatus;
+} {
+  if (!entry) {
+    return {
+      entryStatus: 'missing',
+      marksObtained: null,
+      percentage: null,
+      grade: '—',
+      resultStatus: 'incomplete',
+    };
+  }
+  if (entry.status === 'exempt') {
+    return {
+      entryStatus: 'exempt',
+      marksObtained: null,
+      percentage: null,
+      grade: 'EX',
+      resultStatus: 'exempt',
+    };
+  }
+  if (entry.status === 'absent') {
+    return {
+      entryStatus: 'absent',
+      marksObtained: null,
+      percentage: null,
+      grade: 'AB',
+      resultStatus: 'absent',
+    };
+  }
+  if (entry.marksObtained === null || !Number.isFinite(entry.marksObtained)) {
+    return {
+      entryStatus: 'missing',
+      marksObtained: null,
+      percentage: null,
+      grade: '—',
+      resultStatus: 'incomplete',
+    };
+  }
+  const pct = calculatePercentage(entry.marksObtained, assessment.maxMarks);
+  const gradeInfo = resolveGradeFromPercentage(pct, gradingConfig);
+  const passedAssessment = entry.marksObtained >= assessment.passingMarks && gradeInfo.pass;
+  return {
+    entryStatus: 'present',
+    marksObtained: roundTwoDecimals(entry.marksObtained),
+    percentage: pct,
+    grade: gradeInfo.grade,
+    resultStatus: passedAssessment ? 'pass' : 'fail',
+  };
+}
+
+/**
+ * Aggregates scored entries safely:
+ * - Only `present` entries with numeric marks enter totalMarksObtained / totalMaxMarks.
+ * - `exempt` entries are cleanly excluded from totals and never penalize the student.
+ * - `missing` and `absent` entries are NOT turned into zero; they mark `isComplete = false`
+ *   and set overall resultStatus to `'incomplete'` unless a present assessment already failed.
+ */
+export function aggregateEvaluatedResults(
+  items: Array<{
+    maxMarks: number;
+    entryStatus: MarkEntryStatus | 'missing';
+    marksObtained: number | null;
+    resultStatus: SubjectResultStatus;
+  }>,
+  gradingConfig: Pick<GradingConfigDTO, 'passPercentage' | 'bands'>
+): {
+  totalAssessments: number;
+  scoredAssessments: number;
+  absentCount: number;
+  exemptCount: number;
+  missingCount: number;
+  totalMarksObtained: number;
+  totalMaxMarks: number;
+  percentage: number | null;
+  grade: string;
+  resultStatus: OverallResultStatus;
+  isComplete: boolean;
+} {
+  let scoredAssessments = 0;
+  let absentCount = 0;
+  let exemptCount = 0;
+  let missingCount = 0;
+  let totalMarksObtained = 0;
+  let totalMaxMarks = 0;
+  let hasFail = false;
+
+  for (const item of items) {
+    if (item.entryStatus === 'exempt') {
+      exemptCount += 1;
+    } else if (item.entryStatus === 'absent') {
+      absentCount += 1;
+    } else if (item.entryStatus === 'missing' || item.marksObtained === null) {
+      missingCount += 1;
+    } else {
+      scoredAssessments += 1;
+      totalMarksObtained += item.marksObtained;
+      totalMaxMarks += item.maxMarks;
+      if (item.resultStatus === 'fail') {
+        hasFail = true;
+      }
+    }
+  }
+
+  const roundedObtained = roundTwoDecimals(totalMarksObtained);
+  const roundedMax = roundTwoDecimals(totalMaxMarks);
+  const percentage = roundedMax > 0 ? calculatePercentage(roundedObtained, roundedMax) : null;
+  const gradeInfo = resolveGradeFromPercentage(percentage, gradingConfig);
+  const isComplete = missingCount === 0 && absentCount === 0 && (scoredAssessments > 0 || exemptCount > 0);
+
+  let resultStatus: OverallResultStatus;
+  if (hasFail || (percentage !== null && !gradeInfo.pass)) {
+    resultStatus = 'fail';
+  } else if (!isComplete || scoredAssessments === 0) {
+    resultStatus = 'incomplete';
+  } else {
+    resultStatus = 'pass';
+  }
+
+  return {
+    totalAssessments: items.length,
+    scoredAssessments,
+    absentCount,
+    exemptCount,
+    missingCount,
+    totalMarksObtained: roundedObtained,
+    totalMaxMarks: roundedMax,
+    percentage,
+    grade: percentage === null ? (exemptCount > 0 && missingCount === 0 && absentCount === 0 ? 'EX' : '—') : gradeInfo.grade,
+    resultStatus,
+    isComplete,
+  };
+}
+
 

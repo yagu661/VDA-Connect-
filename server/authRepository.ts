@@ -1,9 +1,16 @@
 import type {
   AcademicYearStatus,
+  AssessmentDTO,
+  AssessmentHistoryEntryDTO,
+  AssessmentMarkEntryDTO,
+  AssessmentStatus,
+  AssessmentTermId,
   AuditLogEntry,
   CalendarEventDTO,
   CalendarEventStatus,
   CalendarEventType,
+  CorrectionRequestStatus,
+  GradingConfigDTO,
   HomeworkDTO,
   HomeworkHistoryEntryDTO,
   HomeworkStatus,
@@ -11,6 +18,9 @@ import type {
   ParentHomeworkTrackingDTO,
   ParentChildLink,
   PersistedNotificationDTO,
+  ReportCardDTO,
+  ReportCardStatus,
+  ResultCorrectionRequestDTO,
   ScheduleConfigDTO,
   StaffAccountStatus,
   StudentCredentialMeta,
@@ -853,6 +863,91 @@ export interface AuthRepository {
     studentId: string,
     homeworkId: string
   ): Promise<ParentHomeworkTrackingDTO | null>;
+
+  // Phase 3C — Grading Config, Assessments, Marks, History, Corrections & Report Cards
+  getGradingConfig(schoolId: string, academicYearId: string): Promise<GradingConfigDTO | null>;
+  saveGradingConfigAtomic(
+    config: GradingConfigDTO,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<GradingConfigDTO>>;
+
+  listAssessments(params: {
+    schoolId: string;
+    academicYearId?: string;
+    termId?: AssessmentTermId;
+    classId?: string;
+    classIds?: string[];
+    subjectId?: string;
+    teacherUid?: string;
+    status?: AssessmentStatus;
+    limit?: number;
+  }): Promise<AssessmentDTO[]>;
+  getAssessment(schoolId: string, assessmentId: string): Promise<AssessmentDTO | null>;
+  saveAssessmentAtomic(params: {
+    assessment: AssessmentDTO;
+    historyEntry: AssessmentHistoryEntryDTO;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<AssessmentDTO>>;
+  listAssessmentHistory(
+    schoolId: string,
+    assessmentId: string,
+    limit?: number
+  ): Promise<AssessmentHistoryEntryDTO[]>;
+
+  listMarksForAssessment(
+    schoolId: string,
+    assessmentId: string
+  ): Promise<AssessmentMarkEntryDTO[]>;
+  listMarksForStudent(
+    schoolId: string,
+    studentId: string
+  ): Promise<AssessmentMarkEntryDTO[]>;
+  saveAssessmentMarksAtomic(params: {
+    assessment: AssessmentDTO;
+    entries: AssessmentMarkEntryDTO[];
+    historyEntry: AssessmentHistoryEntryDTO;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<AssessmentDTO>>;
+
+  createResultCorrectionAtomic(
+    request: ResultCorrectionRequestDTO,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<ResultCorrectionRequestDTO>>;
+  getResultCorrection(
+    schoolId: string,
+    requestId: string
+  ): Promise<ResultCorrectionRequestDTO | null>;
+  listResultCorrections(params: {
+    schoolId: string;
+    status?: CorrectionRequestStatus;
+    requestedByUid?: string;
+    limit?: number;
+  }): Promise<ResultCorrectionRequestDTO[]>;
+  resolveResultCorrectionAtomic(params: {
+    request: ResultCorrectionRequestDTO;
+    updatedAssessment?: AssessmentDTO;
+    updatedMark?: AssessmentMarkEntryDTO;
+    historyEntry?: AssessmentHistoryEntryDTO;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<ResultCorrectionRequestDTO>>;
+
+  saveReportCardAtomic(params: {
+    reportCard: ReportCardDTO;
+    pdfBytes?: Buffer;
+    supersededIds?: string[];
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<ReportCardDTO>>;
+  getReportCard(schoolId: string, reportCardId: string): Promise<ReportCardDTO | null>;
+  listReportCards(params: {
+    schoolId: string;
+    classId?: string;
+    termId?: AssessmentTermId;
+    studentId?: string;
+    studentIds?: string[];
+    status?: ReportCardStatus;
+    limit?: number;
+  }): Promise<ReportCardDTO[]>;
+  getReportCardPdfBlob(schoolId: string, reportCardId: string): Promise<Buffer | null>;
 
   // Non-production synthetic demo seed helper (idempotent)
   seedSyntheticDemo?(): Promise<void>;

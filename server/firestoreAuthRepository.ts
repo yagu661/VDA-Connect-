@@ -7,16 +7,26 @@ import {
   toIndianE164,
 } from '../packages/business-logic';
 import type {
+  AssessmentDTO,
+  AssessmentHistoryEntryDTO,
+  AssessmentMarkEntryDTO,
+  AssessmentStatus,
+  AssessmentTermId,
   AuditLogEntry,
   CalendarEventDTO,
   CalendarEventStatus,
   CalendarEventType,
+  CorrectionRequestStatus,
+  GradingConfigDTO,
   HomeworkDTO,
   HomeworkHistoryEntryDTO,
   HomeworkStatus,
   NotificationPreferences,
   ParentHomeworkTrackingDTO,
   PersistedNotificationDTO,
+  ReportCardDTO,
+  ReportCardStatus,
+  ResultCorrectionRequestDTO,
   ScheduleConfigDTO,
   StudentCredentialMeta,
   TimetableDTO,
@@ -4887,5 +4897,383 @@ export class FirestoreAuthRepository implements AuthRepository {
       updatedAtIso: data.updatedAtIso,
       updatedByUid: data.updatedByUid,
     };
+  }
+
+  // --- Phase 3C: Grading Config, Assessments, Marks, History, Corrections & Report Cards ---
+
+  async getGradingConfig(
+    schoolId: string,
+    academicYearId: string
+  ): Promise<GradingConfigDTO | null> {
+    const snap = await this.schoolRef(schoolId)
+      .collection('gradingConfigs')
+      .doc(academicYearId)
+      .get();
+    return snap.exists ? (snap.data() as GradingConfigDTO) : null;
+  }
+
+  async saveGradingConfigAtomic(
+    config: GradingConfigDTO,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<GradingConfigDTO>> {
+    const batch = this.db.batch();
+    batch.set(
+      this.schoolRef(config.schoolId).collection('gradingConfigs').doc(config.academicYearId),
+      stripUndefined({ ...config })
+    );
+    batch.set(
+      this.auditLogRef(config.schoolId, audit.id),
+      stripUndefined({ ...audit })
+    );
+    await batch.commit();
+    return { ok: true, value: config };
+  }
+
+  async listAssessments(params: {
+    schoolId: string;
+    academicYearId?: string;
+    termId?: AssessmentTermId;
+    classId?: string;
+    classIds?: string[];
+    subjectId?: string;
+    teacherUid?: string;
+    status?: AssessmentStatus;
+    limit?: number;
+  }): Promise<AssessmentDTO[]> {
+    const safeLimit = Math.min(Math.max(1, params.limit ?? 100), 200);
+    const col = this.schoolRef(params.schoolId).collection('assessments');
+    const results: AssessmentDTO[] = [];
+
+    if (params.classIds && params.classIds.length > 0 && !params.classId) {
+      const unique = Array.from(new Set(params.classIds));
+      for (let i = 0; i < unique.length; i += 30) {
+        const chunk = unique.slice(i, i + 30);
+        let q: FirebaseFirestore.Query = col.where('classId', 'in', chunk);
+        if (params.status) q = q.where('status', '==', params.status);
+        const snap = await q.limit(safeLimit).get();
+        results.push(...snap.docs.map((d) => d.data() as AssessmentDTO));
+      }
+    } else {
+      let q: FirebaseFirestore.Query = col;
+      if (params.classId) {
+        q = q.where('classId', '==', params.classId);
+        if (params.termId) q = q.where('termId', '==', params.termId);
+        else if (params.status) q = q.where('status', '==', params.status);
+      } else if (params.teacherUid) {
+        q = q.where('teacherUid', '==', params.teacherUid);
+      } else if (params.academicYearId) {
+        q = q.where('academicYearId', '==', params.academicYearId);
+        if (params.status) q = q.where('status', '==', params.status);
+      }
+      const snap = await q.limit(safeLimit).get();
+      results.push(...snap.docs.map((d) => d.data() as AssessmentDTO));
+    }
+
+    return results
+      .filter((a) => {
+        if (params.academicYearId && a.academicYearId !== params.academicYearId) return false;
+        if (params.termId && a.termId !== params.termId) return false;
+        if (params.classId && a.classId !== params.classId) return false;
+        if (params.subjectId && a.subjectId !== params.subjectId) return false;
+        if (params.teacherUid && a.teacherUid !== params.teacherUid) return false;
+        if (params.status && a.status !== params.status) return false;
+        return true;
+      })
+      .sort((a, b) => b.assessmentDateIso.localeCompare(a.assessmentDateIso) || b.updatedAtIso.localeCompare(a.updatedAtIso))
+      .slice(0, safeLimit);
+  }
+
+  async getAssessment(schoolId: string, assessmentId: string): Promise<AssessmentDTO | null> {
+    const snap = await this.schoolRef(schoolId).collection('assessments').doc(assessmentId).get();
+    return snap.exists ? (snap.data() as AssessmentDTO) : null;
+  }
+
+  async saveAssessmentAtomic(params: {
+    assessment: AssessmentDTO;
+    historyEntry: AssessmentHistoryEntryDTO;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<AssessmentDTO>> {
+    const batch = this.db.batch();
+    batch.set(
+      this.schoolRef(params.assessment.schoolId).collection('assessments').doc(params.assessment.id),
+      stripUndefined({ ...params.assessment })
+    );
+    batch.set(
+      this.schoolRef(params.assessment.schoolId).collection('assessmentHistory').doc(params.historyEntry.id),
+      stripUndefined({ ...params.historyEntry })
+    );
+    batch.set(
+      this.auditLogRef(params.assessment.schoolId, params.audit.id),
+      stripUndefined({ ...params.audit })
+    );
+    await batch.commit();
+    return { ok: true, value: params.assessment };
+  }
+
+  async listAssessmentHistory(
+    schoolId: string,
+    assessmentId: string,
+    limit = 60
+  ): Promise<AssessmentHistoryEntryDTO[]> {
+    const safeLimit = Math.min(Math.max(1, limit), MAX_PAGE_SIZE);
+    const snap = await this.schoolRef(schoolId)
+      .collection('assessmentHistory')
+      .where('assessmentId', '==', assessmentId)
+      .orderBy('version', 'desc')
+      .limit(safeLimit)
+      .get();
+    return snap.docs.map((d) => d.data() as AssessmentHistoryEntryDTO);
+  }
+
+  async listMarksForAssessment(
+    schoolId: string,
+    assessmentId: string
+  ): Promise<AssessmentMarkEntryDTO[]> {
+    const snap = await this.schoolRef(schoolId)
+      .collection('assessmentMarks')
+      .where('assessmentId', '==', assessmentId)
+      .orderBy('rollNumber', 'asc')
+      .limit(200)
+      .get();
+    return snap.docs.map((d) => d.data() as AssessmentMarkEntryDTO);
+  }
+
+  async listMarksForStudent(
+    schoolId: string,
+    studentId: string
+  ): Promise<AssessmentMarkEntryDTO[]> {
+    const snap = await this.schoolRef(schoolId)
+      .collection('assessmentMarks')
+      .where('studentId', '==', studentId)
+      .orderBy('updatedAtIso', 'desc')
+      .limit(200)
+      .get();
+    return snap.docs.map((d) => d.data() as AssessmentMarkEntryDTO);
+  }
+
+  async saveAssessmentMarksAtomic(params: {
+    assessment: AssessmentDTO;
+    entries: AssessmentMarkEntryDTO[];
+    historyEntry: AssessmentHistoryEntryDTO;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<AssessmentDTO>> {
+    const batch = this.db.batch();
+    const marksCol = this.schoolRef(params.assessment.schoolId).collection('assessmentMarks');
+    for (const entry of params.entries) {
+      batch.set(
+        marksCol.doc(`${params.assessment.id}_${entry.studentId}`),
+        stripUndefined({ ...entry })
+      );
+    }
+    batch.set(
+      this.schoolRef(params.assessment.schoolId).collection('assessments').doc(params.assessment.id),
+      stripUndefined({ ...params.assessment })
+    );
+    batch.set(
+      this.schoolRef(params.assessment.schoolId).collection('assessmentHistory').doc(params.historyEntry.id),
+      stripUndefined({ ...params.historyEntry })
+    );
+    batch.set(
+      this.auditLogRef(params.assessment.schoolId, params.audit.id),
+      stripUndefined({ ...params.audit })
+    );
+    await batch.commit();
+    return { ok: true, value: params.assessment };
+  }
+
+  async createResultCorrectionAtomic(
+    request: ResultCorrectionRequestDTO,
+    audit: AuditLogWithTimestamp
+  ): Promise<AtomicOutcome<ResultCorrectionRequestDTO>> {
+    const batch = this.db.batch();
+    batch.set(
+      this.schoolRef(request.schoolId).collection('resultCorrections').doc(request.id),
+      stripUndefined({ ...request })
+    );
+    batch.set(
+      this.auditLogRef(request.schoolId, audit.id),
+      stripUndefined({ ...audit })
+    );
+    await batch.commit();
+    return { ok: true, value: request };
+  }
+
+  async getResultCorrection(
+    schoolId: string,
+    requestId: string
+  ): Promise<ResultCorrectionRequestDTO | null> {
+    const snap = await this.schoolRef(schoolId)
+      .collection('resultCorrections')
+      .doc(requestId)
+      .get();
+    return snap.exists ? (snap.data() as ResultCorrectionRequestDTO) : null;
+  }
+
+  async listResultCorrections(params: {
+    schoolId: string;
+    status?: CorrectionRequestStatus;
+    requestedByUid?: string;
+    limit?: number;
+  }): Promise<ResultCorrectionRequestDTO[]> {
+    const safeLimit = Math.min(Math.max(1, params.limit ?? 100), MAX_PAGE_SIZE);
+    let q: FirebaseFirestore.Query = this.schoolRef(params.schoolId).collection('resultCorrections');
+    if (params.requestedByUid) {
+      q = q.where('requestedByUid', '==', params.requestedByUid).orderBy('createdAtIso', 'desc');
+    } else if (params.status) {
+      q = q.where('status', '==', params.status).orderBy('createdAtIso', 'desc');
+    }
+    const snap = await q.limit(safeLimit).get();
+    return snap.docs
+      .map((d) => d.data() as ResultCorrectionRequestDTO)
+      .filter((r) => (!params.status || r.status === params.status) && (!params.requestedByUid || r.requestedByUid === params.requestedByUid))
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+      .slice(0, safeLimit);
+  }
+
+  async resolveResultCorrectionAtomic(params: {
+    request: ResultCorrectionRequestDTO;
+    updatedAssessment?: AssessmentDTO;
+    updatedMark?: AssessmentMarkEntryDTO;
+    historyEntry?: AssessmentHistoryEntryDTO;
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<ResultCorrectionRequestDTO>> {
+    const batch = this.db.batch();
+    batch.set(
+      this.schoolRef(params.request.schoolId).collection('resultCorrections').doc(params.request.id),
+      stripUndefined({ ...params.request })
+    );
+    if (params.updatedMark) {
+      batch.set(
+        this.schoolRef(params.request.schoolId)
+          .collection('assessmentMarks')
+          .doc(`${params.updatedMark.assessmentId}_${params.updatedMark.studentId}`),
+        stripUndefined({ ...params.updatedMark })
+      );
+    }
+    if (params.updatedAssessment) {
+      batch.set(
+        this.schoolRef(params.request.schoolId)
+          .collection('assessments')
+          .doc(params.updatedAssessment.id),
+        stripUndefined({ ...params.updatedAssessment })
+      );
+    }
+    if (params.historyEntry) {
+      batch.set(
+        this.schoolRef(params.request.schoolId)
+          .collection('assessmentHistory')
+          .doc(params.historyEntry.id),
+        stripUndefined({ ...params.historyEntry })
+      );
+    }
+    batch.set(
+      this.auditLogRef(params.request.schoolId, params.audit.id),
+      stripUndefined({ ...params.audit })
+    );
+    await batch.commit();
+    return { ok: true, value: params.request };
+  }
+
+  async saveReportCardAtomic(params: {
+    reportCard: ReportCardDTO;
+    pdfBytes?: Buffer;
+    supersededIds?: string[];
+    audit: AuditLogWithTimestamp;
+  }): Promise<AtomicOutcome<ReportCardDTO>> {
+    const rcCol = this.schoolRef(params.reportCard.schoolId).collection('reportCards');
+    const batch = this.db.batch();
+    if (params.supersededIds) {
+      for (const oldId of params.supersededIds) {
+        batch.update(rcCol.doc(oldId), { status: 'superseded' });
+      }
+    }
+    batch.set(rcCol.doc(params.reportCard.id), stripUndefined({ ...params.reportCard }));
+    if (params.pdfBytes) {
+      const CHUNK_BYTES = 360 * 1024;
+      const totalChunks = Math.max(1, Math.ceil(params.pdfBytes.byteLength / CHUNK_BYTES));
+      const metaRef = this.schoolRef(params.reportCard.schoolId)
+        .collection('reportCardBlobs')
+        .doc(params.reportCard.id);
+      batch.set(metaRef, {
+        reportCardId: params.reportCard.id,
+        sizeBytes: params.pdfBytes.byteLength,
+        totalChunks,
+      });
+      for (let i = 0; i < totalChunks; i += 1) {
+        const slice = params.pdfBytes.subarray(i * CHUNK_BYTES, (i + 1) * CHUNK_BYTES);
+        batch.set(metaRef.collection('chunks').doc(String(i)), {
+          index: i,
+          dataBase64: slice.toString('base64'),
+        });
+      }
+    }
+    batch.set(
+      this.auditLogRef(params.reportCard.schoolId, params.audit.id),
+      stripUndefined({ ...params.audit })
+    );
+    await batch.commit();
+    return { ok: true, value: params.reportCard };
+  }
+
+  async getReportCard(schoolId: string, reportCardId: string): Promise<ReportCardDTO | null> {
+    const snap = await this.schoolRef(schoolId).collection('reportCards').doc(reportCardId).get();
+    return snap.exists ? (snap.data() as ReportCardDTO) : null;
+  }
+
+  async listReportCards(params: {
+    schoolId: string;
+    classId?: string;
+    termId?: AssessmentTermId;
+    studentId?: string;
+    studentIds?: string[];
+    status?: ReportCardStatus;
+    limit?: number;
+  }): Promise<ReportCardDTO[]> {
+    const safeLimit = Math.min(Math.max(1, params.limit ?? 100), 200);
+    const col = this.schoolRef(params.schoolId).collection('reportCards');
+    const results: ReportCardDTO[] = [];
+
+    if (params.studentIds && params.studentIds.length > 0 && !params.studentId) {
+      const unique = Array.from(new Set(params.studentIds));
+      for (let i = 0; i < unique.length; i += 30) {
+        const chunk = unique.slice(i, i + 30);
+        let q: FirebaseFirestore.Query = col.where('studentId', 'in', chunk);
+        if (params.status) q = q.where('status', '==', params.status);
+        const snap = await q.limit(safeLimit).get();
+        results.push(...snap.docs.map((d) => d.data() as ReportCardDTO));
+      }
+    } else {
+      let q: FirebaseFirestore.Query = col;
+      if (params.studentId) {
+        q = q.where('studentId', '==', params.studentId);
+        if (params.status) q = q.where('status', '==', params.status);
+      } else if (params.classId) {
+        q = q.where('classId', '==', params.classId);
+        if (params.termId) q = q.where('termId', '==', params.termId);
+      }
+      const snap = await q.limit(safeLimit).get();
+      results.push(...snap.docs.map((d) => d.data() as ReportCardDTO));
+    }
+
+    return results
+      .filter((rc) => {
+        if (params.classId && rc.classId !== params.classId) return false;
+        if (params.termId && rc.termId !== params.termId) return false;
+        if (params.studentId && rc.studentId !== params.studentId) return false;
+        if (params.status && rc.status !== params.status) return false;
+        return true;
+      })
+      .sort((a, b) => b.generatedAtIso.localeCompare(a.generatedAtIso) || a.rollNumber - b.rollNumber)
+      .slice(0, safeLimit);
+  }
+
+  async getReportCardPdfBlob(schoolId: string, reportCardId: string): Promise<Buffer | null> {
+    const metaRef = this.schoolRef(schoolId).collection('reportCardBlobs').doc(reportCardId);
+    const metaSnap = await metaRef.get();
+    if (!metaSnap.exists) return null;
+    const chunksSnap = await metaRef.collection('chunks').orderBy('index', 'asc').get();
+    if (chunksSnap.empty) return null;
+    const parts = chunksSnap.docs.map((d) => Buffer.from(String(d.data().dataBase64 || ''), 'base64'));
+    return Buffer.concat(parts);
   }
 }
